@@ -50,7 +50,40 @@ async function setEnabled(on) {
   const v = on !== false;
   await chrome.storage.local.set({ enabled: v });
   await paintBadge(v);
+  await applyUiOptions(v);
   return v;
+}
+
+// ── 隐藏浏览器的下载界面（用户 m28671：接管够快了，但"还是会弹出浏览器的下载"）──
+//
+// 暂停只能让字节停下来，浏览器那条的**界面**（下载气泡 / 下载栏）还是会闪一下
+// 出来再消失 —— `downloads.onCreated` 已经是下载界面创建之后才发的通知，早于
+// 它的只有请求层（`webRequest`），拿不到 id 也就没法 pause。
+//
+// IDM 的扩展（`E:\ADL\6.43.18_0\background.js` 的 `zb()`）第一件事就是
+// `browser.downloads.setUiOptions({enabled:false})`（老浏览器走
+// `setShelfEnabled`）把整个下载界面关掉，所以它接管时用户什么都看不到。
+// 我们照做：接管开着就把下载界面隐藏，关掉接管立刻还回去。
+//
+// `setUiOptions` 需要额外申请 `downloads.ui` 权限（manifest 里已加），
+// 老版本 Edge 只有 `setShelfEnabled`（需要 `downloads.shelf`），两个都试。
+async function applyUiOptions(enabled) {
+  const hide = enabled !== false;
+  try {
+    if (chrome.downloads.setUiOptions) {
+      await chrome.downloads.setUiOptions({ enabled: !hide });
+      return;
+    }
+  } catch (e) {
+    console.warn("[ADL] setUiOptions 失败（可能缺 downloads.ui 权限）", e);
+  }
+  try {
+    if (chrome.downloads.setShelfEnabled) {
+      chrome.downloads.setShelfEnabled(!hide);
+    }
+  } catch (e) {
+    console.warn("[ADL] setShelfEnabled 失败", e);
+  }
 }
 
 let bridgeCache = null; // { at, base, cfg }
@@ -333,17 +366,54 @@ chrome.downloads.onCreated.addListener(async (item) => {
   // 自己用 chrome.downloads.download 兜底发的，不要再接管回来，否则死循环。
   if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) return;
   if (item.state && item.state !== "in_progress") return;
+
+  // 🔴 只处理 http(s)。别的协议（blob: / data:）我们根本没法交给 ADL，也就
+  // 绝对不能先去动浏览器那条 —— 掐了以后 `downloads.download` 也重发不出来，
+  // 用户会真的丢文件。
+  if (!/^https?:/i.test(item.url || "")) return;
+
+  // 🔴🔴 第一件事就是把浏览器这条**暂停**，而且必须在任何 `await` 之前发出
+  // （用户 m28550：「接管还是不够快，会出现浏览器下载然后看着那个东西然后给
+  // 没了」）。
+  //
+  // 原来这里一路 `await` 下去：`sessionBootAt()`（storage.session 读）→
+  // `getEnabled()`（storage.local 读）→ `getBridge()`（首次/过期是一次
+  // 网络往返，ADL 没开时还要轮询 12 秒），最后才 `cancel()`。这几个往返加起来
+  // 几十到几百毫秒，局域网/小文件在这个窗口里已经流出去了 —— 用户看到的就是
+  // 「浏览器那条在动 → 忽然没了 → ADL 才弹窗」。
+  //
+  // IDM 的扩展（`E:\ADL\6.43.18_0\background.js`，`onCreated` 处理函数里）
+  // 也是这个套路：`browser.downloads.pause(id)` 先按死，等它拿到请求上下文、
+  // 决定接管了才 `cancel()`，决定不接管就 `resume()`。暂停是瞬时的、不依赖
+  // 任何 IO，所以永远不会让用户看到字节在跳。
+  let held = true;
+  try {
+    chrome.downloads.pause(item.id).catch(() => {});
+  } catch (_) {
+    held = false;
+  }
+
+  // 放弃接管（历史条目 / 开关关着 / 规则留给浏览器）就把这条还回去继续下。
+  const release = async () => {
+    if (!held) return;
+    held = false;
+    try {
+      await chrome.downloads.resume(item.id);
+    } catch (e) {
+      console.warn("[ADL] 恢复浏览器下载失败", e);
+    }
+  };
+
   const bootAt = await sessionBootAt();
   if (looksResumed(item, bootAt)) {
     console.debug("[ADL] 跳过续传/历史条目", item.url, item.id);
+    await release();
     return;
   }
-  if (!(await getEnabled())) return;
-
-  // 🔴 只处理 http(s)。别的协议（blob: / data:）我们根本没法交给 ADL，也就
-  // 绝对不能先去掐浏览器那条 —— 掐了以后 `downloads.download` 也重发不出来，
-  // 用户会真的丢文件。
-  if (!/^https?:/i.test(item.url || "")) return;
+  if (!(await getEnabled())) {
+    await release();
+    return;
+  }
 
   // 规则上就交给浏览器的（小文件低于 min_mb）根本别碰：这里先问一次 bridge
   // 做判断，比在 deliver 里判完再回滚干净 —— 否则会出现"掐了又重下"。
@@ -355,22 +425,33 @@ chrome.downloads.onCreated.addListener(async (item) => {
     if (minMb > 0 && typeof item.fileSize === "number" && item.fileSize > 0) {
       if (item.fileSize / (1024 * 1024) < minMb) {
         console.debug("[ADL] 小于 min_mb，留给浏览器", item.url, item.fileSize);
+        await release();
         return;
       }
     }
   } catch (_) {}
 
+  // 到这里决定接管：不再 resume，直接掐掉（cancel 成功才不再还回去）。
+  //
   // 🔴 先把浏览器自己这条下载掐掉，**再去**投递（用户 m28163）。
   //
   // 投递是网络往返：要问 /bridge、要换 token、ADL 没开时 launchAdl 还要轮询
   // 最多 12 秒。小文件在这个窗口里早就下完了 —— 用户看到的现象就是
   // "浏览器下载完成了，我们的下载器才弹出来"，等于两份一起下。
-  // 所以这里先 cancel（同步语义上最先发出），投递失败再把这条下载还回浏览器。
+  // 因为它此刻已经是 paused，这里不会再有字节流出，纯粹是清理状态。
+  let cancelled = false;
   try {
     await chrome.downloads.cancel(item.id);
+    cancelled = true;
   } catch (e) {
     console.warn("[ADL] 取消浏览器下载失败", e);
   }
+  if (!cancelled) {
+    // 掐不掉（几乎不会发生）→ 还回浏览器，别让它卡在暂停态。
+    await release();
+    return;
+  }
+  held = false;
 
   const ok = await deliver(item.url, {
     size: item.fileSize,
@@ -383,8 +464,15 @@ chrome.downloads.onCreated.addListener(async (item) => {
       await chrome.downloads.erase({ id: item.id });
     } else {
       // 交不出去（ADL 没开、被规则拦下等）→ 还回浏览器，别让用户点了没东西。
+      //
+      // 🔴 交接管时我们把浏览器的下载界面整个藏了（applyUiOptions），
+      // 这条要还给浏览器，就得先把界面放出来 —— 否则用户点了下载，
+      // 浏览器在后台默默下完，屏幕上什么都没有，比"弹个下载面板"更糟。
+      await applyUiOptions(false);
       await chrome.downloads.erase({ id: item.id });
       await chrome.downloads.download({ url: item.url, conflictAction: "overwrite" });
+      // 收回去不在这里做：MV3 的 SW 随时可能被回收，setTimeout 不可靠。
+      // 下一次 SW 醒来（`applyUiOptions(on)`）或用户再点一次开关时会重新对齐。
     }
   } catch (e) {
     console.warn("[ADL] 收尾失败", e);
@@ -436,12 +524,16 @@ chrome.runtime.onInstalled.addListener(async () => {
   // 先把本次会话的基线时刻记下来，这样"上一个 session 的历史条目"里
   // 的判断从一开始就是准的，而不是等第一条下载事件到了才懒建基线。
   await sessionBootAt();
-  await paintBadge(await getEnabled());
+  const on = await getEnabled();
+  await paintBadge(on);
+  await applyUiOptions(on);
 });
 chrome.runtime.onStartup.addListener(async () => {
   createMenus();
   await sessionBootAt();
-  await paintBadge(await getEnabled());
+  const on = await getEnabled();
+  await paintBadge(on);
+  await applyUiOptions(on);
 });
 
 async function activeTabUrl() {
@@ -521,5 +613,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // service worker 每次醒来都对一次角标（浏览器重启后角标状态可能丢），
 // 顺便把本次会话的基线时刻补上（第一次装好时 onInstalled 才会跑）。
-paintBadge(getEnabled());
+// 下载界面是否隐藏也跟着开关走 —— 否则浏览器重启后 SW 醒来那一刻
+// 下载栏又冒出来了。
+(async () => {
+  const on = await getEnabled();
+  paintBadge(on);
+  await applyUiOptions(on);
+})();
 sessionBootAt();

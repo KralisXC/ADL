@@ -37,3 +37,6 @@ history.json
 # 代码签名证书：.pfx 里是**私钥**，绝不能进仓库
 /certs/
 *.pfx
+
+# 参考用的第三方扩展源码（IDM Integration Module，只作实现参考，不入库）
+/6.43.18_0

@@ -3565,7 +3565,84 @@ winit 内部的 `force_window_active()` 用的是"模拟 `VK_LMENU` 按下+抬�
 同批回归：多窗口各弹各的（第二个窗出现时第一个自动 `topmost=0, fg=0`）；
 点「开始下载」后任务 `id=1 completed=16777216 speed=53430266`，落盘正常。
 
-### 13.29 待续
+### 13.29 接管要快：先 pause 再判断，把浏览器下载界面整个藏掉
+
+用户 m28550：「在下载的时候会出现浏览器下载然后看着哪个东西然后给没了，给我们
+接管的」；紧接着 m28671：「速度还是不够快，就是现在我们还是会弹出浏览器的下载」。
+
+#### 13.29.1 两个不同的"慢"
+
+① **字节已经流出去了**：`onCreated` 里 `cancel()` 之前压着
+`await sessionBootAt()`、`await getEnabled()`、`await getBridge()` 三个异步读，
+小文件在几十~几百毫秒里已经收完，用户眼看着进度在跳，然后忽然消失。
+
+② **下载界面闪了一下**：即使字节一个都没下，Edge 的「下载」面板/气泡也已经在
+`onCreated` 之前就创建好了 —— `downloads.onCreated` 是渲染完下载界面之后才发的
+通知，早于它的只有 `webRequest`，而那一层还拿不到 download id，没法 pause。
+
+#### 13.29.2 ① 的修法：pause 提到所有 `await` 之前
+
+IDM 的扩展（`E:\ADL\6.43.18_0\background.js` 第 47 行 `n.kb`）就是这么干的：
+`downloads.onCreated` 里**第一条语句**是 `browser.downloads.pause(c, Hb)`，
+之后才判断要不要接管；不接管就 `resume`。
+
+`browser-extension/background.js` 照抄：三道同步闸（`byExtensionId` /
+`state !== "in_progress"` / `^https?:`）之后立刻
+`chrome.downloads.pause(item.id)`，并定义 `release()` 负责 `resume()`；
+三条放弃分支（`looksResumed` / `!getEnabled()` / `min_mb` 不足）都先
+`await release()` 再 `return`；决定接管则 `cancel()` 成功后才算"这条归我了"，
+`cancel` 失败也要 `release()` 兜底。
+
+实测（`probe\lat2.mjs`，SW 里装 `onCreated`/`onChanged` 双探针）：
+`created` → `paused:true` 间隔 **0~10ms**，→ `interrupted/USER_CANCELED` **2~55ms**。
+改之前这段是一次完整的网络往返。
+
+#### 13.29.3 ② 的修法：`downloads.setUiOptions({enabled:false})`
+
+IDM 的 `zb()` 第一件事就是
+`browser.downloads.setUiOptions || browser.downloads.setShelfEnabled(!b)`
+（`E:\ADL\6.43.18_0\background.js` 第 26 行），也就是**接管开着时把整个下载界面关掉**，
+所以它接管时用户屏幕上什么都看不到。
+
+ADL 同样处理：新增 `applyUiOptions(enabled)`（`setUiOptions` 优先，老浏览器退回
+`setShelfEnabled`），在 `setEnabled()`、`onInstalled`、`onStartup` 以及 SW 每次
+醒来时都调一遍（浏览器重启后界面状态会丢，必须重新对齐）。
+
+🔴 `setUiOptions` 需要 manifest 里额外申请 **`downloads.ui`** 权限 —— 只加
+`"downloads"` 会报 `downloads.setUiOptions requires the "downloads.ui" permission`，
+而且**静默失败**（Promise reject，没人 catch 就当没调用）。`setShelfEnabled`
+对应的是 `downloads.shelf`。
+
+交接管失败要还回浏览器时，必须**先 `applyUiOptions(false)` 再
+`chrome.downloads.download(...)`**，否则浏览器在后台默默下完、屏幕上什么都没有，
+比"闪一下下载面板"更糟。
+
+#### 13.29.4 实测（对照实验）
+
+同一台机器、同一个隔离 profile、同一个链接，只改一个变量：
+
+| 条件 | 点击下载后 Edge 右上角 |
+| --- | --- |
+| 接管关闭 + `setUiOptions({enabled:true})` | 弹出「下载」面板，列出 `probe-dl (4).bin` 等条目 |
+| 接管关闭 + `setUiOptions({enabled:false})` | **完全不弹**，整块区域只有工具栏 |
+| 接管开启（0.3.4） | **完全不弹**，同时 `新建下载 - test8m.bin - ADL` 正常出现 |
+
+截图对照：`probe\ui-s2-tr.png`（有面板）vs `probe\v34-2-tr.png`（无面板）。
+`E:\downloads` 里也没有留下浏览器那份文件。
+
+#### 13.29.5 复用教训
+
+- **先破坏、后判断**：能"瞬时按住"的动作（`pause`）放在所有 `await` 之前，
+  后面再决定留还是还。反过来先算完再动手，用户一定先看到流出字节。
+- **`await` 都是延迟窗口**：`storage.get`、`fetch`、`launchAdl` 的 12 秒轮询，
+  每一个都在放大"已经开始下载"的可见时长。
+- **下载界面是浏览器画的，不是字节流决定的**：光 pause 不够，必须主动关掉 UI。
+- 🔴 **改 `background.js` 必须递增 `manifest.json` 的 `version`**：MV3 的
+  service worker 按「扩展 id + version + 脚本 URL」注册，版本号不动的话浏览器
+  一直跑旧脚本，改多少次都没效果（本轮踩过一次：0.3.0 改了 `looksResumed`
+  却仍打印旧日志）。本轮一路升到 **0.3.4**。
+
+### 13.30 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

@@ -207,7 +207,8 @@ ADL 启动后会在本机起一个接口（优先 `127.0.0.1:17800`，被占用�
 
 - 安装（推荐）：Edge 扩展商店搜索「ADL 下载器」，或从 ADL「浏览器接管」页点「打开扩展商店」。
 - 安装（其他 Chromium）：`edge://extensions` 或 `chrome://extensions` → 开启开发者模式 → 「加载解压缩的扩展」→ 选程序目录里的 `browser-extension/`（ADL 页面上的「打开扩展目录（备用）」）。
-- 浏览器产生下载时，扩展先 `GET /bridge` 问桌面端要端口和策略，再 `POST /add`；成功则取消浏览器原生下载，失败（ADL 未运行/接管关闭）则原样放行，不会丢链接。
+- 浏览器产生下载时，扩展**先 `pause` 按住这条下载**（不等任何网络往返），再 `GET /bridge` 问端口与策略、`POST /add` 投递给 ADL；接管成功就 `cancel` 掉浏览器那条，失败（ADL 未运行/接管关闭/小于阈值）就 `resume` 原样放行，不会丢链接、也不会让用户先看到字节在跳。
+- **接管时不弹浏览器的下载界面**：扩展会用 `downloads.setUiOptions({enabled:false})`（需 `downloads.ui` 权限）把浏览器的下载面板/气泡整个藏掉——否则即使字节一个都没下、Edge 也已经先画出那个框了。交接管失败时再把它放出来重下。
 - **端口不用配**：ADL 自动挑一个空闲端口，并永远在 17800 上留一个别名监听器；扩展先问 17800 拿到真实端口，所以端口换来换去也不会失联。
 - **ADL 没开也能接管**：扩展会通过自注册的 `adl://` 协议把 ADL 拉起来（静默缩到托盘，不弹窗口），然后轮询等它绑定端口。
 - 需要登录的站：扩展会转发该 URL 的 Cookie（桌面端可关）。
@@ -410,7 +411,8 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ 内置插件改按 `builtin` 标记判定：`plugins/` 里的真插件一律进「已安装插件」、有开关
 - ✅ 扩展渠道以 Edge 商店为主，「打开扩展目录（备用）」留给其他 Chromium 走开发者模式
 - ✅ 「新建下载」改成 IDM 式独立小窗：每下载一个真 OS 窗口、可拖动、可并存，同地址只留一个；无系统标题栏（自绘标题条 + 右上关闭），两档固定高度；**首次弹出置顶 0.6 秒压住浏览器，到点自动降回普通窗口**
-- ✅ 扩展改成**先掐浏览器那条、再投递**：`onCreated` 里先 `downloads.cancel` 再 `deliver`，实测 3~11ms 就把浏览器那条停掉（不再"浏览器下完了我们才弹窗"）；投递失败自动 `downloads.download` 还回浏览器，`blob:`/小于 `min_mb` 的下载根本不碰
+- ✅ 扩展改成**先 `pause` 按住、再判断、再投递**：`onCreated` 里第一条异步动作就是 `downloads.pause`（不压任何 `await`），实测 `created → paused` 间隔 0~10ms、`→ cancel` 2~55ms，浏览器那条一个字节都流不出去；放弃接管的分支 `resume` 回去，投递失败自动 `downloads.download` 还回浏览器，`blob:`/小于 `min_mb` 的下载根本不碰
+- ✅ 接管时用 `downloads.setUiOptions({enabled:false})` 把**浏览器自己的下载面板/气泡整个藏掉**（需 `downloads.ui` 权限）：光 `pause` 不够——`onCreated` 是下载界面画好之后才发的通知，不关 UI 用户仍会看到那个框闪一下。对照实验见 `docs/DESIGN.md` §13.29.4
 - ✅ 新建下载窗预先探测并显示文件名（优先 `Content-Disposition`）与大小，顺带提示服务器是否支持分段；UA/Referer/Cookie 收进「高级选项」手风琴
 - ✅ 扩展 `looksResumed` 不再看 `item.exists`（新下载也是 `true`，这是"接管失效"的真因），只按 `startTime` 与本次会话 boot 时刻比较
 - ⛔ **剪贴板监听不做**（自动嗅探剪贴板里复制的 URL 太吵；Ctrl+V 粘贴一直在）
