@@ -85,6 +85,16 @@ pub struct AddWin {
     /// 窗口永远停在展开时的高度（用户 m27685 报的）。现在窗口是
     /// **两档固定尺寸的卡片**，两个方向都精确落到目标高度。
     pub size_for: bool,
+    /// 到这个时刻之前一直保持"置顶 + 抢焦点"，到点立刻降回去。
+    ///
+    /// 用户 m28371：「第一次弹出来的的时候置顶（就是点下载的时候），后面可以
+    /// 不用强制置顶，现在好像又一个小问题就是不会置顶」。只靠
+    /// `with_active(true)` 不够 —— Windows 有前台锁，刚创建的窗口抢不到前台；
+    /// winit 的 `focus_window()` 要用模拟 Alt 键绕过前台锁，可那时窗口往往还
+    /// 没 visible，第一帧就落空了。所以开头这一小段用**窗口层置顶**兜住。
+    pub focus_until: Option<Instant>,
+    /// 是否已经发过"降回 Normal"那条命令（只发一次，不每帧刷）。
+    pub demoted: bool,
 }
 
 impl AddWin {
@@ -108,6 +118,8 @@ impl AddWin {
             activated: false,
             reactivated: false,
             size_for: false,
+            focus_until: None,
+            demoted: false,
         }
     }
 

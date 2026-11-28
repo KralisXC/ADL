@@ -3494,6 +3494,9 @@ if (ok) {
 
 验证：`GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST` 为 0（旧版是 1）。
 
+🔴 这一版随后被用户 m28371 反馈"有时候不置顶" —— 单靠 `with_active(true)` 压不住
+浏览器，见 **§13.28**（首次弹出置顶 600ms 再降回 Normal）。
+
 #### 13.27.5 复用教训
 
 - 凡是"先破坏、再确认"的流程，**必须有一条回滚分支**，且回滚要在同一次事件里
@@ -3504,7 +3507,65 @@ if (ok) {
   （0.3.1 → 0.3.2），否则 Edge 按 `扩展 id + version` 复用旧 service worker 脚本，
   磁盘上换了代码也不生效（这个坑在 m27023 踩过一次：当时改成 0.3.0 → 0.3.1 才生效）。
 
-### 13.28 待续
+### 13.28 首次弹出置顶一小段，到点自己降回去
+
+用户 m28371：「我的想法是第一次弹出来的的时候置顶（就是点下载的时候），后面可以
+不用强制置顶，现在好像又一个小问题就是不会置顶」。
+
+#### 13.28.1 为什么 `with_active(true)` 不够
+
+§13.27.4 把 `with_always_on_top()` 去掉之后只剩首帧的 `with_active(true)`。
+但在 Windows 上 `with_active` 只是"请求激活"：真正落到窗口上是 winit 的
+`Window::focus_window()`（`winit-0.30.13/src/platform_impl/windows/window.rs:1016`），
+它的前提是 `is_visible && !is_minimized && !is_foreground` —— **窗口刚被创建、
+还没 `ShowWindow` 完成的那一刻，这个条件不成立，调用直接被跳过**。
+所以"有时候置顶、有时候不置顶"，取决于这一帧和窗口真正 visible 谁先谁后。
+
+winit 内部的 `force_window_active()` 用的是"模拟 `VK_LMENU` 按下+抬起再
+`SetForegroundWindow`"这套绕前台锁的手法，本身是可靠的；不可靠的是**调用时机**。
+
+#### 13.28.2 改法：用窗口层置顶兜住开头 600ms
+
+`crates/adl-gui/src/main.rs`：
+
+- 常量 `const TOP_HOLD: Duration = Duration::from_millis(600);`（`FADE_SECS` 旁边）。
+- `AddWin` 加两个字段（`crates/adl-gui/src/addwin.rs`）：`focus_until: Option<Instant>`、
+  `demoted: bool`。
+- 首次出现（`!w.activated`）与"同地址重复点"（`w.reactivated`）两条路径都：
+  `with_window_level(WindowLevel::AlwaysOnTop)` + `w.focus_until = Some(now + TOP_HOLD)`
+  + `w.demoted = false`。
+- 每帧在 `show_viewport_immediate` 之后：到点就
+  `send_viewport_cmd_to(vid, ViewportCommand::WindowLevel(WindowLevel::Normal))`
+  并置 `demoted = true`（只发一次）；没到点则补一次
+  `ViewportCommand::Focus`（兼管键盘焦点，用户能直接改地址或按回车）+ 
+  `request_repaint_after(until - now)`（否则空闲时这段代码根本不会再跑）。
+
+#### 13.28.3 🔴 `with_window_level` 只在创建时生效
+
+第一版把重复激活那条路径写成 `vb.with_active(true).with_window_level(AlwaysOnTop)`，
+实测**完全没效果**：`GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST` 一直是 0。
+
+原因：`ViewportBuilder` 只在 `show_viewport_immediate` **创建** viewport 那一次被消费，
+已有 viewport 的窗口属性必须走 `ViewportCommand`。改成
+`send_viewport_cmd_to(vid, ViewportCommand::WindowLevel(..))` 后立刻正常。
+
+这条对所有"已存在的子窗口改属性"都成立（`InnerSize`、`Visible`、`Decorations` 同理）。
+
+#### 13.28.4 实测
+
+用 `EnumWindows` + `GetWindowLongPtrW(GWL_EXSTYLE)` 直接读 `WS_EX_TOPMOST`：
+
+```
+--- new window t=200ms ---            26545076 | topmost=1 | fg=1 | 新建下载 - test16m.bin - ADL
+--- after 1.1s ---                    26545076 | topmost=0 | fg=1 | 新建下载 - test16m.bin - ADL
+--- reactivated same url t=200ms ---  26545076 | topmost=1 | fg=1 | 新建下载 - test16m.bin - ADL
+--- reactivated after 1.1s ---        26545076 | topmost=0 | fg=1 | 新建下载 - test16m.bin - ADL
+```
+
+同批回归：多窗口各弹各的（第二个窗出现时第一个自动 `topmost=0, fg=0`）；
+点「开始下载」后任务 `id=1 completed=16777216 speed=53430266`，落盘正常。
+
+### 13.29 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

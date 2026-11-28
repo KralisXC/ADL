@@ -476,6 +476,13 @@ fn fade_frame(ctx: &egui::Context, a: f32) -> egui::Frame {
 /// 弹窗淡入时长（秒）。0.14 和 `style.animation_time` 对齐，切换时不打架。
 const FADE_SECS: f32 = 0.14;
 
+/// 「新建下载」窗首次弹出时保持置顶的时长。
+///
+/// 用户 m28371：「第一次弹出来的的时候置顶（就是点下载的时候），后面可以不用
+/// 强制置顶，现在好像又一个小问题就是不会置顶」。0.6 秒够它压过浏览器、
+/// 让用户看清弹出来的是哪个文件，又不至于挡住他后面继续点下载。
+const TOP_HOLD: std::time::Duration = std::time::Duration::from_millis(600);
+
 /// Edge 扩展商店的详情页（用户 m26072 定的主渠道：让用户从商店装）。
 ///
 /// 用 "扩展详情页" 而不是搜索结果页：搜索结果会随商店排序变化，
@@ -3362,18 +3369,35 @@ impl App {
             if !w.activated {
                 // 第一次出现时激活 + 摆到屏幕中间，之后不再抢焦点
                 // （用户可能正在浏览器里点第二、第三个下载）。
-                vb = vb.with_active(true);
+                vb = vb.with_active(true)
+                    // 用户 m28371：「第一次弹出来的的时候置顶（就是点下载的时候），
+                    // 后面可以不用强制置顶」。`with_active` 只够"想"抢前台，Windows
+                    // 有前台锁，窗口刚建出来还没 visible 时 winit 的
+                    // `focus_window()` 会落空（就是 M28371 说的"有时候不置顶"）。
+                    // 所以用**窗口层置顶**把开头这几百毫秒压住，到点再降回 Normal。
+                    .with_window_level(egui::WindowLevel::AlwaysOnTop);
                 if let Some(pos) = centered_pos(ctx, addwin::WIN_W, addwin::COLLAPSED_H, w.id) {
                     vb = vb.with_position(pos);
                 }
                 w.activated = true;
                 // 首帧就把档位记成"收起"，避免第一帧又发一次尺寸命令。
                 w.size_for = false;
+                w.focus_until = Some(Instant::now() + TOP_HOLD);
+                w.demoted = false;
             } else if w.reactivated {
                 // 同一个地址又来了一次（用户以为没反应又点了一遍）：
                 // 把这个已经开着的窗提到前面，别让它压在浏览器后面。
                 vb = vb.with_active(true);
                 w.reactivated = false;
+                w.focus_until = Some(Instant::now() + TOP_HOLD);
+                w.demoted = false;
+                // 🔴 `ViewportBuilder::with_window_level` 只在**创建**窗口时生效，
+                // 已经存在的 viewport 改档位必须发命令，否则这条"重复点同一下载"
+                // 的路径永远压不上去（实测 topmost 一直是 0）。
+                ctx.send_viewport_cmd_to(
+                    vid,
+                    egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+                );
             }
 
             let mut act: Option<addwin::WinAction> = None;
@@ -3390,6 +3414,28 @@ impl App {
                     want_close = true;
                 }
             });
+
+            // 置顶只保留开头这一小段（用户 m28371：第一次弹出时置顶，之后不用
+            // 强制）。到点就发一条 `WindowLevel::Normal` 降回去，只发一次；
+            // 没到点则约好下次重绘的时刻，否则空闲时这个循环不会再跑。
+            if let Some(until) = w.focus_until {
+                let now = Instant::now();
+                if now >= until {
+                    w.focus_until = None;
+                    if !w.demoted {
+                        w.demoted = true;
+                        ctx.send_viewport_cmd_to(
+                            vid,
+                            egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
+                        );
+                    }
+                } else {
+                    // 窗口层置顶只保证"压在上面"，键盘焦点还得单独要一次 ——
+                    // 用户接着就能直接在地址框里改字，或者按回车开跑。
+                    ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+                    ctx.request_repaint_after(until - now);
+                }
+            }
 
             if want_close {
                 closed.push(w.id);
