@@ -3421,7 +3421,90 @@ if w.size_for != w.advanced {
   而且 C# 里**不能引用 `System.Drawing`**（PS 5.1 的 `Add-Type` 编不到），
   P/Invoke 只给坐标，截图用 PowerShell 的 `[System.Drawing.Bitmap]`。
 
-### 13.27 待续
+### 13.27 先掐浏览器、再投递；新建下载不再常驻置顶
+
+#### 13.27.1 现象：小文件"浏览器下完了我们才弹窗"
+
+用户 m28163：「会出现浏览器下载完成了，然后我们的下载器才弹出来下载（小文件）。
+本质问题就是浏览器下载了我们软件才弹出来就是两个一起下」。
+
+根因是**顺序**，不是逻辑：旧的 `onCreated` 是
+
+```
+投递（/bridge → /auto-token → POST /add）→ 成功才 cancel + erase
+```
+
+投递是纯网络往返，正常情况下十几毫秒，但这条链路上有三个会拖时间的点：
+
+1. `getBridge()` 首次没有缓存时要去探端口；
+2. `fetchToken()` 每次拉起浏览器会话都要新取一次 token；
+3. ADL 没在跑时 `launchAdl()` 会轮询 **24 × 500ms = 12 秒**等它把接口绑好。
+
+小文件在这段时间里早就被浏览器下完了，用户看到的就是"两份一起下"，
+而且浏览器那份还会留在下载列表里（我们 cancel 得太晚）。
+
+#### 13.27.2 修法：cancel 提到投递之前，失败再还回去
+
+```js
+// 先掐断浏览器这条（`onCreated` 里最早的一步）
+try { await chrome.downloads.cancel(item.id); } catch (e) { ... }
+
+const ok = await deliver(item.url, { size, referer, out });
+
+if (ok) {
+  await chrome.downloads.erase({ id: item.id });          // 投递成功：擦掉记录
+} else {
+  await chrome.downloads.erase({ id: item.id });          // 投递失败：还回浏览器
+  await chrome.downloads.download({ url: item.url, conflictAction: "overwrite" });
+}
+```
+
+实测（隔离 profile + CDP 装 `onCreated`/`onChanged` 双探针，`probe/lat.mjs`）：
+`created at T` → `changed interrupted/USER_CANCELED at T+3ms`（第二次跑 T+11ms）。
+也就是说浏览器那条在**下载真正开始之前**就没了，ADL 之后弹窗根本不影响它。
+
+🔴 **`cancel` 必须在 `deliver` 之前**，这是唯一一处在"还没确认对方能不能接"时
+就先动手的代码，所以必须有回滚：`deliver` 返回 false 就 `downloads.download()`
+把文件还给浏览器。少了回滚，ADL 没开/被 `min_mb` 拦下的下载会**凭空消失**。
+
+#### 13.27.3 三道前置闸，避免"掐了又重下"
+
+`cancel` 提前之后，凡是被规则判定"留给浏览器"的下载都不能先掐。所以
+`onCreated` 里在 `cancel` 之前依次判：
+
+1. `if (item.byExtensionId === chrome.runtime.id) return;` —— 自己兜底发的，防死循环；
+2. `if (item.state && item.state !== "in_progress") return;` —— 已结束的条目；
+3. `if (looksResumed(item, bootAt)) return;` —— 续传 / 历史（只看 `startTime`，
+   见 §13.23.4，🔴 不能看 `item.exists`）；
+4. **`if (!/^https?:/i.test(item.url || "")) return;`** —— `blob:` / `data:` 这类
+   我们根本交不出去，掐了就再也发不出来（用户会真丢文件）；
+5. `min_mb` 阈值 —— 先在 `onCreated` 里读一次 `getBridge()` 的**缓存**判断，
+   不到阈值直接 `return`，别走"先掐后还"这条回头路。
+
+#### 13.27.4 「新建下载」不再常驻置顶
+
+用户 m28163：「这个新建弹窗一直是置顶的有点难受，可以不用让他一直置顶」。
+
+`m27046` 当时要求"不要后台静默弹"，实现用了 `with_always_on_top()`，结果窗口
+一直压在浏览器上面，连切到其他程序都不下去。
+
+改法：**去掉 `with_always_on_top()`，只保留首帧的 `with_active(true)`**。
+`with_active(true)` 会让窗口一出现就拿到焦点并提到前台（解决了"看不见"），
+但之后它就是个普通窗口，用户切走它就下去。
+
+验证：`GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST` 为 0（旧版是 1）。
+
+#### 13.27.5 复用教训
+
+- 凡是"先破坏、再确认"的流程，**必须有一条回滚分支**，且回滚要在同一次事件里
+  写完（不要指望下一次 `onCreated` 会补）。
+- 扩展里的每一步 `await` 都是一个可见的延迟窗口。判断"能不能接"要尽量用
+  **已缓存的信息**（`getBridge()` 的 30 秒缓存），把网络往返留在真正投递那一步。
+- 统一版本号：改 `background.js` 就必须同步递增 `manifest.json` 的 `version`
+  （0.3.1 → 0.3.2），否则 Edge 按 `扩展 id + version` 复用旧 service worker 脚本，
+  磁盘上换了代码也不生效（这个坑在 m27023 踩过一次：当时改成 0.3.0 → 0.3.1 才生效）。
+
+### 13.28 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

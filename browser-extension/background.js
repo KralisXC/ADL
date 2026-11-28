@@ -339,18 +339,55 @@ chrome.downloads.onCreated.addListener(async (item) => {
     return;
   }
   if (!(await getEnabled())) return;
+
+  // 🔴 只处理 http(s)。别的协议（blob: / data:）我们根本没法交给 ADL，也就
+  // 绝对不能先去掐浏览器那条 —— 掐了以后 `downloads.download` 也重发不出来，
+  // 用户会真的丢文件。
+  if (!/^https?:/i.test(item.url || "")) return;
+
+  // 规则上就交给浏览器的（小文件低于 min_mb）根本别碰：这里先问一次 bridge
+  // 做判断，比在 deliver 里判完再回滚干净 —— 否则会出现"掐了又重下"。
+  // `getBridge()` 有 30 秒缓存，正常情况下只是一次内存读。
+  try {
+    const hit = await getBridge();
+    const cfg = (hit && hit.cfg) || {};
+    const minMb = Number(cfg.min_mb) || 0;
+    if (minMb > 0 && typeof item.fileSize === "number" && item.fileSize > 0) {
+      if (item.fileSize / (1024 * 1024) < minMb) {
+        console.debug("[ADL] 小于 min_mb，留给浏览器", item.url, item.fileSize);
+        return;
+      }
+    }
+  } catch (_) {}
+
+  // 🔴 先把浏览器自己这条下载掐掉，**再去**投递（用户 m28163）。
+  //
+  // 投递是网络往返：要问 /bridge、要换 token、ADL 没开时 launchAdl 还要轮询
+  // 最多 12 秒。小文件在这个窗口里早就下完了 —— 用户看到的现象就是
+  // "浏览器下载完成了，我们的下载器才弹出来"，等于两份一起下。
+  // 所以这里先 cancel（同步语义上最先发出），投递失败再把这条下载还回浏览器。
+  try {
+    await chrome.downloads.cancel(item.id);
+  } catch (e) {
+    console.warn("[ADL] 取消浏览器下载失败", e);
+  }
+
   const ok = await deliver(item.url, {
     size: item.fileSize,
     referer: item.referrer,
     out: baseName(item.filename) || undefined,
   });
-  if (ok) {
-    try {
-      await chrome.downloads.cancel(item.id);
+
+  try {
+    if (ok) {
       await chrome.downloads.erase({ id: item.id });
-    } catch (e) {
-      console.warn("[ADL] 取消浏览器下载失败", e);
+    } else {
+      // 交不出去（ADL 没开、被规则拦下等）→ 还回浏览器，别让用户点了没东西。
+      await chrome.downloads.erase({ id: item.id });
+      await chrome.downloads.download({ url: item.url, conflictAction: "overwrite" });
     }
+  } catch (e) {
+    console.warn("[ADL] 收尾失败", e);
   }
 });
 

@@ -3353,8 +3353,11 @@ impl App {
                 //   自己的关闭按钮在右上角」）。无边框之后拖动靠
                 // `ViewportCommand::StartDrag` 自己在标题条上补。
                 .with_decorations(false)
-                // 置顶 = 用户 m27046 说的"没有置顶，还是在后台静默弹窗"。
-                .with_always_on_top()
+                // 不再 always-on-top（用户 m28163：「这个新建弹窗一直是置顶的有点
+                // 难受，可以不用让他一直置顶」）。原来用置顶是为了解决"被浏览器压
+                // 在后面看不见"（m27046），现在改成**只在出现的那一刻抢一次焦点**
+                // 就够：`with_active(true)` 会把它提到前台并聚焦，之后用户切到浏览器
+                // 它就老老实实待着，不会一直压在最上面。
                 .with_icon(crate::make_window_icon());
             if !w.activated {
                 // 第一次出现时激活 + 摆到屏幕中间，之后不再抢焦点
