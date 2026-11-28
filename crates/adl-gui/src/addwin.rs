@@ -1,0 +1,667 @@
+//! 「新建下载」= 每个下载一个**独立小窗**（IDM 那种），不再是主窗口里的居中弹窗。
+//!
+//! 用户 m27046：
+//! 「我想我们下载东西会多点好几次就是每次弹窗都是一个新建下载（不是固定一个
+//!   窗口，是可拖动的多个窗口，就如同 idm）这个新建下载可以优化一下，不用这么
+//!   大，而且可以显示下载的文件和名字那些的（先提前发一个过去获取文件名字那些
+//!   的然后显示到我们这边新建下载，其他的 user-agent 那些可以塞到新建下载的
+//!   高级选项就是开一个手风琴的那种，点开就展开显示里面的设置，每一个都是
+//!   单独的）。」
+//!
+//! 所以这里做三件事：
+//! 1. **真窗口**：走 `egui::Context::show_viewport_immediate` 开操作系统窗口，
+//!    自带标题栏（能拖、能被任务栏单独切换），`with_always_on_top` 让它压住浏览器
+//!    —— 之前是主窗口里的 Modal，主窗口在后台时弹出来用户根本看不见。
+//! 2. **先探测再显示**：窗口一出现就发一个 `Range: bytes=0-0` 的探测请求，
+//!    把 `Content-Disposition` / URL 末段解析出的文件名和总大小显示出来，
+//!    不用等下载开始才知道自己在下什么。
+//! 3. **高级选项手风琴**：UA / Referer / Cookie / 目录默认折起来，房子小、字少；
+//!    点开才展开。
+//!
+//! 每个窗口的字段全是自己的（`AddWin`），所以同时开三个互不干扰 —— 用户可能
+//! 一次点好几个下载。
+
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::{json, Value};
+
+use crate::Gui;
+
+/// 小窗宽度（逻辑像素）。窗口整体按"一张固定大小的卡片"来做，
+/// 用户只能拖动位置、不能拉伸 —— 所以他 m27685 说的"固定大小的卡片"。
+pub const WIN_W: f32 = 440.0;
+/// 高级选项收起时的高度。
+pub const COLLAPSED_H: f32 = 320.0;
+/// 高级选项展开时的高度（四个输入框 + 一句 hint）。
+pub const EXPANDED_H: f32 = 520.0;
+
+/// 探测结果（窗口里显示"文件名 + 大小"）。
+#[derive(Debug, Clone, Default)]
+pub struct ProbeOut {
+    /// 解析出来的文件名（Content-Disposition 优先，其次 URL 末段）。
+    pub name: Option<String>,
+    /// 总字节数；`None` = 服务器没给（chunked）。
+    pub total: Option<u64>,
+    /// 支不支持 Range（能不能多连接）。
+    pub ranges: bool,
+    /// 失败原因（只有 `Err` 才有）。
+    pub error: Option<String>,
+}
+
+/// 一个「新建下载」小窗的全部状态。
+pub struct AddWin {
+    pub id: u64,
+    pub url: String,
+    pub out: String,
+    pub dir: String,
+    pub ua: String,
+    pub referer: String,
+    pub cookies: String,
+    /// 高级选项手风琴展开没有。
+    pub advanced: bool,
+    /// 探测进度。
+    pub probe: ProbeOut,
+    pub probing: bool,
+    pub probe_rx: Option<Receiver<ProbeOut>>,
+    /// 上一次地址变更的时刻，用来做输入防抖（停止输入 ~700ms 才去探测）。
+    pub last_edit: Instant,
+    /// 上一次已探测过的地址，避免同一地址反复探测。
+    pub probed_url: String,
+    /// 目录选择框的接收端（和设置页那套一样，模态对话框必须丢子线程）。
+    pub pick_rx: Option<Receiver<Option<std::path::PathBuf>>>,
+    /// 第一次画要保持置顶+激活，之后不再反复抢焦点。
+    pub activated: bool,
+    /// 已经开着的窗口又被同一个下载请求命中 —— 下一帧重新激活并提到前面
+    /// （用户 m27046 那套「点了没反应就多点几下」会连发同一个地址，
+    /// 不能只把新字段塞进去、窗口却还压在浏览器后面）。
+    pub reactivated: bool,
+    /// 上一次已经把窗口高度设成哪个档（`false` = 收起档，`true` = 展开档）。
+    ///
+    /// 只在「展开/收起」切换的那一帧发一次 `InnerSize`。
+    /// 🔴 早先是"内容比窗口高就长高、只增不减"，结果展开高级选项再收起来，
+    /// 窗口永远停在展开时的高度（用户 m27685 报的）。现在窗口是
+    /// **两档固定尺寸的卡片**，两个方向都精确落到目标高度。
+    pub size_for: bool,
+}
+
+impl AddWin {
+    /// 用户手动点「+ 新建下载」时开一个空窗口。
+    pub fn empty(id: u64) -> Self {
+        Self {
+            id,
+            url: String::new(),
+            out: String::new(),
+            dir: String::new(),
+            ua: String::new(),
+            referer: String::new(),
+            cookies: String::new(),
+            advanced: false,
+            probe: ProbeOut::default(),
+            probing: false,
+            probe_rx: None,
+            last_edit: Instant::now(),
+            probed_url: String::new(),
+            pick_rx: None,
+            activated: false,
+            reactivated: false,
+            size_for: false,
+        }
+    }
+
+    /// 浏览器接管带过来的预填窗口：地址/目录/UA/Referer/Cookie 都是现成的。
+    pub fn from_prefill(id: u64, p: crate::Prefill) -> Self {
+        let mut w = Self::empty(id);
+        w.url = p.url;
+        w.out = p.out;
+        w.dir = p.dir;
+        w.ua = p.user_agent;
+        w.referer = p.referer;
+        w.cookies = p.cookies;
+        w
+    }
+
+    /// 窗口标题：带上文件名，任务栏里能分辨是哪一条。
+    pub fn title(&self) -> String {
+        let name = if !self.out.trim().is_empty() {
+            self.out.trim().to_string()
+        } else if let Some(n) = &self.probe.name {
+            n.clone()
+        } else {
+            display_name_of_url(&self.url)
+        };
+        if name.is_empty() {
+            "新建下载 - ADL".to_string()
+        } else {
+            format!("新建下载 - {name} - ADL")
+        }
+    }
+
+    fn needs_probe(&self) -> bool {
+        let u = self.url.trim();
+        !u.is_empty()
+            && !self.probing
+            && u != self.probed_url
+            && (u.starts_with("http://") || u.starts_with("https://"))
+    }
+}
+
+/// 从 URL 猜显示名（和主窗口 `display_name_of_url` 同一逻辑，那边是私有的）。
+pub fn display_name_of_url(url: &str) -> String {
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
+    let tail = no_query.trim_end_matches('/');
+    let last = tail.rsplit('/').find(|s| !s.is_empty());
+    match last {
+        Some(s) => adl_core::path::percent_decode(s),
+        None => String::new(),
+    }
+}
+
+/// 在一个「新建下载」小窗里点出来的动作。窗口画完由主循环执行，
+/// 因为真正入队要碰 `Gui`（不能在小窗闭包里借）。
+pub enum WinAction {
+    /// 用户点了「开始下载」。
+    Start,
+    /// 用户关掉了窗口 / 点了取消。
+    Cancel,
+}
+
+/// 在子线程里探测 URL（拿文件名 + 大小）。
+///
+/// 为什么用 `gui.rt`：探测是异步的，主 UI 线程不能 await；而 tokio runtime
+/// 已经在 `Gui` 里建好了。结果通过 mpsc 回传，窗口每帧 `try_recv` 一下。
+pub fn spawn_probe(gui: &Arc<Gui>, url: String) -> Receiver<ProbeOut> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = gui.cfg.lock().unwrap().clone();
+    gui.rt.spawn(async move {
+        let out = probe_once(&cfg, &url).await;
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+async fn probe_once(cfg: &adl_app::config::Config, url: &str) -> ProbeOut {
+    let ua = if cfg.user_agent.trim().is_empty() {
+        adl_core::http::DEFAULT_UA
+    } else {
+        cfg.user_agent.as_str()
+    };
+    let proxy = if cfg.proxy.trim().is_empty() {
+        None
+    } else {
+        Some(cfg.proxy.as_str())
+    };
+    let client = match adl_core::http::build_client(ua, cfg.http1, proxy) {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeOut {
+                error: Some(e.to_string()),
+                ..Default::default()
+            }
+        }
+    };
+    match adl_core::probe::probe(&client, url).await {
+        Ok((p, meta)) => {
+            // 文件名优先级：Content-Disposition > URL 末段。
+            // 和引擎 `resolve_out_name` 的候选顺序保持一致，否则窗口上显示的
+            // 名字和真正落盘的名字会对不上。
+            let name = meta
+                .content_disposition
+                .as_deref()
+                .and_then(adl_core::path::filename_from_content_disposition)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let n = display_name_of_url(url);
+                    if n.is_empty() {
+                        None
+                    } else {
+                        Some(adl_core::path::sanitize_name(&n))
+                    }
+                });
+            ProbeOut {
+                name,
+                total: p.total(),
+                ranges: p.supports_ranges(),
+                error: None,
+            }
+        }
+        Err(e) => ProbeOut {
+            // 探测失败不该拦住用户 —— 有些站点对 Range 探测返回 403，
+            // 但正常 GET 能下。只把原因写在窗口里当提示。
+            error: Some(e.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+fn format_bytes(n: u64) -> String {
+    const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+/// 画一个小窗的全部内容。
+///
+/// 抽成自由函数（不借 `self`）是为了能在 `show_viewport_immediate` 的 `FnMut`
+/// 闭包里安全地拿到 `&mut AddWin` —— 闭包同时还要 `&Arc<Gui>` 去发探测请求，
+/// 借 `&mut App` 会撞借用检查。
+pub fn draw(
+    ui: &mut egui::Ui,
+    w: &mut AddWin,
+    gui: &Arc<Gui>,
+    ctx: &egui::Context,
+) -> Option<WinAction> {
+    let th = adl_ui::Theme::get();
+    let pal = th.palette;
+    let mut action: Option<WinAction> = None;
+
+    ui.set_opacity(1.0);
+
+    // 🔴 独立 viewport 是**新的原生窗口**，主窗口那套面板/框架一个都没有，
+    // 不自己铺底就是 eframe 的默认清屏色 `rgba(12,12,12,180)` —— 深色，
+    // `ink` 的深字直接看不见（第一版实测就是这样，整个窗口像块黑板）。
+    // 所以第一件事是整块刷成本主题的 `pal.bg`，再在四边留白里排控件。
+    let full = ui.max_rect();
+    // 圆角 + 描边跟主窗口的 `shell_frame` 一个调子，看起来像一张卡片。
+    ui.painter().rect_filled(
+        full,
+        egui::CornerRadius::same(10),
+        pal.bg,
+    );
+    ui.painter().rect_stroke(
+        full.shrink(0.5),
+        egui::CornerRadius::same(10),
+        egui::Stroke::new(1.0, pal.line),
+        egui::StrokeKind::Inside,
+    );
+
+    // ── 自绘标题栏（用户 m27685：不要 Windows 那套标题，只留一个关闭按钮）──
+    //
+    // `with_decorations(false)` 之后系统不再给"拖标题栏移动窗口"，得自己用
+    // `ViewportCommand::StartDrag` 补回来 —— 和主窗口无边框时同一套做法。
+    let bar = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), 34.0));
+    let bar_resp = ui.interact(
+        bar,
+        ui.scope_id().with("adl_add_bar"),
+        egui::Sense::click_and_drag(),
+    );
+    if bar_resp.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+
+    // 关闭按钮（右上角，20×20 命中区）。叉号用手画两条线：
+    // 中文字体没有 `✕` 字形，直接写字符会变成空方块。
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(full.right() - 22.0, bar.center().y),
+        egui::vec2(22.0, 22.0),
+    );
+    let close_resp = ui.interact(close_rect, ui.scope_id().with("adl_add_close"), egui::Sense::click());
+    if close_resp.hovered() {
+        ui.painter().rect_filled(
+            close_rect,
+            egui::CornerRadius::same(6),
+            egui::Color32::from_rgb(0xC4, 0x2B, 0x1C),
+        );
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let x_col = if close_resp.hovered() {
+        egui::Color32::WHITE
+    } else {
+        pal.muted
+    };
+    let c = close_rect.center();
+    let s = 4.0;
+    let xs = egui::Stroke::new(1.3, x_col);
+    ui.painter().line_segment(
+        [egui::pos2(c.x - s, c.y - s), egui::pos2(c.x + s, c.y + s)],
+        xs,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x + s, c.y - s), egui::pos2(c.x - s, c.y + s)],
+        xs,
+    );
+    if close_resp.clicked() {
+        action = Some(WinAction::Cancel);
+    }
+
+    // 标题放左，跟着拖动区一起走。
+    ui.painter().text(
+        egui::pos2(full.left() + 14.0, bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        "新建下载",
+        egui::FontId::proportional(th.text.small),
+        pal.muted,
+    );
+    if bar_resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if bar_resp.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
+    // 内容区从标题栏下面开始。
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(full.left() + 14.0, full.top() + 34.0),
+        egui::pos2(full.right() - 14.0, full.bottom() - 12.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+
+    // 探测结果回收（每帧看一眼，别阻塞）。放在最前面：同一帧就能显示出来。
+    if let Some(rx) = &w.probe_rx {
+        match rx.try_recv() {
+            Ok(out) => {
+                w.probed_url = w.url.trim().to_string();
+                w.probe = out;
+                w.probing = false;
+                w.probe_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                w.probing = false;
+                w.probe_rx = None;
+            }
+        }
+    }
+
+    // 目录选择框的结果。
+    if let Some(rx) = &w.pick_rx {
+        match rx.try_recv() {
+            Ok(Some(p)) => {
+                w.dir = p.display().to_string().replace('\\', "/");
+                w.pick_rx = None;
+            }
+            Ok(None) => w.pick_rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => w.pick_rx = None,
+        }
+    }
+
+    // 输入防抖：地址停下来 700ms 才去探测，避免每敲一个字符发一个请求。
+    if w.needs_probe() && w.last_edit.elapsed() >= Duration::from_millis(700) {
+        w.probing = true;
+        w.probe = ProbeOut {
+            name: None,
+            total: None,
+            ranges: false,
+            error: None,
+        };
+        w.probe_rx = Some(spawn_probe(gui, w.url.trim().to_string()));
+        ctx.request_repaint();
+    }
+    if w.probing {
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
+    // ── 头部：文件名（大字）+ 大小 ───────────────────────────────
+    let shown_name = if !w.out.trim().is_empty() {
+        w.out.trim().to_string()
+    } else if let Some(n) = &w.probe.name {
+        n.clone()
+    } else if w.probing {
+        "正在获取文件信息…".to_string()
+    } else {
+        display_name_of_url(&w.url)
+    };
+
+    ui.horizontal(|ui| {
+        let right_w = 96.0;
+        let name_w = (ui.available_width() - right_w).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(name_w, 26.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let mut rt = egui::RichText::new(if shown_name.is_empty() {
+                    "（等地址）".to_string()
+                } else {
+                    shown_name.clone()
+                })
+                .size(th.text.section)
+                // 🔴 `.strong()` 不带 `.color()` 会画成白字（本主题 active 是
+                // 白色），白底上整行看不见 —— 这个坑之前踩过两次。
+                .strong()
+                .color(pal.ink);
+                if shown_name.chars().count() > 34 {
+                    rt = rt.size(th.text.body);
+                }
+                ui.add(egui::Label::new(rt).truncate());
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let size_txt = match (w.probe.total, w.probing) {
+                (Some(t), _) => format_bytes(t),
+                (None, true) => "…".to_string(),
+                (None, false) => "大小未知".to_string(),
+            };
+            // `badge` 的第三个参数同时当**文字色**和**底色**（内部
+            // `gamma_multiply(0.12)` 压成浅底）。所以这里必须给实色
+            // `pal.accent`，给 `accent_soft`（#E2F1ED）会得到"近白字贴白底"。
+            adl_ui::widgets::badge(ui, &size_txt, pal.accent);
+        });
+    });
+
+    // 一句话说明（服务器支不支持多连接 / 探测失败原因）。
+    if let Some(e) = &w.probe.error {
+        adl_ui::widgets::hint(ui, &format!("预取文件信息失败（不影响下载）：{e}"));
+    } else if !w.probing && w.probe.total.is_some() {
+        adl_ui::widgets::hint(
+            ui,
+            if w.probe.ranges {
+                "服务器支持分段，会用多连接下载。"
+            } else {
+                "服务器不支持分段，只能单连接顺序下载。"
+            },
+        );
+    }
+
+    ui.add_space(8.0);
+
+    // ── 地址 ────────────────────────────────────────────────────
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut w.url)
+            .hint_text("https://…")
+            .desired_width(f32::INFINITY),
+    );
+    if r.changed() {
+        w.last_edit = Instant::now();
+        w.probed_url.clear();
+        // 用户手改了地址，之前探测出的文件名就不作数了。
+        w.probe = ProbeOut::default();
+    }
+    // 地址框里按回车 = 直接开始（和旧弹窗一致的习惯）。
+    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        action = Some(WinAction::Start);
+    }
+
+    ui.add_space(6.0);
+
+    // ── 保存到 ──────────────────────────────────────────────────
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("保存到").color(pal.muted));
+        let pick_w = 62.0;
+        let edit_w = (ui.available_width() - pick_w - 8.0).max(80.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut w.dir)
+                .hint_text("默认下载目录")
+                .desired_width(edit_w),
+        );
+        if ui.button("选择…").clicked() {
+            w.pick_rx = Some(crate::start_pick_folder());
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // ── 高级选项（手风琴）──────────────────────────────────────
+    //
+    // 🔴 不要用 `▸` / `▾` 这种几何字符：主题的中文字体（simhei）没有这些字形，
+    // 渲染出来是个空方块 —— 本工程里所有的箭头/叉号/三点都是手画的线段。
+    // 这里画一个 9×9 的三点小三角，展开朝下、收起朝右。
+    let head = ui.horizontal(|ui| {
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::click());
+        let c = r.center();
+        let col = if resp.hovered() { pal.accent } else { pal.muted };
+        let pts = if w.advanced {
+            vec![
+                egui::pos2(c.x - 4.0, c.y - 2.0),
+                egui::pos2(c.x + 4.0, c.y - 2.0),
+                egui::pos2(c.x, c.y + 3.0),
+            ]
+        } else {
+            vec![
+                egui::pos2(c.x - 2.0, c.y - 4.0),
+                egui::pos2(c.x + 3.0, c.y),
+                egui::pos2(c.x - 2.0, c.y + 4.0),
+            ]
+        };
+        ui.painter()
+            .add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+        let lbl = ui.add(
+            egui::Label::new(
+                egui::RichText::new("高级选项")
+                    .size(th.text.small)
+                    .color(if resp.hovered() {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    }),
+            )
+            .sense(egui::Sense::click()),
+        );
+        resp.union(lbl)
+    });
+    if head.inner.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if head.inner.clicked() {
+        w.advanced = !w.advanced;
+    }
+
+    if w.advanced {
+        ui.add_space(4.0);
+        // 缩进一点，视觉上从属于「高级选项」。
+        ui.indent("adl_add_adv", |ui| {
+            let fw = (ui.available_width() - 74.0).max(100.0);
+
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [70.0, 20.0],
+                    egui::Label::new(egui::RichText::new("文件名").color(pal.muted)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut w.out)
+                        .hint_text("留空自动推断")
+                        .desired_width(fw),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [70.0, 20.0],
+                    egui::Label::new(egui::RichText::new("User-Agent").color(pal.muted)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut w.ua)
+                        .hint_text("留空用设置里的默认 UA")
+                        .desired_width(fw),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [70.0, 20.0],
+                    egui::Label::new(egui::RichText::new("Referer").color(pal.muted)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut w.referer)
+                        .hint_text("防盗链站点需要")
+                        .desired_width(fw),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [70.0, 20.0],
+                    egui::Label::new(egui::RichText::new("Cookie").color(pal.muted)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut w.cookies)
+                        .hint_text("需要登录的站点")
+                        .desired_width(fw),
+                );
+            });
+            ui.add_space(2.0);
+            adl_ui::widgets::hint(
+                ui,
+                "浏览器接管时会自动带上这些，不用手填；这里改只影响这一单。",
+            );
+        });
+    }
+
+    // ── 底部按钮 ────────────────────────────────────────────────
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let can_start = !w.url.trim().is_empty();
+        if ui
+            .add_enabled(can_start, egui::Button::new("开始下载"))
+            .clicked()
+        {
+            action = Some(WinAction::Start);
+        }
+        if ui.button("取消").clicked() {
+            action = Some(WinAction::Cancel);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if w.probing {
+                ui.spinner();
+            }
+        });
+    });
+
+    }); // scope_builder(inner)
+
+    // ── 两档固定高度 ─────────────────────────────────────────────
+    //
+    // 用户 m27685：「展开了高级选项了之后再收起来会把窗口拉长，需要修复一下」
+    // + 「类似于固定大小的卡片一样的就行」。
+    //
+    // 所以不做"按内容自动长高"了 —— 那种做法只会往大里长，收起来自然回不去。
+    // 现在只有两档：收起 320、展开 510，两个方向都精确落到目标值，
+    // **而且只在档位切换的那一帧发命令**（每帧发会让用户手动拖拽失效）。
+    let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H };
+    if w.size_for != w.advanced {
+        w.size_for = w.advanced;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIN_W, want_h)));
+    }
+
+    action
+}
+
+/// 把小窗里的内容变成 `add_task` 认的参数。
+pub fn to_args(w: &AddWin) -> Value {
+    let blank = |s: &str| s.trim().is_empty();
+    json!({
+        "url": w.url.trim(),
+        "out": if blank(&w.out) { Value::Null } else { json!(w.out.trim()) },
+        "dir": if blank(&w.dir) { Value::Null } else { json!(w.dir.trim()) },
+        "user_agent": if blank(&w.ua) { Value::Null } else { json!(w.ua.trim()) },
+        "referer": if blank(&w.referer) { Value::Null } else { json!(w.referer.trim()) },
+        "cookies": if blank(&w.cookies) { Value::Null } else { json!(w.cookies.trim()) },
+    })
+}

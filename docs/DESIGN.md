@@ -3318,7 +3318,110 @@ probeBridge() → fetch 抛错 → catch 返回 null
 - 桌面端看不到请求 = 预检就被拒了，不是"扩展没发"。这两个方向的排查成本差了
   一个数量级，先看预检。
 
-### 13.26 待续
+### 13.26 「新建下载」改成 IDM 式独立小窗
+
+用户 m27046 原话：
+
+> 「这个新建的弹窗没有置顶，还是在后台静默弹窗新建下载的……而且我想我们下载东西会
+> 多点好几次就是每次弹窗都是一个新建下载（不是固定一个窗口，是可拖动的多个窗口，
+> 就如同 idm）这个新建下载可以优化一下，不用这么大，而且可以显示下载的文件和名字
+> 那些的（先提前发一个过去获取文件名字那些的然后显示到我们这边新建下载，其他的
+> user-agent 那些可以塞到新建下载的高级选项就是开一个手风琴的那种）」
+>
+> 后续 m27685：「展开了高级选项了之后再收起来会把窗口拉长，需要修复一下，还有我们
+> 可以不用这个 win 自带的标题那些，我们就留一个自己的关闭按钮在右上角就行了，
+> 就这个新建下载类似于固定大小的卡片一样的就行。」
+
+#### 13.26.1 为什么不能再是 Modal
+
+原来 `show_add_modal` 用 `egui::Modal` —— 它画在**主窗口的绘制层**里，所以：
+
+- 主窗口在浏览器后面 → 弹窗也在后面，用户点了下载"没反应"（m27046 报的就是这个）。
+- 一次点三个下载 → 三条都塞进同一个表单，只能一条一条改，没法并排看。
+
+改成真 OS 窗口就都不成立了：`Context::show_viewport_immediate` 每次调用开一个
+独立的 winit window，`with_always_on_top()` 压住浏览器，任务栏里能单独切换。
+
+#### 13.26.2 每个下载一个窗，且同一个地址只留一个
+
+`App.add_wins: Vec<addwin::AddWin>` + `add_seq: u64` 取代了原来的
+`add_open: bool` 与 `f_url/f_out/f_ua/f_dir/f_referer/f_cookies` 六个字段。
+`Gui.pending_prefill` 被**取空**（`std::mem::take`）后一条一个窗口 ——
+一次连点三个不同下载就该出现三个窗。
+
+但同一个地址连点几下（用户以为没反应就多点了几次）不该堆出三个一模一样的窗，
+所以收到 prefill 时先按 `url.trim()` 查已在开的窗：命中就**只更新字段**
+（`out`/`ua`/`referer`/`cookies` 非空才覆盖 —— 浏览器这次带来的是新的，
+例如换了账号就是新 Cookie）、清掉 `probed_url` 重新探测、置 `reactivated = true`
+让下一帧 `with_active(true)` 把它提到前面；没命中才 `push` 新窗。
+
+#### 13.26.3 预探测：先把文件名和大小拿到，再让人点「开始下载」
+
+窗口一打开就在 `gui.rt` 上跑 `adl_core::probe::probe()`（和正式下载同一个探测
+函数，`Range: bytes=0-0`），把三个东西拿回来填进窗口：
+
+| 来源 | 用途 |
+| --- | --- |
+| `ProbeMeta.content_disposition` → `filename_from_content_disposition()` | 文件名优先取响应头（比 URL 末段准，重定向站点尤其明显） |
+| 兜底 `display_name_of_url()` + `sanitize_name()` | 响应头没给的时候从 URL 猜 |
+| `Probe::total()` | 右上角 `badge` 显示 `64.0 MB` / `大小未知` |
+| `Probe::supports_ranges()` | 提示「服务器支持分段，会用多连接下载。」 |
+
+探测失败**不阻断**（只记 `error` 显示一行红字）：有些站对 `Range: bytes=0-0`
+返 403、但普通 GET 能下，这种时候拦着不让点就是帮倒忙。
+
+输入有 **700ms 防抖**：`last_edit` 记最后一次改动时刻，`url != probed_url`
+且停手够久才发探测，否则边打字边发请求。
+
+#### 13.26.4 两档固定高度，不做"按内容长高"
+
+🔴 第一版是"内容比窗口高就 `ViewportCommand::InnerSize` 长高、只增不减"，结果
+**展开高级选项再收起来，窗口永远停在展开时的高度**（用户 m27685 报的）。
+根因：那种写法只能往大里长，收起来时内容变矮，条件不成立，就没人把窗口缩回去。
+
+现在窗口是**两档固定尺寸的卡片**（`addwin::WIN_W/COLLAPSED_H/EXPANDED_H` =
+440 / 320 / 520），两个方向都精确落到目标值，而且**只在档位切换的那一帧发一次
+`InnerSize`**（每帧发会让用户手动拖拽失效）：
+
+```rust
+let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H };
+if w.size_for != w.advanced {
+    w.size_for = w.advanced;
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIN_W, want_h)));
+}
+```
+
+`ViewportBuilder` 侧对应 `.with_resizable(false)` + 三个尺寸都写死，用户拖不动边。
+
+#### 13.26.5 无边框之后的三件事全得自己补
+
+`.with_decorations(false)`（m27685：「可以不用这个 win 自带的标题那些」）之后：
+
+1. **拖动** —— `ui.interact(bar, .., Sense::click_and_drag())`，
+   `drag_started()` 时发 `ViewportCommand::StartDrag`，hover 变 `CursorIcon::Grab`。
+2. **关闭按钮** —— 右上角 22×22 自绘，hover 才显出 `#C42B1C` 红底 + 白叉
+   （和主窗口的 `window_button` 同一套观感）。
+3. **背景** —— 🔴 独立 viewport **不继承主窗口的面板/卡片框架**，第一版直接拿主
+   窗口主题的 `ink`（深色）画字，落在 eframe 默认清屏色 `rgba(12,12,12,180)` 上
+   完全看不见。现在 `draw()` 开头先
+   `painter.rect_filled(full, CornerRadius::same(10), pal.bg)` 铺底 + 描边。
+
+#### 13.26.6 复用教训
+
+- **`badge(ui, text, color)` 的 `color` 同时当文字色和底色**（内部
+  `color.gamma_multiply(0.12)` 做浅底）。传 `pal.accent_soft`(#E2F1ED) 就成了
+  "近白字贴白底"，徽章等于消失。要传 `pal.accent`。
+- **`ui.id()` 已废弃** → `ui.scope_id()`（eframe 0.37 会报 deprecated warning）。
+- **手绘三角**：simhei 没有 `▸`/`▾` 字形，手风琴箭头必须
+  `Shape::convex_polygon` 自己画（收起朝右三点、展开朝下三点，9×9 区域）。
+- **自动化测子窗口**：`EnumWindows` 按标题过滤 `新建下载` 能列出所有 add 窗。
+  🔴 **杀进程后旧窗口句柄可能还在**（同标题），点它会"没反应" —— 这是我这次
+  误判"按钮点不动"的真正原因。每次复测前先确认只有预期数量的窗口。
+- `cap.ps1` 只截主窗口；子窗口要自己 `GetWindowRect` + `Graphics.CopyFromScreen`，
+  而且 C# 里**不能引用 `System.Drawing`**（PS 5.1 的 `Add-Type` 编不到），
+  P/Invoke 只给坐标，截图用 PowerShell 的 `[System.Drawing.Bitmap]`。
+
+### 13.27 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

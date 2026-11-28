@@ -271,21 +271,29 @@ async function deliver(url, extra = {}) {
 // 点「重新下载」）时，Chrome 会把上次没下完的任务自动续传，每续一条都触发
 // 一次 onCreated —— 一屏老记录被当成新下载全塞进了 ADL（用户 m24756 报的 bug）。
 //
-// 续传/恢复的条目有几个共同特征，任意一条命中就说明不是新下载：
-//   · `exists === true`：目标文件已经躺在磁盘上了（原生下载没删掉才会这样）
-//   · `bytesReceived > 0`：事件到达时已经在收数据了，说明不是刚创建
-//   · `startTime` 早于几秒前：这是历史条目，不是刚刚点的
+// 🔴 判据里**绝对不能**用 `item.exists`
+// （用户 m26901 实测钉死）：新建下载在 `onCreated` 触发的那一刻，目标文件
+// 已经被浏览器建出来了，`exists` 直接就是 `true`。曾经第一版拿它当"续传"
+// 判据，结果把每一条新下载都判成历史条目全部跳过 —— 用户看到的就是
+// 「角标 ON，但浏览器自己下了」（m26734）。
+//
+// 也不能拿 `bytesReceived > 0` 当主判据：本地/局域网服务器太快，事件送到
+// service worker 时可能已经在收数据了。它只能作为"明显不是刚创建"的旁证，
+// 而且要配合时间戳一起看。
+//
+// 唯一可靠的信号是 `startTime`：历史/续传条目的开始时刻一定落在过去，
+// 而且一定早于本次浏览器会话启动的时刻。
 const FRESH_MS = 3000;
 
-// 上面三条还不够稳：Chrome 续传历史下载时，有时候 `startTime` 会被刷成
-// "现在"、`bytesReceived` 也可能还是 0、`exists` 也未必为真 —— 于是又被当成
-// 新下载（用户 m25107 第二次踩到，一屏 E_downloadxxxxx 涌进来）。
+// 只靠 `startTime` 也不够稳：Chrome 续传历史下载时，有时候 `startTime` 会被
+// 刷成"现在" —— 于是又被当成新下载（用户 m25107 第二次踩到，一屏
+// E_downloadxxxxx 涌进来）。
 //
 // 所以再加一道"本次浏览器 session"闸：service worker 启动时记一个时刻，
 // 只有 `startTime` **晚于**这个时刻的才算"这次开机之后新建的"。浏览器重启后
 // 自动续传的老条目，`startTime` 一定落在上一个 session 里，直接拦掉。
 //
-// 用 `chrome.storage.session`（MV3 内存级，关浏览器就没了），不能用户本地存储：
+// 用 `chrome.storage.session`（MV3 内存级，关浏览器就没了），不能用本地存储：
 // 那个是持久的，读到的会是"三天前那次开机"的时间，等于这道闸永远不生效。
 const SESSION_KEY = "adlSessionBootAt";
 
@@ -306,17 +314,18 @@ async function sessionBootAt() {
 }
 
 function looksResumed(item, bootAt) {
-  if (item.exists) return true;
-  if (typeof item.bytesReceived === "number" && item.bytesReceived > 0) return true;
-  if (item.startTime) {
-    const started = Date.parse(item.startTime);
-    if (!Number.isNaN(started)) {
-      if (nowMs() - started > FRESH_MS) return true;
-      // 比本次 session 还早 → 上一个 session 留下的历史条目。
-      // 留 5 秒余量：worker 被唤醒的时刻可能比事件的 startTime 稍晚一点点。
-      if (bootAt && started < bootAt - 5000) return true;
-    }
-  }
+  // 注意：这里**不看** `item.exists`（新下载也是 true，见上面的注释）。
+  if (!item.startTime) return false;
+  const started = Date.parse(item.startTime);
+  if (Number.isNaN(started)) return false;
+
+  // 比本次 session 启动还早 → 上一个 session 留下的历史/续传条目。
+  // 留 5 秒余量：worker 被唤醒的时刻可能比事件的 startTime 稍晚一点点。
+  if (bootAt && started < bootAt - 5000) return true;
+
+  // 早于几秒前（且当前 session 还没建立基线时）→ 历史条目。
+  if (!bootAt && nowMs() - started > FRESH_MS) return true;
+
   return false;
 }
 
@@ -387,10 +396,14 @@ function createMenus() {
 
 chrome.runtime.onInstalled.addListener(async () => {
   createMenus();
+  // 先把本次会话的基线时刻记下来，这样"上一个 session 的历史条目"里
+  // 的判断从一开始就是准的，而不是等第一条下载事件到了才懒建基线。
+  await sessionBootAt();
   await paintBadge(await getEnabled());
 });
 chrome.runtime.onStartup.addListener(async () => {
   createMenus();
+  await sessionBootAt();
   await paintBadge(await getEnabled());
 });
 
@@ -469,5 +482,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true; // 异步响应
 });
 
-// service worker 每次醒来都对一次角标（浏览器重启后角标状态可能丢）
+// service worker 每次醒来都对一次角标（浏览器重启后角标状态可能丢），
+// 顺便把本次会话的基线时刻补上（第一次装好时 onInstalled 才会跑）。
 paintBadge(getEnabled());
+sessionBootAt();

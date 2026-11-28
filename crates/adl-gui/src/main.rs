@@ -13,6 +13,7 @@
 // 打的插件加载日志、panic 回溯都能直接在终端里看到；release 下才藏起来。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod addwin;
 mod api_server;
 mod install;
 mod logfile;
@@ -206,23 +207,14 @@ enum Dispatch {
 struct App {
     gui: Arc<Gui>,
     tab: Tab,
-    // 添加下载表单（现在是弹窗，不再是页面）
-    add_open: bool,
-    f_url: String,
-    f_out: String,
-    /// 单次下载的 User-Agent 覆盖；空 = 用设置里的默认值
-    f_ua: String,
-    /// 单次下载的保存目录覆盖；空 = 用设置里的默认下载目录。
-    /// 后端 `add_task` 早就认 `args["dir"]`，这里只是把入口补上
-    /// （用户 m15179："每个文件单独的下载目录调整（新建下载页面）"）。
-    f_dir: String,
-    /// 浏览器接管进来的 Referer / Cookie。
-    ///
-    /// 表单里**不暴露**这两项（用户看了也不知道填什么），但接管时必须带上：
-    /// 防盗链站点少了 Referer 直接 403，需要登录的站点少了 Cookie 会下到
-    /// 登录页。所以只做"透明携带"，不进界面。
-    f_referer: String,
-    f_cookies: String,
+    // 「新建下载」= 每个下载一个独立小窗（见 `addwin.rs`）。
+    //
+    // 用户 m27046：「每次弹窗都是一个新建下载（不是固定一个窗口，是可拖动的
+    // 多个窗口，就如同 idm）」。所以这里不再是一组 `f_*` 字段 + 一个
+    // `add_open: bool`，而是一个窗口列表 —— 同时开三个互不干扰。
+    add_wins: Vec<addwin::AddWin>,
+    /// 给新窗口分 id（窗口身份、ViewportId 都用它）。
+    add_seq: u64,
     // 设置表单
     s_dir: String,
     s_conn: u64,
@@ -309,10 +301,11 @@ struct App {
     ///
     /// `SHBrowseForFolderW` 是模态阻塞调用，不能在有绘制的时候跑，
     /// 所以丢进独立线程、把结果从这个 channel 收回来。
+    ///
+    /// 这个接收端只服务**设置页的默认下载目录**：新建下载小窗自己有
+    /// 一份（`addwin::AddWin.pick_rx`），因为小窗可能同时开好几个，
+    /// 共用一个接收端会把 A 窗选的目录填到 B 窗。
     pick_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
-    /// 上面那个接收端当前服务的是谁：`true` = 新建下载弹窗的目录，
-    /// `false` = 设置页的默认下载目录。两处共用一个 `pick_rx`。
-    pick_to_add: bool,
     /// 正在进行的"从压缩包安装插件"。
     ///
     /// 选文件 + 解包都是阻塞动作（系统对话框要等人点，解包要读磁盘），
@@ -425,7 +418,7 @@ struct BulkAsk {
 /// `SHBrowseForFolderW` / `osascript choose folder` 都是**模态阻塞**的：
 /// 直接在 `update` 里调用，整个界面会连重绘都停住（用户看到的是一张卡死的
 /// 旧画面，连"取消"都点不了）。所以必须离开主线程，等结果回来再写回字段。
-fn start_pick_folder() -> std::sync::mpsc::Receiver<Option<std::path::PathBuf>> {
+pub(crate) fn start_pick_folder() -> std::sync::mpsc::Receiver<Option<std::path::PathBuf>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let picked = platform::pick_folder("选择下载目录");
@@ -597,7 +590,7 @@ impl App {
 
         // ADL_TAB 仅用于开发/截图脚本直达某个页面，不写进文档：
         //   home | tasks | plugins | notices | terminal | settings | add | plugin:<pluginId>:<pageId>
-        // `add` 现在打开弹窗而不是切页。
+        // `add` 现在开一个小窗而不是切页。
         let mut add_open = false;
         let initial_tab = match std::env::var("ADL_TAB").unwrap_or_default().as_str() {
             "add" => {
@@ -630,13 +623,12 @@ impl App {
         Self {
             gui,
             tab: initial_tab,
-            add_open,
-            f_url: String::new(),
-            f_out: String::new(),
-            f_ua: String::new(),
-            f_dir: String::new(),
-            f_referer: String::new(),
-            f_cookies: String::new(),
+            add_wins: if add_open {
+                vec![addwin::AddWin::empty(0)]
+            } else {
+                Vec::new()
+            },
+            add_seq: if add_open { 1 } else { 0 },
             s_dir: cfg.dir.clone(),
             s_conn: cfg.connections as u64,
             s_limit: cfg.limit,
@@ -696,7 +688,6 @@ impl App {
             notices: notice::Store::load(),
             toast: None,
             pick_rx: None,
-            pick_to_add: false,
             zip_rx: None,
             task_search: String::new(),
             task_filter: cfg.task_filter.clone(),
@@ -772,14 +763,22 @@ impl App {
         }
     }
 
-    fn do_add(&mut self) {
-        if self.f_url.trim().is_empty() {
+    /// 把一个「新建下载」小窗里的内容提交成任务，成功后关掉那个小窗。
+    ///
+    /// 用户 m27046 要的是"每个下载一个小窗"，所以入口是窗口 id 而不是
+    /// 一份全局表单：小窗里的字段本来就互不相干，提交也只影响自己那一条。
+    fn do_add_win(&mut self, wid: u64) {
+        let Some(w) = self.add_wins.iter().find(|w| w.id == wid) else {
+            return;
+        };
+        let url = w.url.trim().to_string();
+        if url.is_empty() {
             self.set_status("请填写下载地址", true);
             return;
         }
         // 多行粘贴 = 批量添加。文件名/UA/目录只对单条有意义，批量时忽略。
-        if self.f_url.contains('\n') {
-            let (ok, errs) = add_batch(&self.gui, &self.f_url);
+        if url.contains('\n') {
+            let (ok, errs) = add_batch(&self.gui, &url);
             if ok == 0 && !errs.is_empty() {
                 self.set_status(format!("一条都没加进去：{}", errs[0]), true);
                 return;
@@ -790,33 +789,11 @@ impl App {
                 format!("已添加 {ok} 条，跳过 {} 条（{}）", errs.len(), errs[0])
             };
             self.set_status(msg, false);
-            self.f_url.clear();
-            self.f_out.clear();
-            self.f_ua.clear();
-            self.f_dir.clear();
-            self.f_referer.clear();
-            self.f_cookies.clear();
-            self.add_open = false;
+            self.add_wins.retain(|w| w.id != wid);
             self.tab = Tab::Tasks;
             return;
         }
-        let out = self.f_out.trim();
-        let ua = self.f_ua.trim();
-        let dir = self.f_dir.trim();
-        // Referer / Cookie 只可能来自浏览器接管（表单里没有入口），
-        // 用户手动新建时它们恒为空，传 Null 出去 backend 会自己忽略。
-        let referer = self.f_referer.trim();
-        let cookies = self.f_cookies.trim();
-        let args = json!({
-            "url": self.f_url.trim(),
-            "out": if out.is_empty() { Value::Null } else { json!(out) },
-            // 留空 = Value::Null，引擎会退回设置里的默认 UA
-            "user_agent": if ua.is_empty() { Value::Null } else { json!(ua) },
-            // 留空 = 用设置里的默认下载目录（add_task 里 `.filter(!is_empty)`）
-            "dir": if dir.is_empty() { Value::Null } else { json!(dir) },
-            "referer": if referer.is_empty() { Value::Null } else { json!(referer) },
-            "cookies": if cookies.is_empty() { Value::Null } else { json!(cookies) },
-        });
+        let args = addwin::to_args(w);
         match add_task(&self.gui, &args) {
             Ok(v) => {
                 let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -826,13 +803,7 @@ impl App {
                 } else {
                     self.set_status(format!("已添加任务 #{id}"), false);
                 }
-                self.f_url.clear();
-                self.f_out.clear();
-                self.f_ua.clear();
-                self.f_dir.clear();
-                self.f_referer.clear();
-                self.f_cookies.clear();
-                self.add_open = false;
+                self.add_wins.retain(|w| w.id != wid);
                 self.tab = Tab::Tasks;
             }
             Err(e) => self.set_status(e, true),
@@ -1441,22 +1412,17 @@ impl eframe::App for App {
         // 目录选择框的结果（用户可能还在选，`try_recv` 没东西就是还没选完）。
         // 选完就回填到设置页的输入框里 —— 这里只改草稿 `s_dir`，
         // 还得点「保存设置」才真正落盘，跟手打路径一个待遇。
+        //
+        // 新建下载小窗的目录选择不在这里：每个小窗有自己的接收端
+        // （`AddWin.pick_rx`），否则同时开两个窗会把目录填串。
         if let Some(rx) = &self.pick_rx {
             if let Ok(picked) = rx.try_recv() {
                 if let Some(p) = picked {
                     // 存成带正斜杠的路径：TOML 里反斜杠是转义符，
                     // 用户手改配置文件时最容易在这里踩坑。
-                    let s = p.display().to_string().replace('\\', "/");
-                    // 同一个接收端服务两处入口：设置页的默认目录、
-                    // 新建下载弹窗里的单次目录。`pick_to_add` 记住是谁发起的。
-                    if self.pick_to_add {
-                        self.f_dir = s;
-                    } else {
-                        self.s_dir = s;
-                    }
+                    self.s_dir = p.display().to_string().replace('\\', "/");
                 }
                 self.pick_rx = None;
-                self.pick_to_add = false;
             } else {
                 // 对话框开着的时候界面也得继续呼吸（不然用户以为程序死了）
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -1813,30 +1779,46 @@ impl eframe::App for App {
             self.notify(level, title, body);
         }
 
-        // 浏览器接管要求"先弹确认"的请求：填进新建下载弹窗。
+        // 浏览器接管送来的"先弹确认"请求：每条开一个独立小窗。
         //
-        // 一次取一条就够 —— 用户同时点两三个下载的情况很少，而弹窗只有
-        // 一个；剩下的留在队列里，下一个 repaint 再取。取到就 `request_repaint`
-        // 保证弹窗真的画出来（窗口可能正缩在托盘里）。
-        let prefill = {
+        // 用户 m27046：「每次弹窗都是一个新建下载（不是固定一个窗口，是可拖动
+        // 的多个窗口，就如同 idm）」。所以这里是**取空队列**，一条一个窗口 ——
+        // 一次连点三个下载就该出现三个窗，而不是排着队共用同一个弹窗。
+        let prefills: Vec<Prefill> = {
             let mut q = self.gui.pending_prefill.lock().unwrap();
-            if q.is_empty() {
-                None
-            } else {
-                Some(q.remove(0))
-            }
+            std::mem::take(&mut *q)
         };
-        if let Some(p) = prefill {
-            self.f_url = p.url;
-            self.f_out = p.out;
-            self.f_dir = p.dir;
-            self.f_ua = p.user_agent;
-            // referer / cookies 没有对应输入框（表单里不暴露），但接管时必须
-            // 带上，否则防盗链站点直接 403。存在 App 上，`do_add` 时一起提交。
-            self.f_referer = p.referer;
-            self.f_cookies = p.cookies;
-            self.add_open = true;
-            self.tab = Tab::Tasks;
+        for p in prefills {
+            // 同一个地址反复点（浏览器里连点几下、或者上一次的窗还开着）不该
+            // 堆出好几个一模一样的窗 —— 只把已经开着的那一个提到前面来，
+            // 并把浏览器这次带过来的 UA / Referer / Cookie 覆盖上去（这些
+            // 字段比上次的更新，例如换了账号就是新 Cookie）。
+            if let Some(old) = self
+                .add_wins
+                .iter_mut()
+                .find(|w| !w.url.trim().is_empty() && w.url.trim() == p.url.trim())
+            {
+                if !p.out.trim().is_empty() {
+                    old.out = p.out.clone();
+                }
+                if !p.user_agent.trim().is_empty() {
+                    old.ua = p.user_agent.clone();
+                }
+                if !p.referer.trim().is_empty() {
+                    old.referer = p.referer.clone();
+                }
+                if !p.cookies.trim().is_empty() {
+                    old.cookies = p.cookies.clone();
+                }
+                // 重新探测一次：上次可能是失败态，现在服务器换了也说不定。
+                old.probed_url.clear();
+                old.reactivated = true;
+                ctx.request_repaint();
+                continue;
+            }
+            let id = self.add_seq;
+            self.add_seq += 1;
+            self.add_wins.push(addwin::AddWin::from_prefill(id, p));
             ctx.request_repaint();
         }
 
@@ -1844,9 +1826,8 @@ impl eframe::App for App {
         self.show_toast(&ctx);
 
         // 弹窗淡入：先根据"当前开着哪个 overlay"确定身份，再决定透明度。
-        let overlay = if self.add_open {
-            1
-        } else if self.close_ask.is_some() {
+        // 新建下载已经是独立窗口了，不参与主窗口的淡入。
+        let overlay = if self.close_ask.is_some() {
             2
         } else if self.del_ask.is_some() {
             3
@@ -1860,10 +1841,8 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        // 添加下载弹窗
-        if self.add_open {
-            self.show_add_modal(&ctx);
-        }
+        // 新建下载小窗（每个一个原生窗口，置顶）
+        self.show_add_windows(&ctx);
 
         // 关闭行为首次询问
         if self.close_ask.is_some() {
@@ -1944,10 +1923,11 @@ impl App {
         let (btn_rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), btn_h), egui::Sense::hover());
         if adl_ui::widgets::small_button(ui, btn_rect, "+ 新建下载", true) {
-            self.f_url.clear();
-            self.f_out.clear();
-            self.f_ua.clear();
-            self.add_open = true;
+            // 每次点都开一个**新**小窗，不复用旧的 —— 用户可能想一边下一个、
+            // 一边准备下另一个（m27046 要的 IDM 式多窗口）。
+            let id = self.add_seq;
+            self.add_seq += 1;
+            self.add_wins.push(addwin::AddWin::empty(id));
         }
         ui.add_space(12.0);
 
@@ -3339,116 +3319,92 @@ impl App {
         }
     }
 
-    /// 添加下载：改成居中弹窗（取代原来的整页表单）。
+    /// 新建下载：**每个下载一个独立小窗**（原生窗口、置顶、可拖动）。
     ///
-    /// 弹窗里两个输入框撑满宽度（URL 很长，不适合 form() 的定宽控件格），
-    /// 回车（或在地址框里 Enter）直接开始；Esc / 点背板 = 取消。
-    fn show_add_modal(&mut self, ctx: &egui::Context) {
-        let mut start = false;
-        let mut cancel = false;
-
-        let a = self.fade.alpha(FADE_SECS);
-        let resp = egui::Modal::new(egui::Id::unique("adl_add_modal"))
-            .frame(fade_frame(ctx, a))
-            // 背板也要跟着淡。`ui.set_opacity` 管不到它 —— 背板是在
-            // `Area::show` 里、进内容闭包之前就画好的。不传这个参数的话
-            // 观感是"背板啪一下变暗，内容慢慢浮出来"，像分两段渲染。
-            .backdrop_color(fade_color(egui::Color32::from_black_alpha(100), a))
-            .show(ctx, |ui| {
-            ui.set_opacity(a);
-            ui.set_width(520.0);
-            adl_ui::widgets::section_title(ui, "新建下载");
-            ui.add_space(12.0);
-
-            ui.label("下载地址");
-            ui.add_space(4.0);
-            // 多行 = 批量添加。用户 m18583：「批量添加的话可以添加一下多行黏贴」。
-            // 单行时行为和以前完全一样（回车即开始），多行时按行拆开逐条入队。
-            let multiline = self.f_url.contains('\n');
-            let url_edit = ui.add(
-                egui::TextEdit::multiline(&mut self.f_url)
-                    .hint_text("https://…（粘贴多行可以一次添加多条）")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(if multiline { 5 } else { 1 }),
-            );
-            if !multiline
-                && url_edit.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            {
-                start = true;
-            }
-            if multiline {
-                let n = self
-                    .f_url
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count();
-                adl_ui::widgets::hint(ui, &format!("已识别 {n} 条地址，会一起入队。"));
-            }
-
-            ui.add_space(12.0);
-            ui.label("保存文件名");
-            ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.f_out)
-                    .hint_text("可选，留空自动从地址 / 响应头推断，例如 ubuntu.iso")
-                    .desired_width(f32::INFINITY),
-            );
-
-            ui.add_space(12.0);
-            ui.label("保存到目录");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let pick_w = 92.0;
-                let edit_w = (ui.available_width() - pick_w - 8.0).max(80.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.f_dir)
-                        .hint_text("可选，留空用设置里的默认下载目录")
-                        .desired_width(edit_w),
-                );
-                if ui.button("选择…").clicked() {
-                    self.pick_rx = Some(start_pick_folder());
-                    self.pick_to_add = true;
-                }
-            });
-
-            ui.add_space(12.0);
-            ui.label("User-Agent");
-            ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.f_ua)
-                    .hint_text("可选，留空用设置里的默认 UA（已伪装成 Chrome）")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(4.0);
-            adl_ui::widgets::hint(
-                ui,
-                "有些站点只认特定客户端（比如某网盘、某论坛的专用 UA），这里填了这一单就只用它。",
-            );
-
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                if ui.button("开始下载").clicked() {
-                    start = true;
-                }
-                if ui.button("取消").clicked() {
-                    cancel = true;
-                }
-            });
-            ui.add_space(8.0);
-            adl_ui::widgets::hint(
-                ui,
-                "浏览器插件接管时会自动带着来源、Cookie 等，无需手动填。",
-            );
-        });
-
-        if resp.should_close() {
-            cancel = true;
+    /// 用户 m27046：「每次弹窗都是一个新建下载（不是固定一个窗口，是可拖动的
+    /// 多个窗口，就如同 idm）」。所以这里不再用主窗口里的 `egui::Modal`：
+    ///
+    /// - Modal 画在主窗口的绘制层里，主窗口在后台时它也在后台 —— 用户点了下载
+    ///   却看不见任何东西，只能靠托盘图标闪一下（m27046 报的就是这个）。
+    /// - 每个小窗走 `show_viewport_immediate` 开一个真 OS 窗口，带标题栏、能拖、
+    ///   能被任务栏单独切换，并且 `with_always_on_top` 压住浏览器。
+    ///
+    /// 窗口内容本身在 `addwin::draw` 里（不借 `self` 才能进闭包）。
+    fn show_add_windows(&mut self, ctx: &egui::Context) {
+        if self.add_wins.is_empty() {
+            return;
         }
-        if start {
-            self.do_add();
-        } else if cancel {
-            self.add_open = false;
+        let gui = self.gui.clone();
+        let mut started: Vec<u64> = Vec::new();
+        let mut closed: Vec<u64> = Vec::new();
+
+        for w in self.add_wins.iter_mut() {
+            let vid = egui::ViewportId::from_hash_of(("adl_add_win", w.id));
+            let mut vb = egui::ViewportBuilder::default()
+                .with_title(w.title())
+                // 固定大小的卡片（用户 m27685）：不可拉伸，高度只在
+                // 「高级选项」展开/收起时由 `addwin::draw` 发命令切换两档。
+                .with_inner_size([addwin::WIN_W, addwin::COLLAPSED_H])
+                .with_min_inner_size([addwin::WIN_W, addwin::COLLAPSED_H])
+                .with_max_inner_size([addwin::WIN_W, addwin::EXPANDED_H])
+                .with_resizable(false)
+                // 不要 Windows 那套标题栏 —— 自己画一个带关闭按钮的标题条
+                // （用户 m27685：「不用这个 win 自带的标题那些，我们就留一个
+                //   自己的关闭按钮在右上角」）。无边框之后拖动靠
+                // `ViewportCommand::StartDrag` 自己在标题条上补。
+                .with_decorations(false)
+                // 置顶 = 用户 m27046 说的"没有置顶，还是在后台静默弹窗"。
+                .with_always_on_top()
+                .with_icon(crate::make_window_icon());
+            if !w.activated {
+                // 第一次出现时激活 + 摆到屏幕中间，之后不再抢焦点
+                // （用户可能正在浏览器里点第二、第三个下载）。
+                vb = vb.with_active(true);
+                if let Some(pos) = centered_pos(ctx, addwin::WIN_W, addwin::COLLAPSED_H, w.id) {
+                    vb = vb.with_position(pos);
+                }
+                w.activated = true;
+                // 首帧就把档位记成"收起"，避免第一帧又发一次尺寸命令。
+                w.size_for = false;
+            } else if w.reactivated {
+                // 同一个地址又来了一次（用户以为没反应又点了一遍）：
+                // 把这个已经开着的窗提到前面，别让它压在浏览器后面。
+                vb = vb.with_active(true);
+                w.reactivated = false;
+            }
+
+            let mut act: Option<addwin::WinAction> = None;
+            let mut want_close = false;
+            ctx.show_viewport_immediate(vid, vb, |ui, _class| {
+                // `_class` 是 `ViewportClass::Immediate`（真窗口）；
+                // 如果哪天跑在 `embed_viewports` 的环境里（例如某些 Linux
+                // 后端），拿到的是 `EmbeddedWindow`，内容仍会画出来，只是
+                // 变成主窗口里的一个浮动块 —— 功能不丢，所以不用分支处理。
+                ui.set_width(ui.available_width());
+                ui.add_space(6.0);
+                act = addwin::draw(ui, w, &gui, ctx);
+                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                    want_close = true;
+                }
+            });
+
+            if want_close {
+                closed.push(w.id);
+                continue;
+            }
+            match act {
+                Some(addwin::WinAction::Start) => started.push(w.id),
+                Some(addwin::WinAction::Cancel) => closed.push(w.id),
+                None => {}
+            }
+        }
+
+        for id in started {
+            self.do_add_win(id);
+        }
+        if !closed.is_empty() {
+            self.add_wins.retain(|w| !closed.contains(&w.id));
+            ctx.request_repaint();
         }
     }
 
@@ -6168,13 +6124,31 @@ fn make_icon() -> Option<Icon> {
 ///
 /// 和托盘图标同一套几何，但画大一点：`with_icon` 给的是原图，系统按需缩放，
 /// 32×32 直接放大到 150% 缩放的任务栏会发虚，给 64×64 更稳。
-fn make_window_icon() -> egui::IconData {
+pub(crate) fn make_window_icon() -> egui::IconData {
     let size = 64;
     egui::IconData {
         rgba: icon_rgba(size),
         width: size,
         height: size,
     }
+}
+
+/// 新建下载小窗第一次出现时的摆放位置：屏幕正中，多个窗按 id 错开一点，
+/// 免得三个窗完全重叠成一个。
+///
+/// 拿不到 `monitor_size`（Wayland / 首帧）时返回 `None`，让系统自己决定。
+fn centered_pos(ctx: &egui::Context, w: f32, h: f32, seq: u64) -> Option<egui::Pos2> {
+    ctx.input(|i| {
+        let monitor = i.viewport().monitor_size?;
+        if monitor.x <= 1.0 || monitor.y <= 1.0 {
+            return None;
+        }
+        // 每多开一个窗往下右各挪 26px，最多错开 4 层，再多就回到原点重叠。
+        let step = 26.0 * (seq % 5) as f32;
+        let x = ((monitor.x - w) * 0.5 + step).max(0.0);
+        let y = ((monitor.y - h) * 0.5 - 40.0 + step).max(0.0);
+        Some(egui::pos2(x, y))
+    })
 }
 
 /// 确认图标是不是真的进了任务栏。
