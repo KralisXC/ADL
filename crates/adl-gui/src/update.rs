@@ -229,7 +229,7 @@ pub const MIRRORS: &[&str] = &[
 ///
 /// 只处理 `https://github.com/...` 这种形态 —— 别的域名原样返回，免得
 /// 把不相干的请求也塞给镜像。
-fn mirror_url(prefix: &str, url: &str) -> Option<String> {
+pub(crate) fn mirror_url(prefix: &str, url: &str) -> Option<String> {
     if url.starts_with("https://github.com/") {
         Some(format!("{prefix}{url}"))
     } else {
@@ -237,16 +237,36 @@ fn mirror_url(prefix: &str, url: &str) -> Option<String> {
     }
 }
 
+/// 下载新版 exe 过程中发回 UI 的消息。
+///
+/// 用户 m30744：「还有更新软件的下载进度和验证那些的」—— 原来这个下载只有
+/// "正在下载…"一个死文案，11 MB 走镜像也要十几秒，用户不知道它是卡住了还是
+/// 在动。所以拆成"下多少 / 在算哈希 / 结束"三条。
+pub enum DlMsg {
+    /// 已收到 `got` 字节，总共 `total`（0 = 服务器没给长度，画不出百分比）。
+    Progress { got: u64, total: u64 },
+    /// 字节收齐了，正在算 sha256 比对 GitHub 给的摘要。
+    Verifying,
+    /// 结束（Ok = 落盘路径）。
+    Done(Result<PathBuf, String>),
+}
+
 /// 下载新版 exe 到更新目录，返回落盘路径。
 ///
 /// `expect_sha256` 是 GitHub 官方摘要。给了它就**先试镜像**（快得多），
 /// 每一份都当场算哈希，对不上就丢掉换下一个；实在都不行再直连。
 /// 没给摘要时只走直连 —— 宁可慢，也不能让第三方决定我们装的是什么。
+///
+/// `on` 每收一块调用一次（已在内部限流，约每 256 KB 一次），
+/// 给 UI 画进度条用。
 pub async fn download_exe(
     client: &reqwest::Client,
     url: &str,
     expect_size: u64,
     expect_sha256: Option<&str>,
+    // `+ Send` 是必须的：`download_exe` 跑在 `Runtime::spawn` 出来的任务里，
+    // 那个 future 要求 `Send`，而回调会跨 await 存活。
+    on: &mut (dyn FnMut(DlMsg) + Send),
 ) -> Result<PathBuf, String> {
     let dir = update_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败: {e}"))?;
@@ -268,12 +288,12 @@ pub async fn download_exe(
         } else {
             "镜像"
         };
-        match fetch_one(client, u, expect_size).await {
-            Ok(bytes) => {
-                // 写盘后算哈希：`hash_file` 走 256 KB 缓冲分块读，
-                // 和下载链路的 SHA256 是同一套实现。
-                std::fs::write(&dest, &bytes).map_err(|e| format!("写入新版本失败: {e}"))?;
+        match fetch_one(client, u, expect_size, &dest, on).await {
+            Ok(()) => {
                 if let Some(want) = expect_sha256 {
+                    // 校验也报一声：11 MB 算 sha256 要几十毫秒，界面得知道
+                    // 现在是"在下"还是"在校验"，别让进度条卡在 100% 不懂在干嘛。
+                    on(DlMsg::Verifying);
                     let got = adl_core::hash_file(&dest)
                         .map_err(|e| format!("校验新版本失败: {e}"))?;
                     if !got.eq_ignore_ascii_case(want) {
@@ -300,12 +320,18 @@ pub async fn download_exe(
     })
 }
 
-/// 从一个地址把字节全取回来，顺手做大小校验。
+/// 从一个地址把字节流式写到 `dest`，边写边报进度，顺手做大小校验。
+///
+/// 为什么不像原来那样 `resp.bytes()` 一把收完：那样整个过程 UI 只能显示
+/// "正在下载…"，用户分不清是慢还是死了（用户 m30744 就是这么报的）。
+/// 现在每块直接写进文件，内存占用也只有一个 chunk（约 8~16 KB）。
 async fn fetch_one(
     client: &reqwest::Client,
     url: &str,
     expect_size: u64,
-) -> Result<Vec<u8>, String> {
+    dest: &Path,
+    on: &mut (dyn FnMut(DlMsg) + Send),
+) -> Result<(), String> {
     let resp = client
         .get(url)
         .send()
@@ -314,16 +340,39 @@ async fn fetch_one(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("{e}"))?;
+    // 镜像有时不给 content-length（chunked），那就退回清单里的期望大小。
+    let total = resp.content_length().unwrap_or(expect_size);
+
+    let mut f = std::fs::File::create(dest).map_err(|e| format!("建临时文件失败: {e}"))?;
+    let mut got: u64 = 0;
+    // 进度限流：每 256 KB 才发一次消息，否则每个 chunk 都发一条，
+    // 11 MB 下来就是上千条消息、上千次重绘。
+    const STEP: u64 = 256 * 1024;
+    let mut last_report: u64 = 0;
+    on(DlMsg::Progress { got: 0, total });
+
+    let mut resp = resp;
+    loop {
+        let chunk = resp.chunk().await.map_err(|e| format!("{e}"))?;
+        let Some(chunk) = chunk else { break };
+        std::io::Write::write_all(&mut f, &chunk).map_err(|e| format!("写入新版本失败: {e}"))?;
+        got += chunk.len() as u64;
+        if got - last_report >= STEP {
+            last_report = got;
+            on(DlMsg::Progress { got, total });
+        }
+    }
+    std::io::Write::flush(&mut f).map_err(|e| format!("写入新版本失败: {e}"))?;
+    drop(f);
+    on(DlMsg::Progress { got, total });
+
     // 大小对不上通常意味着下到一半断了，或者被 HTTP 中间层塞了错误页。
-    if expect_size > 0 && bytes.len() as u64 != expect_size {
+    if expect_size > 0 && got != expect_size {
         return Err(format!(
-            "大小不符（期望 {} 字节，实际 {} 字节）",
-            expect_size,
-            bytes.len()
+            "大小不符（期望 {expect_size} 字节，实际 {got} 字节）"
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(())
 }
 
 /// 把 `new_exe` 换成当前正在运行的可执行文件，然后由调用方退出程序。
@@ -425,21 +474,33 @@ pub fn start_check(gui: &Arc<Gui>, api: String) -> Receiver<Result<ReleaseInfo, 
 ///
 /// `sha256` 来自 release 清单（GitHub 官方 digest）。有它就能走镜像并在
 /// 落盘后强校验；没有就只能直连。
+///
+/// 进度走 `DlMsg`：下载百分比、开始校验、结束三态。
 pub fn start_download(
     gui: &Arc<Gui>,
     url: String,
     size: u64,
     sha256: Option<String>,
-) -> Receiver<Result<PathBuf, String>> {
+) -> Receiver<DlMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
     let rt_gui = Arc::clone(gui);
     let cfg_gui = Arc::clone(gui);
     rt_gui.rt.spawn(async move {
+        let tx_p = tx.clone();
+        let mut on = move |m: DlMsg| {
+            // UI 线程没了就没人收，send 失败直接忽略 —— 不能让它拖住下载。
+            if matches!(m, DlMsg::Done(_)) {
+                return;
+            }
+            let _ = tx_p.send(m);
+        };
         let out = match update_client(&cfg_gui) {
-            Ok(client) => download_exe(&client, &url, size, sha256.as_deref()).await,
+            Ok(client) => {
+                download_exe(&client, &url, size, sha256.as_deref(), &mut on).await
+            }
             Err(e) => Err(e),
         };
-        let _ = tx.send(out);
+        let _ = tx.send(DlMsg::Done(out));
     });
     rx
 }

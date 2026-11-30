@@ -205,14 +205,33 @@ pub async fn fetch_index(client: &reqwest::Client, url: &str) -> Result<(Vec<Ent
     parse_index(&text)
 }
 
+/// 装一个市场条目时发回界面的消息。
+///
+/// 用户 m30744：「还有就是插件市场的下载进度，安装进度，与验证进度」——
+/// 媒体插件那个包 29 MB，原来界面上只有一句「安装中…」，看不出是在下载、
+/// 在校验、还是在解包。
+pub enum MarketMsg {
+    /// 正在下载：已收 `got` 字节，总共 `total`（0 = 服务器没给长度）。
+    Download { got: u64, total: u64 },
+    /// 字节收齐了，正在算 sha256 和索引里的哈希比对。
+    Verifying,
+    /// 校验通过，正在解包写盘。
+    Installing,
+    /// 结束（Ok = 插件 id）。
+    Done(Result<String, String>),
+}
+
 /// 下载 → 校验 → 解包。成功返回插件的 `id`。
 ///
 /// 中间那个 zip 落在 `app_data/cache/<id>-<version>.zip`，`install_zip` 装完
 /// 自己会把它删掉；校验失败则由这里负责清理，免得盘上留一堆下坏了的包。
+///
+/// `on` 会按阶段被调用多次，供界面画进度；下载阶段内部按 256 KB 限流。
 pub async fn download_and_install(
     client: &reqwest::Client,
     entry: &Entry,
     root: &std::path::Path,
+    on: &mut (dyn FnMut(MarketMsg) + Send),
 ) -> Result<String, String> {
     let cache = cache_dir();
     std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {e}"))?;
@@ -223,37 +242,84 @@ pub async fn download_and_install(
         .collect();
     let zip_path = cache.join(format!("{safe_id}-{}.zip", entry.version));
 
-    let resp = client
-        .get(&entry.zip)
-        .send()
-        .await
-        .map_err(|e| format!("下载插件包失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("插件包返回 HTTP {}", resp.status().as_u16()));
+    // 先试镜像，最后直连。
+    //
+    // 用户 m30744 之后实测：直连 GitHub 下这个 29 MB 的包只有 ~12 KB/s，
+    // 界面上进度条 95 秒才走到 11%。而 `update.rs` 里那套镜像早就验证过
+    // 5 MB/s，没道理让市场还傻等。
+    //
+    // 为什么这里敢走镜像：`entry.sha256` 来自**已经验签的** `index.json`
+    // （见 `fetch_index`，ed25519 签过），不是明文，也不是镜像给的。
+    // 所以镜像能改字节但改不了哈希，对不上就丢弃换下一个源。
+    let mut cands: Vec<(String, &'static str)> = crate::update::MIRRORS
+        .iter()
+        .filter_map(|p| crate::update::mirror_url(p, &entry.zip).map(|u| (u, "镜像")))
+        .collect();
+    cands.push((entry.zip.clone(), "直连"));
+
+    let mut last_err = String::new();
+    let mut resp: Option<reqwest::Response> = None;
+    for (url, via) in &cands {
+        match client.get(url).send().await {
+            Ok(r) if r.status().is_success() => {
+                resp = Some(r);
+                break;
+            }
+            Ok(r) => last_err = format!("{via}返回 HTTP {}", r.status().as_u16()),
+            Err(e) => last_err = format!("{via}下载失败: {e}"),
+        }
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取插件包失败: {e}"))?;
-    std::fs::write(&zip_path, &bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    let resp = resp.ok_or_else(|| format!("插件包取不到：{last_err}"))?;
+    // 索引里写了 `size_mb`，但那是给人看的粗略值；优先用服务器给的
+    // content-length，拿不到就退回 size_mb 换算（只用于画条，不参与校验）。
+    let total = resp
+        .content_length()
+        .unwrap_or_else(|| (entry.size_mb * 1024.0 * 1024.0) as u64);
+
+    // 边收边写，别像原来那样 `resp.bytes()` 一口气攒 29 MB 在内存里。
+    let mut got: u64 = 0;
+    const STEP: u64 = 256 * 1024;
+    let mut last_report: u64 = 0;
+    on(MarketMsg::Download { got: 0, total });
+    {
+        use std::io::Write;
+        let mut f =
+            std::fs::File::create(&zip_path).map_err(|e| format!("写入临时文件失败: {e}"))?;
+        let mut resp = resp;
+        loop {
+            let chunk = resp.chunk().await.map_err(|e| format!("读取插件包失败: {e}"))?;
+            let Some(chunk) = chunk else { break };
+            f.write_all(&chunk)
+                .map_err(|e| format!("写入临时文件失败: {e}"))?;
+            got += chunk.len() as u64;
+            if got - last_report >= STEP {
+                last_report = got;
+                on(MarketMsg::Download { got, total });
+            }
+        }
+        f.flush().map_err(|e| format!("写入临时文件失败: {e}"))?;
+    }
+    on(MarketMsg::Download { got, total });
 
     // 校验在解包之前。哈希不对说明包被换过（或者下坏了），两种都不能装。
-    let got = match adl_core::hash_file(&zip_path) {
+    on(MarketMsg::Verifying);
+    let got_hash = match adl_core::hash_file(&zip_path) {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_file(&zip_path);
             return Err(format!("校验哈希失败: {e}"));
         }
     };
-    if got != entry.sha256 {
+    if got_hash != entry.sha256 {
         let _ = std::fs::remove_file(&zip_path);
         return Err(format!(
             "插件包校验失败（期望 {}…，实际 {}…），已丢弃",
             &entry.sha256.chars().take(12).collect::<String>(),
-            &got.chars().take(12).collect::<String>()
+            &got_hash.chars().take(12).collect::<String>()
         ));
     }
 
+    on(MarketMsg::Installing);
     match crate::install::install_zip(&zip_path, root) {
         Ok(inst) => Ok(inst.id),
         Err(e) => {
@@ -315,20 +381,30 @@ pub fn start_fetch(gui: &Arc<Gui>, url: String) -> Receiver<Result<(Vec<Entry>, 
 }
 
 /// 后台装某个市场条目（下载 + 校验 + 解包），成功时回插件 id。
+///
+/// 进度走 `MarketMsg`：下载百分比 / 开始校验 / 开始解包 / 结束。
 pub fn start_install(
     gui: &Arc<Gui>,
     entry: Entry,
     root: PathBuf,
-) -> Receiver<Result<String, String>> {
+) -> Receiver<MarketMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
     let rt_gui = Arc::clone(gui);
     let cfg_gui = Arc::clone(gui);
     rt_gui.rt.spawn(async move {
+        let tx_p = tx.clone();
+        let mut on = move |m: MarketMsg| {
+            // 终值只由下面那条 `tx.send` 发，免得 UI 收到两条 Done。
+            if matches!(m, MarketMsg::Done(_)) {
+                return;
+            }
+            let _ = tx_p.send(m);
+        };
         let out = match market_client(&cfg_gui) {
-            Ok(client) => download_and_install(&client, &entry, &root).await,
+            Ok(client) => download_and_install(&client, &entry, &root, &mut on).await,
             Err(e) => Err(e),
         };
-        let _ = tx.send(out);
+        let _ = tx.send(MarketMsg::Done(out));
     });
     rx
 }

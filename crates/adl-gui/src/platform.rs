@@ -878,6 +878,239 @@ pub fn url_scheme_registered() -> bool {
     rc == 0 && size > 2
 }
 
+/// 让 Edge 别为 `adl://` 弹「此站点正在尝试打开 ADL 下载器」。
+///
+/// 用户 m30744：「还有就是没开软件的时候会这样弹，不能直接开软件吗？」——
+/// 那个确认框是 Chromium 的外部协议拦截，不是我们画的，用户点了也没法「记住」。
+///
+/// 官方给的出口是 Edge 策略 [`AutoLaunchProtocolsFromOrigins`][p]：列出
+/// 「哪些源可以无提示地拉起哪些协议」。写 `HKCU\Software\Policies\Microsoft\Edge`，
+/// 不需要管理员，也不影响别的用户。
+///
+/// [p]: https://learn.microsoft.com/deployedge/microsoft-edge-policies/autolaunchprotocolsfromorigins
+///
+/// 只放行扩展自己的源（`chrome-extension://<id>`），不给 `*` —— 那等于允许任何
+/// 网页把我们的程序拉起来。已知两个 id：商店版和开发者模式加载的解压版
+/// （解压版的 id 由路径哈希算出来，换目录会变，所以两个都写）。
+///
+/// 幂等：已有的策略值会被解析后合并，只替换 `protocol == "adl"` 那一条，
+/// 别的软件写的协议规则原样保留。
+#[cfg(windows)]
+pub fn register_edge_autolaunch(ext_ids: &[&str]) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let origins: Vec<String> = ext_ids
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("chrome-extension://{s}"))
+        .collect();
+    if origins.is_empty() {
+        return Ok(());
+    }
+
+    let sub = wide("Software\\Policies\\Microsoft\\Edge");
+    let name = wide("AutoLaunchProtocolsFromOrigins");
+
+    // 先读现有值：别人（或我们上一版）可能已经写过别的协议规则，
+    // 整个覆盖掉等于悄悄改别人的策略。
+    let mut existing: Vec<serde_json::Value> = Vec::new();
+    {
+        use windows_sys::Win32::System::Registry::RegGetValueW;
+        let mut size = 0u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc == 0 && size >= 4 {
+            let mut buf = vec![0u8; size as usize];
+            let rc2 = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    name.as_ptr(),
+                    REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut size,
+                )
+            };
+            if rc2 == 0 {
+                let u16s: Vec<u16> = buf
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&c| c != 0)
+                    .collect();
+                let text = String::from_utf16_lossy(&u16s);
+                if let Ok(serde_json::Value::Array(arr)) =
+                    serde_json::from_str::<serde_json::Value>(text.trim())
+                {
+                    existing = arr;
+                }
+            }
+        }
+    }
+
+    let kept: Vec<serde_json::Value> = existing
+        .into_iter()
+        .filter(|v| v.get("protocol").and_then(|p| p.as_str()) != Some(URL_SCHEME))
+        .collect();
+    let mut list = kept;
+    list.push(serde_json::json!({
+        "protocol": URL_SCHEME,
+        "allowed_origins": origins,
+    }));
+    let json = serde_json::Value::Array(list).to_string();
+
+    let mut key = std::ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!("建不了 Edge 策略项（错误码 {rc}）"));
+    }
+    let data = wide(&json);
+    let bytes = data.len() * std::mem::size_of::<u16>();
+    let rc2 = unsafe {
+        RegSetValueExW(
+            key,
+            name.as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr() as *const u8,
+            bytes as u32,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if rc2 != 0 {
+        return Err(format!("写 Edge 自动放行策略失败（错误码 {rc2}）"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn register_edge_autolaunch(_ext_ids: &[&str]) -> Result<(), String> {
+    Ok(())
+}
+
+/// 把原生消息宿主的清单文件放好，并在注册表里登记。
+///
+/// 用户 m30744 要的是「没开软件时点下载能直接开，不要弹那个确认框」。走
+/// `adl://` 一定弹（Chromium 的外链拦截，且不给"记住"），而 Edge 的免确认
+/// 策略写在 `HKCU\Software\Policies` —— 本机那一支对当前用户是只读的（只有
+/// `ReadKey`，写入返回错误码 5），主程序又是零 UAC，写不了。
+///
+/// 所以改走 native messaging：扩展 `chrome.runtime.connectNative("com.kralisxc.adl")`
+/// 直接和本地 exe 开管道，不经过任何协议对话框。这也是 IDM 插件从来不会弹窗
+/// 的原因（`manifest.json` 里就带着 `nativeMessaging` 权限）。
+///
+/// 要做两件事：
+/// 1. 生成 `<data>\native-host\com.kralisxc.adl.json` 清单（`path` 指向自己的 exe）；
+/// 2. 在 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\<名字>` 里写一个
+///    默认值指向那份清单 —— 这一支**不需要管理员**（实测可写）。
+///
+/// 幂等：清单内容一样、注册表值一样就什么都不做。
+#[cfg(windows)]
+pub fn register_native_host(name: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("拿不到自己的路径: {e}"))?
+        .display()
+        .to_string();
+
+    // 清单放数据目录（exe 同级的 data\），跟着程序走，卸载时随 data 一起留着也无害。
+    let dir = adl_app::config::app_data_dir().join("native-host");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了 {}: {e}", dir.display()))?;
+    let manifest_path = dir.join(format!("{name}.json"));
+
+    // `allowed_origins` 必须精确列出扩展的源，不能用通配。
+    // 商店版与解压版 id 不同，两个都写；换目录后解压版 id 会变，
+    // 设置页的「修复」按钮会带着当前 id 再调一次这里。
+    let manifest = serde_json::json!({
+        "name": name,
+        "description": "ADL 下载器原生消息宿主",
+        "path": exe,
+        "type": "stdio",
+        "allowed_origins": [
+            "chrome-extension://ojmgmjjeikafpmldfmlebakickaknmoe/",
+            "chrome-extension://ejmemccpkfeigjnlfljlkcmmecpnadjn/"
+        ]
+    });
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("序列化清单失败: {e}"))?;
+    let existing = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+    if existing != text {
+        std::fs::write(&manifest_path, &text)
+            .map_err(|e| format!("写不了 {}: {e}", manifest_path.display()))?;
+    }
+
+    let sub = wide(&format!(
+        "Software\\Microsoft\\Edge\\NativeMessagingHosts\\{name}"
+    ));
+    let mut key = std::ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!("建不了原生宿主注册项（错误码 {rc}）"));
+    }
+    let data = wide(&manifest_path.display().to_string());
+    let bytes = data.len() * std::mem::size_of::<u16>();
+    let rc2 = unsafe {
+        RegSetValueExW(
+            key,
+            std::ptr::null(),
+            0,
+            REG_SZ,
+            data.as_ptr() as *const u8,
+            bytes as u32,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if rc2 != 0 {
+        return Err(format!("写原生宿主注册值失败（错误码 {rc2}）"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn register_native_host(_name: &str) -> Result<(), String> {
+    Err("这个平台还没有实现原生消息宿主注册".to_string())
+}
+
 /// 把 `adl://` 注册到当前用户（写 `HKCU\Software\Classes\adl`）。
 ///
 /// 幂等：已注册成同一个 exe 就直接返回 Ok，不重复写。

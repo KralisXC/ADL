@@ -716,6 +716,41 @@ impl App {
                         v
                     };
                     let entries = self.market_entries.clone();
+                    // 正在装的那一条：阶段文字 + 下载进度条。
+                    //
+                    // 用户 m30744：「插件市场的下载进度，安装进度，与验证进度」。
+                    // 29 MB 的媒体插件包只写「安装中…」等于什么都没说 ——
+                    // 拆成三个阶段各自的文案，下载阶段再画一条会走的条。
+                    let stage_text: Option<(String, f32, bool)> =
+                        self.market_stage.as_ref().map(|m| match m {
+                            market::MarketMsg::Download { got, total } => {
+                                let frac = if *total > 0 {
+                                    (*got as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let t = if *total > 0 {
+                                    format!(
+                                        "正在下载插件包… {} / {}（{}%）",
+                                        format_bytes(*got),
+                                        format_bytes(*total),
+                                        (frac * 100.0).round() as u32
+                                    )
+                                } else {
+                                    format!("正在下载插件包… {}", format_bytes(*got))
+                                };
+                                (t, frac, false)
+                            }
+                            market::MarketMsg::Verifying => (
+                                "下载完成，正在校验 sha256…".to_string(),
+                                1.0,
+                                true,
+                            ),
+                            market::MarketMsg::Installing => {
+                                ("校验通过，正在解包安装…".to_string(), 1.0, true)
+                            }
+                            market::MarketMsg::Done(_) => ("安装结束".to_string(), 1.0, true),
+                        });
                     for e in &entries {
                         let is_installed = installed.iter().any(|x| x == &e.id);
                         let installing = self.market_installing.as_deref() == Some(e.id.as_str());
@@ -776,6 +811,23 @@ impl App {
                                 .small()
                                 .color(muted()),
                             );
+                            // 只有正在装的那一张卡显示进度。
+                            if installing {
+                                if let Some((text, frac, done)) = &stage_text {
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(*frac)
+                                            .desired_width(ui.available_width().min(320.0))
+                                            .desired_height(6.0)
+                                            .corner_radius(egui::CornerRadius::same(3))
+                                            .fill(if *done { pal().warn } else { pal().accent }),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new(text).size(12.0).color(muted()),
+                                    );
+                                }
+                            }
                         });
                     }
 

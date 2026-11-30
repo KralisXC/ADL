@@ -24,16 +24,32 @@ pub fn path() -> std::path::PathBuf {
 
 /// 在 `main()` 最开头调用一次：建目录、截断旧日志、写一行抬头。
 pub fn init() {
-    let file = std::fs::File::create(path()).ok();
-    let sink = SINK.get_or_init(|| Mutex::new(file));
+    init_into("startup.log", true, env!("CARGO_PKG_VERSION"));
+}
+
+/// 原生消息宿主用：**追加**到单独的文件，不动主程序的 `startup.log`。
+///
+/// 🔴 宿主是被浏览器按需拉起的独立进程，和主程序共用 `logfile::init()` 时
+/// 会把主程序刚写的启动记录整个截断（截断发生在宿主进程 `main()` 开头）。
+/// 排查"扩展连不上宿主"时恰恰两边日志都要看，所以分开写、只追加不截断。
+pub fn init_host() {
+    init_into("native-host.log", false, env!("CARGO_PKG_VERSION"));
+}
+
+fn init_into(file_name: &str, truncate: bool, version: &str) {
+    let path = adl_app::config::app_data_dir().join(file_name);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(path)
+        .ok();
+    let sink = SINK.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = sink.lock() {
+        *guard = file;
         if let Some(f) = guard.as_mut() {
-            let _ = writeln!(
-                f,
-                "=== ADL {} 启动 {} ===",
-                env!("CARGO_PKG_VERSION"),
-                timestamp()
-            );
+            let _ = writeln!(f, "=== ADL {version} {file_name} {} ===", timestamp());
             let _ = f.flush();
         }
     }

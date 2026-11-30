@@ -45,7 +45,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 而回退到 `%LOCALAPPDATA%\ADL`。要点机器级安装就改 `installer\adl.iss` 顶部的
 `#define InstallScope "machine"`。卸载会删程序但**保留 `data\`**（那是你的任务表和配置）。
 
-安装包还会写 `adl://` 协议注册表项，所以装完立刻能从浏览器拉起 ADL，不必先手动开
+安装包还会写 `adl://` 协议注册表项和原生消息宿主（`HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.kralisxc.adl`），所以装完立刻能从浏览器拉起 ADL，不必先手动开
 一次；Edge 扩展的强制安装项在 `adl.iss` 里由 `EdgeExtPublished` 开关控制，等扩展
 上架后置 1 才生效（未上架时指向商店只会让 Edge 报错）。
 
@@ -213,7 +213,7 @@ ADL 启动后会在本机起一个接口（优先 `127.0.0.1:17800`，被占用�
 - 浏览器产生下载时，扩展**先 `pause` 按住这条下载**（不等任何网络往返），再 `GET /bridge` 问端口与策略、`POST /add` 投递给 ADL；接管成功就 `cancel` 掉浏览器那条，失败（ADL 未运行/接管关闭/小于阈值）就 `resume` 原样放行，不会丢链接、也不会让用户先看到字节在跳。
 - **接管时不弹浏览器的下载界面**：扩展会用 `downloads.setUiOptions({enabled:false})`（需 `downloads.ui` 权限）把浏览器的下载面板/气泡整个藏掉——否则即使字节一个都没下、Edge 也已经先画出那个框了。交接管失败时再把它放出来重下。
 - **端口不用配**：ADL 自动挑一个空闲端口，并永远在 17800 上留一个别名监听器；扩展先问 17800 拿到真实端口，所以端口换来换去也不会失联。
-- **ADL 没开也能接管**：扩展会通过自注册的 `adl://` 协议把 ADL 拉起来（静默缩到托盘，不弹窗口），然后轮询等它绑定端口。
+- **ADL 没开也能接管，而且不弹确认框**：扩展优先用 **native messaging**（`chrome.runtime.connectNative` 连本地宿主 `com.kralisxc.adl`，注册在 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts`）直接拉起 ADL，这条管道不经过任何浏览器对话框。宿主没注册上时才退回 `adl://` 协议——那条路 Chromium 一定会弹「此站点正在尝试打开 ADL 下载器」，且多数机器上 `HKCU\Software\Policies` 对普通用户只读、写不进免确认策略（见 `docs/DESIGN.md` §13.34）。
 - 需要登录的站：扩展会转发该 URL 的 Cookie（桌面端可关）。
 - 小事交给浏览器：可以设「小于 N MB 的下载不接管」，小文件走原生更快。
 - 安全：本地 API 只绑 127.0.0.1 + 随机 token + Origin 校验；只读的 `/ping` `/bridge` 不要 token（扩展刚起来时还不知道 token）。细节见 `browser-extension/README.md`。
@@ -426,6 +426,9 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ 接管时用 `downloads.setUiOptions({enabled:false})` 把**浏览器自己的下载面板/气泡整个藏掉**（需 `downloads.ui` 权限）：光 `pause` 不够——`onCreated` 是下载界面画好之后才发的通知，不关 UI 用户仍会看到那个框闪一下。对照实验见 `docs/DESIGN.md` §13.29.4
 - ✅ 新建下载窗预先探测并显示文件名（优先 `Content-Disposition`）与大小，顺带提示服务器是否支持分段；UA/Referer/Cookie 收进「高级选项」手风琴
 - ✅ 扩展 `looksResumed` 不再看 `item.exists`（新下载也是 `true`，这是"接管失效"的真因），只按 `startTime` 与本次会话 boot 时刻比较
+- ✅ 插件市场下载/校验/安装三阶段进度条（`.desired_height(8.0)` 圆角条 + 阶段文案），并**复用自动更新那套 GitHub 镜像**：直连 29 MB 的插件包只有 ~12 KB/s，走 `gh-proxy.com` 约 2.5 MB/s（`sha256` 来自已签名的 `index.json`，镜像改字节也改不了哈希）
+- ✅ 自动更新下载/校验进度条（`DlMsg::Progress/Verifying`，256 KB 限流上报 + 未知总长时画不确定态）
+- ✅ **ADL 没开时用 native messaging 拉起，不再弹「此站点正在尝试打开 ADL 下载器」**：`adl-gui.exe` 兼任原生宿主（`com.kralisxc.adl`，4 字节小端长度 + JSON 帧），扩展 `connectNative` 发 `{"cmd":"launch"}`；`adl://` 协议降级为兜底
 - ⛔ **剪贴板监听不做**（自动嗅探剪贴板里复制的 URL 太吵；Ctrl+V 粘贴一直在）
 
 设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。

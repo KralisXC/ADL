@@ -3956,7 +3956,114 @@ let card_toggle = can_toggle || (is_builtin(p) && !builtin_fixed);
   明明有开关。现在各有各的 hint（不可调整说"关掉只会让人以为程序坏了"，
   可调整说"右侧可以开关，不能卸载 —— 删了程序就残了"）。
 
-### 13.34 待续
+### 13.34 免确认拉起程序：native messaging，不是 `adl://`
+
+用户 m30744：「还有就是没开软件的时候会这样弹，不能直接开软件吗？」
+
+那个「此站点正在尝试打开 ADL 下载器」不是我们画的，是 Chromium 的外部协议
+拦截（用户 m30742 的截图里连"始终允许"复选框都没有）。只要走 `adl://` 就一
+定会弹。
+
+#### 13.34.1 先试了 Edge 策略，撞在 ACL 上
+
+官方给的免确认办法是 [AutoLaunchProtocolsFromOrigins][alpo]：
+
+[alpo]: https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/autolaunchprotocolsfromorigins
+
+```text
+HKCU\Software\Policies\Microsoft\Edge
+  AutoLaunchProtocolsFromOrigins = [{"protocol":"adl","allowed_origins":["chrome-extension://<id>"]}]
+```
+
+`platform::register_edge_autolaunch()` 按这个写了（读出现有的 JSON 数组、只滤掉
+自己那条、别人的规则原样保留）。实测本机直接失败：
+
+```text
+[browser] 写 Edge 自动放行策略失败: 建不了 Edge 策略项（错误码 5）
+```
+
+`Get-Acl 'HKCU:\Software\Policies'` 显示当前用户只有 `ReadKey`
+（`NT AUTHORITY\RESTRICTED ReadKey` / `Administrators FullControl`）。三条写
+法（`New-Item` / `New-ItemProperty` / `Registry::CurrentUser.CreateSubKey`）全是
+"访问被拒绝"。**这不是注册表全禁** —— 同一时刻
+`HKCU\Software\Microsoft\Edge\NativeMessagingHosts` 是可写的。
+
+代码保留（失败只写一行日志），但项目坚持零 UAC，不能靠提权解决。
+
+#### 13.34.2 真正的主力：`connectNative`
+
+IDM 的插件从来不弹那个框，因为它根本不走协议：`manifest.json` 里带着
+`nativeMessaging` 权限，用 `chrome.runtime.connectNative()` 直接和本地 exe
+开一条管道。这条路不需要管理员，也不经过任何对话框。
+
+落到我们这边是两半：
+
+**宿主侧**（`crates/adl-gui/src/native_host.rs`，`adl-gui.exe --native-host`）
+- Chromium 的帧格式：4 字节小端长度 + UTF-8 JSON。长度 0 或 > 8 MiB 直接放弃
+  （畸形长度不能先分配再校验）。
+- 命令：`launch` → `current_exe()` 起自己、回 `{"ok":true}`；`ping` → 回版本号。
+- 🔴 **绝不能往 stdout 写别的**，一帧污染整条管道就废了；日志一律进文件。
+- 🔴 宿主会被浏览器随时回收（`port.disconnect()` / SW 休眠），读到 EOF 就退出，
+  不要赖着。
+
+**注册侧**（`platform::register_native_host()`）
+- 清单写 `<data>\native-host\com.kralisxc.adl.json`，`path` 指向自己的 exe，
+  `allowed_origins` 精确列扩展 id（商店版 + 解压版两个），**不能用通配**。
+- 注册表 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.kralisxc.adl`
+  默认值 = 清单绝对路径。这一支不需要管理员。
+
+**扩展侧**（`background.js::launchViaNativeHost()`）：先 `connectNative`
+发 `{"cmd":"launch"}`，成功就不碰协议；失败（宿主没注册 / 被安全软件拦）才退回
+`chrome.tabs.create({url:"adl://open"})`。上限 3 秒。
+
+#### 13.34.3 🔴 浏览器不会给宿主传参数
+
+第一次接上后 `connectNative` 仍然报
+`Error when communicating with the native messaging host.`，`startup.log` 里
+是 `已有实例在运行，唤醒它并退出` —— 宿主进程走了主程序那条路。
+
+原因：清单里 `path` 只能指向一个 exe，**Chromium 自己会追加扩展的 origin 作为
+第一个参数**（Windows/Linux 都这样）。`--native-host` 这个标志浏览器永远不会
+传。所以判据得改成"第一个参数是不是扩展 origin"：
+
+```rust
+let first_arg = std::env::args().nth(1).unwrap_or_default();
+let native_host_mode = first_arg == "--native-host"
+    || first_arg.starts_with("chrome-extension://")
+    || first_arg.starts_with("moz-extension://");
+```
+
+而且这段分流必须放在**单实例锁之前** —— 宿主和主程序要能同时存在。
+
+#### 13.34.4 🔴 宿主不能截断主程序的日志
+
+`logfile::init()` 是"截断重写"语义（要的是"这次启动发生了什么"）。宿主是独立
+进程，共用它就会把主程序刚写的启动记录整个抹掉，而排查"扩展连不上宿主"时两边
+日志都要看。
+
+现在拆成 `init()`（`startup.log`，截断）与 `init_host()`（`native-host.log`，追加）。
+
+#### 13.34.5 实测
+
+| 项 | 结果 |
+| --- | --- |
+| 手工帧 `{"cmd":"ping"}` | `{"ok":true,"version":"0.2.2"}` |
+| 手工帧 `{"cmd":"launch"}` | `{"ok":true}`，主程序真被拉起 |
+| 手工帧 `{"cmd":"bogus"}` | `{"error":"不认识的命令：bogus","ok":false}` |
+| 关 stdin | 进程退出（`exited=True`） |
+| 扩展 `connectNative`（ADL 在跑） | `MSG {"ok":true,"version":"0.2.2"}` |
+| **端到端**（ADL 未运行 → 页面点下载） | ADL 被拉起、新建下载窗预填 `test8m.bin` / 8.0 MB、**`adl://` 标签页 0 个** |
+
+#### 13.34.6 复用教训
+
+- **"官方推荐"不等于"能落地"**：策略键在 `Software\Policies` 下，很多机器对
+  普通用户只读。写之前先 `Get-Acl` 看一眼，别写完才发现永远失败。
+- **`connectNative` 的失败信息很不具体**（只有一句
+  `Error when communicating with the native messaging host.`）。定位靠两头：
+  宿主自己的日志 + 浏览器到底传了什么参数。
+- **一个 exe 分饰两角时，分流点要放在最前面**：比日志初始化还早，比单实例锁更早。
+
+### 13.35 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

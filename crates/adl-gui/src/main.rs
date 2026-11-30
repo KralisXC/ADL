@@ -18,6 +18,7 @@ mod api_server;
 mod install;
 mod logfile;
 mod market;
+mod native_host;
 mod notice;
 mod plugins;
 mod queue_fn;
@@ -343,8 +344,13 @@ struct App {
     market_note: Option<(String, bool)>,
     /// 正在装的市场条目 id（同一时间只装一个，装的时候按钮禁用）。
     market_installing: Option<String>,
-    /// 市场安装的结果通道。
-    market_install_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// 市场安装的进度通道（下载 → 校验 → 解包 → 结束）。
+    ///
+    /// 用户 m30744：「还有就是插件市场的下载进度，安装进度，与验证进度」——
+    /// 之前只有一句「安装中…」，29 MB 的媒体插件包要等好久，看不出在哪一步。
+    market_install_rx: Option<std::sync::mpsc::Receiver<market::MarketMsg>>,
+    /// 市场安装当前阶段 + 下载字节，画进度条用。
+    market_stage: Option<market::MarketMsg>,
     /// 市场索引地址（用户可以在设置里换镜像）。
     market_url: String,
 
@@ -357,9 +363,17 @@ struct App {
     /// 检查更新的结果说明（错误或"已是最新"）。
     update_note: Option<(String, bool)>,
     /// 正在下载的安装包通道。
-    update_dl_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    ///
+    /// 用户 m30744：「还有更新软件的下载进度和验证那些的」—— 通道里现在
+    /// 走的是 `update::DlMsg`（下载了多少 / 开始校验 / 结束），不是终值。
+    update_dl_rx: Option<std::sync::mpsc::Receiver<update::DlMsg>>,
     /// 下载进度用的提示文字（`None` = 没在下载）。
     update_downloading: bool,
+    /// 这次下载已经收了多少字节 / 总共多少（0 = 还不知道）。
+    update_got: u64,
+    update_total: u64,
+    /// 字节收齐、正在算 sha256 比对摘要。
+    update_verifying: bool,
     /// 已下好的新 exe，等用户点「重启并安装」。
     update_staged: Option<std::path::PathBuf>,
 
@@ -490,6 +504,16 @@ const TOP_HOLD: std::time::Duration = std::time::Duration::from_millis(600);
 /// （CRX ID `ojmgmjjeikafpmldfmlebakickaknmoe`，见 docs/DESIGN.md §13.21）。
 const EDGE_STORE_URL: &str =
     "https://microsoftedge.microsoft.com/addons/detail/ojmgmjjeikafpmldfmlebakickaknmoe";
+
+/// 会调用 `adl://` 的扩展 id：商店版 + 开发者模式加载的解压版。
+///
+/// 解压版的 id 是把目录路径哈希出来的（本机 `E:\ADL\dist\ADL\browser-extension`
+/// 对应 `ejmemccpkfeigjnlfljlkcmmecpnadjn`），换个目录就变；两个都列上，
+/// 换目录时用户在设置页点一次「修复浏览器接管」就会重新写。
+const EDGE_EXT_IDS: &[&str] = &[
+    "ojmgmjjeikafpmldfmlebakickaknmoe",
+    "ejmemccpkfeigjnlfljlkcmmecpnadjn",
+];
 
 /// 侧栏竖条跨行滑动时长。比弹窗稍长一点，滑得太快就看不出"滑"了。
 const NAV_SLIDE_SECS: f32 = 0.18;
@@ -707,6 +731,7 @@ impl App {
             market_note: None,
             market_installing: None,
             market_install_rx: None,
+            market_stage: None,
             market_url: if cfg.market_url.trim().is_empty() {
                 market::DEFAULT_INDEX_URL.to_string()
             } else {
@@ -717,6 +742,9 @@ impl App {
             update_note: None,
             update_dl_rx: None,
             update_downloading: false,
+            update_got: 0,
+            update_total: 0,
+            update_verifying: false,
             update_staged: None,
         }
     }
@@ -1493,9 +1521,22 @@ impl eframe::App for App {
         }
         if let Some(rx) = &self.market_install_rx {
             match rx.try_recv() {
-                Ok(Ok(id)) => {
+                Ok(msg @ market::MarketMsg::Download { .. }) => {
+                    self.market_stage = Some(msg);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Ok(msg @ market::MarketMsg::Verifying) => {
+                    self.market_stage = Some(msg);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Ok(msg @ market::MarketMsg::Installing) => {
+                    self.market_stage = Some(msg);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Ok(market::MarketMsg::Done(Ok(id))) => {
                     self.market_install_rx = None;
                     self.market_installing = None;
+                    self.market_stage = None;
                     let new_cfg = self.gui.cfg.lock().unwrap().clone();
                     *self.gui.hooks.lock().unwrap() = build_hooks(&new_cfg);
                     self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
@@ -1505,9 +1546,10 @@ impl eframe::App for App {
                         "可以到「已安装」里打开它的开关。",
                     );
                 }
-                Ok(Err(e)) => {
+                Ok(market::MarketMsg::Done(Err(e))) => {
                     self.market_install_rx = None;
                     self.market_installing = None;
+                    self.market_stage = None;
                     self.set_status(format!("安装失败：{e}"), true);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1516,6 +1558,7 @@ impl eframe::App for App {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.market_install_rx = None;
                     self.market_installing = None;
+                    self.market_stage = None;
                 }
             }
         }
@@ -1549,15 +1592,27 @@ impl eframe::App for App {
         }
         if let Some(rx) = &self.update_dl_rx {
             match rx.try_recv() {
-                Ok(Ok(path)) => {
+                Ok(update::DlMsg::Progress { got, total }) => {
+                    self.update_got = got;
+                    self.update_total = total;
+                    self.update_verifying = false;
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Ok(update::DlMsg::Verifying) => {
+                    self.update_verifying = true;
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                Ok(update::DlMsg::Done(Ok(path))) => {
                     self.update_dl_rx = None;
                     self.update_downloading = false;
+                    self.update_verifying = false;
                     self.update_staged = Some(path);
                     self.update_note = Some(("安装包已下好，点「重启并安装」".to_string(), false));
                 }
-                Ok(Err(e)) => {
+                Ok(update::DlMsg::Done(Err(e))) => {
                     self.update_dl_rx = None;
                     self.update_downloading = false;
+                    self.update_verifying = false;
                     self.update_note = Some((e, true));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1566,6 +1621,7 @@ impl eframe::App for App {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_dl_rx = None;
                     self.update_downloading = false;
+                    self.update_verifying = false;
                     self.update_note = Some(("下载安装包时连接断了".to_string(), true));
                 }
             }
@@ -4001,7 +4057,11 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if info.exe.is_some() {
                             let label = if self.update_downloading {
-                                "正在下载…"
+                                if self.update_verifying {
+                                    "正在校验…"
+                                } else {
+                                    "正在下载…"
+                                }
                             } else if self.update_staged.is_some() {
                                 "已下载"
                             } else {
@@ -4028,6 +4088,48 @@ impl App {
                             }
                         }
                     });
+                    // 下载进度条。用户 m30744：「还有更新软件的下载进度和验证
+                    // 那些的」—— 11 MB 走镜像十几秒，只写「正在下载…」用户
+                    // 分不清是在动还是卡死了，所以要一条会走的条 + 字节数。
+                    if self.update_downloading {
+                        ui.add_space(6.0);
+                        let frac = if self.update_total > 0 {
+                            (self.update_got as f32 / self.update_total as f32).clamp(0.0, 1.0)
+                        } else {
+                            // 服务器没给 Content-Length（镜像偶尔这样），
+                            // 画不出百分比就画一条不确定态的条 —— 至少它在动。
+                            ((self.update_got / 262_144) as f32 * 0.07).fract()
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(if self.update_verifying { 1.0 } else { frac })
+                                .desired_width(ui.available_width().min(360.0))
+                                .desired_height(8.0)
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .fill(if self.update_verifying {
+                                    pal().warn
+                                } else {
+                                    pal().accent
+                                }),
+                        );
+                        let detail = if self.update_verifying {
+                            "字节已收齐，正在比对 GitHub 给的 sha256…".to_string()
+                        } else if self.update_total > 0 {
+                            format!(
+                                "{} / {}（{}%）",
+                                format_bytes(self.update_got),
+                                format_bytes(self.update_total),
+                                (frac * 100.0).round() as u32
+                            )
+                        } else {
+                            format!("已下载 {}", format_bytes(self.update_got))
+                        };
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(detail)
+                                .size(12.0)
+                                .color(pal().muted),
+                        );
+                    }
                 }
             }
         });
@@ -4040,6 +4142,9 @@ impl App {
             if let Some(info) = &self.update_info {
                 if let Some((_, url, size)) = &info.exe {
                     self.update_downloading = true;
+                    self.update_got = 0;
+                    self.update_total = *size;
+                    self.update_verifying = false;
                     self.update_dl_rx = Some(update::start_download(
                         &self.gui,
                         url.clone(),
@@ -6308,6 +6413,26 @@ fn build_tray_inner(use_guid: bool) -> Option<TrayIcon> {
 }
 
 fn main() -> eframe::Result {
+    // 原生消息宿主模式要先判、先分流：它和主程序共用一个 exe，但绝不能
+    // 走主程序那套（建窗口 / 建托盘 / 抢单实例锁 / 截断 startup.log）。
+    //
+    // 🔴 浏览器的调用方式没法传参数：清单里 `path` 只能指向一个 exe，Chromium
+    //    自己会追加**扩展的 origin**作为第一个参数（Windows/Linux 都是这样）。
+    //    所以真正的判据是"第一个参数是个扩展 origin"，`--native-host` 只是
+    //    手工调试用的显式入口。少了这一条，宿主会被当成第二个实例唤醒主程序
+    //    然后退出，扩展那边只看到
+    //    `Error when communicating with the native messaging host.`
+    let first_arg = std::env::args().nth(1).unwrap_or_default();
+    let native_host_mode = first_arg == "--native-host"
+        || first_arg.starts_with("chrome-extension://")
+        || first_arg.starts_with("moz-extension://");
+    if native_host_mode {
+        // 宿主写自己的日志文件：`startup.log` 是主程序的，被宿主截断会让
+        // "扩展为什么连不上"这类问题两边都查不到。
+        logfile::init_host();
+        std::process::exit(native_host::run());
+    }
+
     // 日志最先初始化：release 版没有控制台，eprintln 全丢。写一份到
     // data/startup.log，用户报"没有托盘图标"时能直接看是哪一步挂的。
     logfile::init();
@@ -6360,6 +6485,24 @@ fn main() -> eframe::Result {
             Ok(()) => logfile::log("[browser] 已注册 adl:// 协议"),
             Err(e) => logfile::log(&format!("[browser] 注册 adl:// 协议失败: {e}")),
         }
+    }
+
+    // 光注册协议还不够：Chromium 系每次从网页拉起外部程序都会弹
+    // 「此站点正在尝试打开 ADL 下载器」，而且不提供"记住"。
+    // 用户 m30744 报的就是这个。Edge 策略可以按来源放行，见
+    // `platform::register_edge_autolaunch` 的注释。写失败只影响"会不会多问一句"。
+    match platform::register_edge_autolaunch(EDGE_EXT_IDS) {
+        Ok(()) => logfile::log("[browser] 已允许扩展免确认拉起 adl://"),
+        Err(e) => logfile::log(&format!("[browser] 写 Edge 自动放行策略失败: {e}")),
+    }
+
+    // 上面那条策略在多数机器上写不进去（`HKCU\Software\Policies` 常被 ACL
+    // 锁成只读，本机就是），所以真正的主力是 native messaging：扩展直接和
+    // 这个 exe 开管道，压根不经过协议对话框。注册项在
+    // `HKCU\Software\Microsoft\Edge\NativeMessagingHosts`，不需要管理员。
+    match platform::register_native_host(native_host::HOST_NAME) {
+        Ok(()) => logfile::log("[browser] 原生消息宿主已注册"),
+        Err(e) => logfile::log(&format!("[browser] 注册原生消息宿主失败: {e}")),
     }
     let gui = Arc::new(Gui {
         tasks: Mutex::new(Vec::new()),

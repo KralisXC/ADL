@@ -147,15 +147,57 @@ async function getBridge({ force = false } = {}) {
 /**
  * ADL 没在跑的时候把它拉起来（用户 m24107）。
  *
- * 走自注册的 adl:// 协议 —— 只有 ADL 自己能处理，不会把用户带到网页上。
- * 拉起后要等它把本地接口绑好才能投递，所以这里轮询最多 12 秒。
+ * 首选 native messaging：扩展直连本地 exe，**浏览器不弹任何确认框**
+ * （用户 m30744：「还有就是没开软件的时候会这样弹，不能直接开软件吗？」）。
+ * 走 adl:// 协议时 Chromium 一定会问「此站点正在尝试打开 ADL 下载器」，
+ * 而且不提供"记住"，所以那条降级成兜底 —— 只有宿主没注册上时才用。
+ *
+ * 宿主只负责把自己的主程序拉起来就退出，语言是同一条管道上的
+ * `{"cmd":"launch"}`（见 crates/adl-gui/src/native_host.rs）。
  */
+const NATIVE_HOST = "com.kralisxc.adl";
+
+/** 通过原生宿主拉起 ADL；失败返回 false（调用方再退到协议）。 */
+function launchViaNativeHost() {
+  return new Promise((resolve) => {
+    let port;
+    try {
+      port = chrome.runtime.connectNative(NATIVE_HOST);
+    } catch (e) {
+      console.warn("[ADL] 连不上原生宿主", e);
+      resolve(false);
+      return;
+    }
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { port.disconnect(); } catch (_) {}
+      resolve(ok);
+    };
+    port.onMessage.addListener((msg) => finish(Boolean(msg && msg.ok)));
+    port.onDisconnect.addListener(() => {
+      // 宿主没注册/名字写错时浏览器会立刻断开，lastError 里是原因。
+      const err = chrome.runtime.lastError;
+      if (err) console.warn("[ADL] 原生宿主断开", err.message || err);
+      finish(false);
+    });
+    port.postMessage({ cmd: "launch" });
+    // 宿主可能被安全软件拦、或者注册表指向了不存在的文件，给个上限。
+    setTimeout(() => finish(false), 3000);
+  });
+}
+
+/** 拉起 ADL 并等它把本地接口绑好；两条路都不通就返回 null。 */
 async function launchAdl() {
-  try {
-    await chrome.tabs.create({ url: LAUNCH_SCHEME, active: false });
-  } catch (e) {
-    console.warn("[ADL] 唤起 adl:// 失败", e);
-    return null;
+  const viaHost = await launchViaNativeHost();
+  if (!viaHost) {
+    try {
+      await chrome.tabs.create({ url: LAUNCH_SCHEME, active: false });
+    } catch (e) {
+      console.warn("[ADL] 唤起 adl:// 失败", e);
+      return null;
+    }
   }
   for (let i = 0; i < 24; i++) {
     await new Promise((r) => setTimeout(r, 500));
