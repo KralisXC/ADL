@@ -3849,7 +3849,53 @@ UI Tree 里 `[#1] (548,785) 按钮 "下载更新"`，但 `Click(loc=[548,785])` 
 - PS 5.1 里 `[System.Net.Http.HttpClient]::new()` 会报"找不到类型"，必须
   `New-Object System.Net.Http.HttpClient`。
 
-### 13.32 待续
+### 13.32 exe 版本信息必须跟着 `Cargo.toml` 走
+
+#### 13.32.1 现象
+
+0.2.0 / 0.2.1 发布后，`/status` 报的是 0.2.1，但 Windows 资源管理器 → 属性 → 详细信息里
+「文件版本」「产品版本」都还是 **0.1.0**。用户拿属性页核对版本、贴问题现场时会对不上号，
+而且安装包（Inno Setup 读的是同一个资源段）也一起错。
+
+#### 13.32.2 根因
+
+`crates/adl-gui/assets/adl.rc` 里 `FILEVERSION 0,1,0,0` / `PRODUCTVERSION 0,1,0,0` /
+`VALUE "FileVersion", "0.1.0"` 全是**硬编码**（这个文件是 0.1.0 那会儿写的，之后每次
+`Cargo.toml` 涨版本都没人回来改它 —— 因为它不在 Rust 代码里，改版本号时想不到）。
+
+#### 13.32.3 修法
+
+`crates/adl-gui/build.rs` 在编译期把 `CARGO_PKG_VERSION` 展开成四段数字
+（`"0.2.1"` → `0,2,1,0`；预发布后缀忽略，PE 版本字段塞不进 `-beta`），替换模板里的
+那四行，写到 `OUT_DIR/adl_gen.rc` 再交给 `embed_resource::compile`。源码树里的 `.rc`
+保持"模板"身份，注释里记的坑（不要 `#include <winres.h>`、`#pragma code_page(65001)`、
+资源 ID 写 `1 VERSIONINFO`）原样保留。
+
+🔴 两个坑：
+
+1. **生成的 rc 在 `OUT_DIR`，`1 ICON "adl.ico"` 是相对路径** → rc.exe 按 **rc 文件所在目录**
+   去找图标，报 `RC2135: file not found`，`embed_resource` 返回
+   `Failed("RC.EXE failed to compile specified resource file")`，而 `build.rs` 里那句
+   `cargo:warning=` 只出现在 warning 里、**构建照样成功** —— exe 就变回没图标了。
+   修法是把图标路径换成绝对路径，并且**反斜杠要双写**（rc 字符串里 `\` 是转义符）。
+2. 读模板或写 `OUT_DIR` 失败时**退回源码树里的那份 rc**：版本号旧总比编不出 exe 好。
+
+验证方式不是看 `build.rs` 的 warning，而是看产物：
+
+```powershell
+(Get-Item .\target\release\adl-gui.exe).VersionInfo.FileVersion   # 0.2.2.0
+(Get-Item .\target\release\adl-gui.exe).VersionInfo.FileDescription # ADL 下载器
+```
+
+#### 13.32.4 复用教训
+
+- **凡是"两处写同一个数字"的地方，早晚会不一致。** 版本号在 `Cargo.toml`（真源）、
+  `.iss`（安装包）、`.rc`（PE 资源段）三处出现；前两处有 `build-installer.ps1`
+  比对报错兜底，`.rc` 没有 —— 现在它也从 `CARGO_PKG_VERSION` 派生，只剩两处真源。
+- Cargo 的 `build.rs` 一定能拿到 `CARGO_PKG_VERSION`，PE 版本信息这种"编译期常量"
+  就该在那里算，不要指望人记得手工同步。
+
+### 13.33 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。
