@@ -133,11 +133,54 @@ impl HostCtx {
                 self.ok_data(def)
             }
             "httpGet" => {
-                if !self.mode.trusted() || !self.declared.net {
-                    return self.deny(op, "未获得网络权限");
+                // 插件联网是显式能力：manifest 必须写 `net = true`，且只有
+                // 信任模式才放行。safe 模式下即便声明了也一律拒绝（用户
+                // m02900 定的"声明 ≠ 授权"）。
+                if !self.declared.net {
+                    return self.deny(op, "manifest 未声明 net 权限");
                 }
-                // M3 暂不实现宿主侧 HTTP（留给 M4+）；诚实返回未实现。
-                json!({ "ok": false, "error": "httpGet 在 M3 尚未实现" }).to_string()
+                if !self.mode.trusted() {
+                    return self.deny(op, "safe 模式不允许联网");
+                }
+                let url = p.get("url").and_then(Value::as_str).unwrap_or("");
+                if url.trim().is_empty() {
+                    return json!({ "ok": false, "error": "缺少 url" }).to_string();
+                }
+                let method = p
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let body = p.get("body").and_then(Value::as_str).unwrap_or("");
+                let mut headers: Vec<(String, String)> = Vec::new();
+                if let Some(h) = p.get("headers").and_then(Value::as_object) {
+                    for (k, v) in h {
+                        if let Some(v) = v.as_str() {
+                            headers.push((k.clone(), v.to_string()));
+                        }
+                    }
+                }
+                let timeout_ms = p
+                    .get("timeoutMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15_000)
+                    .clamp(1_000, 120_000);
+                let max_bytes = p
+                    .get("maxBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(MAX_HTTP_BYTES as u64)
+                    .clamp(1024, MAX_HTTP_BYTES as u64) as usize;
+                match http_request_blocking(
+                    url,
+                    &method,
+                    &headers,
+                    body,
+                    timeout_ms,
+                    max_bytes,
+                ) {
+                    Ok(v) => v.to_string(),
+                    Err(e) => json!({ "ok": false, "error": e }).to_string(),
+                }
             }
             "fs.read" => {
                 if !self.mode.trusted() {
@@ -265,6 +308,93 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(s.trim())
         .map_err(|e| e.to_string())
+}
+
+/// `httpGet` 单次响应最多读多少字节。
+///
+/// 插件拿网络能力是为了"问一个 API / 取一段 JSON"，不是拿来当下载器
+/// （下载是引擎的活）。给一个硬上限，避免某个插件把几 GB 拉进内存把
+/// 进程拖死；要下大文件请走 `download` 链路。
+const MAX_HTTP_BYTES: usize = 8 * 1024 * 1024;
+
+/// 同步发一次 HTTP 请求。
+///
+/// 和 `run_process` 一样，这个函数是在插件自己的 OS 线程里被同步调用的
+/// （`invoke_sync` 那条路），所以这里临时建一个**当前线程**的 tokio 运行时
+/// 把 future 跑完 —— 不能假设调用方有运行时，也不能把异步句柄漏出去。
+///
+/// 返回 `{ok, status, headers, body, bytes, truncated}`；`body` 是 UTF-8 宽松
+/// 解码后的文本（二进制响应请让插件改用别的办法，插件生态目前没有这个需求）。
+fn http_request_blocking(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: &str,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    use std::time::Duration;
+
+    let client = adl_core::http::build_client(adl_core::http::DEFAULT_UA, false, None)
+        .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("建 tokio 运行时失败: {e}"))?;
+
+    rt.block_on(async move {
+        let m = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| format!("不支持的 method {method}: {e}"))?;
+        let mut rb = client.request(m, url).timeout(Duration::from_millis(timeout_ms));
+        for (k, v) in headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        if !body.is_empty() {
+            rb = rb.body(body.to_string());
+        }
+        let resp = rb.send().await.map_err(|e| format!("请求失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let mut hmap = serde_json::Map::new();
+        for (k, v) in resp.headers() {
+            hmap.insert(
+                k.as_str().to_string(),
+                Value::String(v.to_str().unwrap_or("").to_string()),
+            );
+        }
+        // 先按上限读，读满就停 —— `content_length` 可能没给（chunked），
+        // 不能靠它判断要不要截断。
+        let mut buf: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let mut stream = resp;
+        loop {
+            match stream.chunk().await {
+                Ok(Some(chunk)) => {
+                    let room = max_bytes.saturating_sub(buf.len());
+                    if room == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    if chunk.len() > room {
+                        buf.extend_from_slice(&chunk[..room]);
+                        truncated = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format!("读取响应失败: {e}")),
+            }
+        }
+        let bytes = buf.len();
+        Ok(json!({
+            "ok": true,
+            "status": status,
+            "headers": Value::Object(hmap),
+            "body": String::from_utf8_lossy(&buf).to_string(),
+            "bytes": bytes,
+            "truncated": truncated,
+        }))
+    })
 }
 
 /// 跑一个外部程序，带超时。
@@ -406,5 +536,27 @@ mod tests {
     fn unknown_op_denied() {
         let r = ctx(false).respond("evil", "{}");
         assert!(r.contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn http_get_requires_declaration_and_trust() {
+        // 声明了 net 但 safe 模式 → 拒绝
+        let safe = ctx(true).respond("httpGet", r#"{"url":"http://127.0.0.1:1/x"}"#);
+        assert!(safe.contains("\"ok\":false"), "{safe}");
+        assert!(safe.contains("safe"), "{safe}");
+
+        // trusted 但没声明 net → 拒绝
+        let mut c = ctx(false);
+        c.declared.net = false;
+        let undeclared = c.respond("httpGet", r#"{"url":"http://127.0.0.1:1/x"}"#);
+        assert!(undeclared.contains("\"ok\":false"), "{undeclared}");
+        assert!(undeclared.contains("net"), "{undeclared}");
+    }
+
+    #[test]
+    fn http_get_rejects_empty_url() {
+        let r = ctx(false).respond("httpGet", r#"{"url":"  "}"#);
+        assert!(r.contains("\"ok\":false"), "{r}");
+        assert!(r.contains("url"), "{r}");
     }
 }

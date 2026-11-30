@@ -81,6 +81,14 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
             "enabled_by_default": p.manifest.enabled_by_default,
             "hooks": hook_names(p),
             "active_hooks": active_hook_names(p),
+            // 插件信息分级（低/中/高），只看 manifest 声明。
+            // 插件页用它画一颗 badge，让用户在开信任模式之前先看见
+            // "这个插件想要什么"（用户 m29085）。
+            "risk": p.manifest.risk().as_str(),
+            "risk_label": p.manifest.risk().label(),
+            "risk_explain": p.manifest.risk().explain(),
+            // 内置 = 随发行包分发、由我们调好的功能（不是名字带前缀）。
+            "builtin": p.manifest.builtin,
             "pages": ui.pages.len(),
             "actions": ui.actions.len(),
             "settings": ui.settings.len(),

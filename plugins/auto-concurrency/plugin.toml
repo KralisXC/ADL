@@ -9,6 +9,8 @@ description = "按域名调整并发连接数（需要 Transform 权限，请用
 api_version = 1
 entry = "main.js"
 kind = "quickjs"
+# 随发行包分发、由我们调好的功能（用户 m29085）→ 插件页归「内置插件」，只读无开关。
+builtin = true
 
 [[hooks]]
 point = "onResolve"

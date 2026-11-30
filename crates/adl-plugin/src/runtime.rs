@@ -58,6 +58,25 @@ globalThis.adl = {
   },
   settings: {
     get: (key, dflt) => { try { var r = JSON.parse(__adl_host("settings.get", JSON.stringify({key: key, default: dflt}))); return (r && r.ok && "data" in r) ? r.data : dflt; } catch(e) { return dflt; } }
+  },
+  // 发一次 HTTP 请求（需要 manifest 的 `net = true` + 信任模式）。
+  //
+  // 返回 {ok, status, headers, body, bytes, truncated}；失败返回 {ok:false,error}。
+  // 这是**同步**调用：宿主在插件自己的线程里阻塞跑完再回，所以别拿它拉大文件
+  // （宿主硬上限 8 MiB，超了 truncated=true）。要下载请用 ADL 自己的下载链路。
+  httpGet: (url, opts) => {
+    opts = opts || {};
+    var payload = { url: String(url || "") };
+    if (opts.method) payload.method = String(opts.method);
+    if (opts.headers) payload.headers = opts.headers;
+    if (opts.body != null) payload.body = String(opts.body);
+    if (opts.timeoutMs) payload.timeoutMs = opts.timeoutMs | 0;
+    if (opts.maxBytes) payload.maxBytes = opts.maxBytes | 0;
+    try {
+      var r = JSON.parse(__adl_host("httpGet", JSON.stringify(payload)));
+      if (r && r.ok) return r;
+      return r || { ok: false, error: "httpGet 无响应" };
+    } catch(e) { return { ok: false, error: String(e) }; }
   }
 };
 globalThis.__adl_invoke = function(hook, payloadJson) {

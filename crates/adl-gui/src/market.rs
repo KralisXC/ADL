@@ -11,9 +11,12 @@
 //! 1. **必须校验 sha256**。插件能 `exec`，索引是走明文 HTTP 拿的，不校验
 //!    等于把"随便谁改一下 index.json 就能让用户装木马"写进设计里。
 //!    哈希对不上就整包丢掉，绝不解包。
-//! 2. **`min_api` 要挡**。宿主 API 每加一个能力就 +1，老宿主跑新插件会在
+//! 2. **索引本身也要验签**。sha256 是索引自己写的，改了索引就能配一个新哈希，
+//!    所以 `index.json` 必须带 `index.json.sig`（ed25519），公钥硬编码在
+//!    `INDEX_PUBKEY_B64`。没有签名文件的源直接拒绝。
+//! 3. **`min_api` 要挡**。宿主 API 每加一个能力就 +1，老宿主跑新插件会在
 //!    调用不存在的方法时炸在 QuickJS 里，报错还看不懂。宁可在这儿拒绝。
-//! 3. 网络动作全部 async，由调用方丢到 tokio 上跑；UI 只收结果，不阻塞。
+//! 4. 网络动作全部 async，由调用方丢到 tokio 上跑；UI 只收结果，不阻塞。
 
 use std::path::PathBuf;
 
@@ -24,8 +27,47 @@ use serde::Deserialize;
 pub const DEFAULT_INDEX_URL: &str =
     "https://raw.githubusercontent.com/KralisXC/adl-extensions/main/index.json";
 
+/// 校验索引签名用的 ed25519 公钥（32 字节，base64）。
+///
+/// 私钥只在我这边离线保存（`probe/adl-index-priv.pem`，不入库）。发布索引时用
+/// `scripts/sign-index.js` 生成 `index.json.sig`（对 `index.json` 的**原始字节**
+/// 签名，base64 编码），一起推到 `adl-extensions` 的 main 分支。
+///
+/// 🔴 换密钥等于让所有老版本失去校验能力，只能靠发新版本换公钥 —— 所以这把
+/// 密钥要留着，别随手重新生成。
+pub const INDEX_PUBKEY_B64: &str = "arrI2a/wB7xEnYy3JCAoZ6SAqBhSXlwqXVS5QUOwwUw=";
+
 /// 宿主支持的插件 API 版本（与 `adl_plugin::manifest` 里的 `API_VERSION` 对齐）。
 pub const HOST_API: u32 = adl_plugin::manifest::API_VERSION;
+
+/// 验一个索引签名。
+///
+/// 为什么需要它：索引里写的是"哪个 zip、sha256 是多少"，而 sha256 是**索引自己
+/// 给的**。谁改了 `index.json` 就能指定任意 zip 并配上对应的 sha256，光比对
+/// 哈希挡不住。所以索引本身必须带签名，签名对不上就整份拒绝。
+pub fn verify_index_signature(text: &str, sig_b64: &str) -> Result<(), String> {
+    verify_with(INDEX_PUBKEY_B64, text, sig_b64)
+}
+
+fn verify_with(pubkey_b64: &str, text: &str, sig_b64: &str) -> Result<(), String> {
+    use base64::Engine as _;
+    let eng = base64::engine::general_purpose::STANDARD;
+    let pk = eng
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("内置公钥解不出来: {e}"))?;
+    if pk.len() != 32 {
+        return Err(format!("内置公钥长度不对（{} 字节，应为 32）", pk.len()));
+    }
+    let sig = eng
+        .decode(sig_b64.trim())
+        .map_err(|e| format!("签名不是合法 base64: {e}"))?;
+    if sig.len() != 64 {
+        return Err(format!("签名长度不对（{} 字节，应为 64）", sig.len()));
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk.as_slice())
+        .verify(text.as_bytes(), &sig)
+        .map_err(|_| "索引签名校验失败：这份清单不是我们发布的，或者内容被改过".to_string())
+}
 
 #[derive(Deserialize)]
 struct RawIndex {
@@ -125,7 +167,11 @@ pub fn parse_index(text: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     Ok((out, skipped))
 }
 
-/// 拉索引。返回 `(条目, 被跳过的条目说明)`。
+/// 拉索引并验签。返回 `(条目, 被跳过的条目说明)`。
+///
+/// 签名文件放在索引同目录的 `<索引文件名>.sig`（例如 `index.json.sig`），
+/// 内容和索引一样是 base64 文本。没提供签名文件的源一律拒绝 —— 允许"无签名
+/// 也能装"等于把上面那条硬约束作废。
 pub async fn fetch_index(client: &reqwest::Client, url: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     let resp = client
         .get(url)
@@ -136,6 +182,26 @@ pub async fn fetch_index(client: &reqwest::Client, url: &str) -> Result<(Vec<Ent
         return Err(format!("插件源返回 HTTP {}", resp.status().as_u16()));
     }
     let text = resp.text().await.map_err(|e| format!("读取索引失败: {e}"))?;
+
+    let sig_url = format!("{url}.sig");
+    let sig_resp = client
+        .get(&sig_url)
+        .send()
+        .await
+        .map_err(|e| format!("连不上索引签名 {sig_url}: {e}"))?;
+    if !sig_resp.status().is_success() {
+        return Err(format!(
+            "插件源没有提供索引签名（{sig_url} 返回 HTTP {}）。\
+             未签名的清单不装，请让源维护者签名后再试。",
+            sig_resp.status().as_u16()
+        ));
+    }
+    let sig = sig_resp
+        .text()
+        .await
+        .map_err(|e| format!("读取索引签名失败: {e}"))?;
+    verify_index_signature(&text, &sig)?;
+
     parse_index(&text)
 }
 
@@ -296,5 +362,26 @@ mod tests {
     fn rejects_newer_index() {
         let err = parse_index(r#"{"api_version":9,"plugins":[]}"#).unwrap_err();
         assert!(err.contains("比本程序支持的"), "{err}");
+    }
+
+    /// 签名校验的三条硬边界：对的通过、改一个字就失败、空签名失败。
+    #[test]
+    fn index_signature_roundtrip() {
+        // 固定的测试密钥对（不是线上那把）。签名由 node 的
+        // `crypto.generateKeyPairSync("ed25519")` + `crypto.sign` 生成。
+        const PUB: &str = "jhauwco/KaVjWpXdN/tZ/F+0p5gkYvdLrABlK/iIMoo=";
+        const TEXT: &str = r#"{"api_version":1,"plugins":[]}"#;
+        const SIG: &str =
+            "594s5rzgiDdCeL8UPrRr1teonDwMc+WvRDTT9qWveA7vnS4MnmtDFMxx61iXLjhbQlJjLgMs31n9tjBKyKPODg==";
+        assert!(verify_with(PUB, TEXT, SIG).is_ok());
+        // 内容被改一个字节 → 必须失败
+        let tampered = TEXT.replace("1", "2");
+        assert!(verify_with(PUB, &tampered, SIG).is_err());
+        // 换一把公钥 → 失败（防止"签名其实没校验"的假绿）
+        let other = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert!(verify_with(other, TEXT, SIG).is_err());
+        // 垃圾输入不 panic
+        assert!(verify_with(PUB, TEXT, "not-base64!!").is_err());
+        assert!(verify_with("short", TEXT, SIG).is_err());
     }
 }

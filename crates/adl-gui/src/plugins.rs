@@ -144,6 +144,10 @@ fn disabled_plugin_entries(root: Option<&PathBuf>, known: &[String]) -> Vec<Valu
             "hooks": hooks,
             // 停用的插件没被加载，谈不上"生效的 hook"，留空即可。
             "active_hooks": Vec::<String>::new(),
+            "risk": m.risk().as_str(),
+            "risk_label": m.risk().label(),
+            "risk_explain": m.risk().explain(),
+            "builtin": m.builtin,
             "pages": m.ui.pages.len(),
             "actions": m.ui.actions.len(),
             "settings": m.ui.settings.len(),
@@ -382,7 +386,8 @@ impl App {
                 if can_toggle {
                     "你自己放进插件目录的插件，可以随时启用或停用。"
                 } else {
-                    "程序自带的功能，已经按默认调好，这里只做展示。"
+                    "程序自带的功能，已经按默认调好，这里只做展示。\
+                     出厂就关着的那个（Notify On Complete）仍可自己打开。"
                 },
             );
             ui.add_space(8.0);
@@ -396,15 +401,26 @@ impl App {
                 let desc = p.get("description").and_then(|x| x.as_str()).unwrap_or("");
                 let has_ui = p.get("has_ui").and_then(|x| x.as_bool()).unwrap_or(false);
                 let trusted = p.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false);
-                let enabled = {
-                    let d = p
-                        .get("enabled_by_default")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(true);
-                    self.gui.cfg.lock().unwrap().plugin_enabled_or(id, d)
-                };
+                let enabled_by_default = p
+                    .get("enabled_by_default")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true);
+                let enabled = self
+                    .gui
+                    .cfg
+                    .lock()
+                    .unwrap()
+                    .plugin_enabled_or(id, enabled_by_default);
                 let hooks = str_list(p.get("hooks"));
                 let active = str_list(p.get("active_hooks"));
+                // 这一张卡片要不要给开关。
+                //
+                // 内置插件默认没有开关（见上面的分组注释），唯一的例外是
+                // **内置但默认关着**的那些 —— 现在只有 Notify On Complete：
+                // 它和本体的「下载完成」通知重复，所以出厂是关的，但用户
+                // 可能就想要系统通知，得让他自己拧开（用户 m12538 / m29085）。
+                // 卸载按钮仍然只给外部插件，内置的删了程序就残了。
+                let card_toggle = can_toggle || !enabled_by_default;
                 // 权限是"声明"，不等于授权：safe 模式下 Transform 类 hook 不生效，
                 // 所以同时显示"声明了几个"和"当前生效几个"。
                 let perms = permission_labels(p.get("permissions"));
@@ -437,6 +453,25 @@ impl App {
                         } else {
                             adl_ui::widgets::badge(ui, "安全模式", pal().accent);
                         }
+                        // 信息分级（用户 m29085）：只按 manifest 声明算，
+                        // 让用户在开信任模式之前先看见"它想要什么"。
+                        // 低=灰、中=黄、高=红，悬停给一句人话解释。
+                        let risk_v = p.get("risk").and_then(|x| x.as_str()).unwrap_or("low");
+                        let risk_label = p
+                            .get("risk_label")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("低风险");
+                        let risk_color = match risk_v {
+                            "high" => pal().danger,
+                            "medium" => pal().warn,
+                            _ => pal().muted,
+                        };
+                        let risk_tip = p
+                            .get("risk_explain")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        adl_ui::widgets::badge(ui, risk_label, risk_color)
+                            .on_hover_text(risk_tip);
                         if has_ui {
                             adl_ui::widgets::badge(ui, "有界面", pal().accent);
                         }
@@ -445,7 +480,7 @@ impl App {
                         // 内置插件照常显示整张卡片，只是右边**什么都不画** ——
                         // 原来这里放一个「内置」badge，用户 m11933 说看着像
                         // 另一种东西，不如让它们和普通插件长一样、单纯没有开关。
-                        if can_toggle {
+                        if card_toggle {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -601,7 +636,8 @@ impl App {
                     ui.add_space(6.0);
                     adl_ui::widgets::hint(
                         ui,
-                        "清单来自扩展中心仓库的 index.json。每个包都会比对 sha256，\
+                        "清单来自扩展中心仓库的 index.json，必须带 ed25519 签名（index.json.sig）\
+                         才会被采信 —— 没签名或被改过一律拒绝。每份包还会比对 sha256，\
                          对不上就丢弃、绝不解包。",
                     );
                     if let Some((msg, err)) = &self.market_note {

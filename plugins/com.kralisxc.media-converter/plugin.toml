@@ -1,7 +1,7 @@
 id = "com.kralisxc.media-converter"
 name = "本地媒体转换"
 description = "下载完的视频/音频就地无损封装成 MP4 或抽出音轨，不重编码、不掉画质。"
-version = "1.0.0"
+version = "1.1.0"
 api_version = 1
 entry = "main.js"
 kind = "quickjs"

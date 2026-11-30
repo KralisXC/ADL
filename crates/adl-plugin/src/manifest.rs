@@ -106,7 +106,7 @@ pub struct HookDecl {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Permissions {
-    /// 允许发起 http 请求（M3 暂未实现实际请求，仅记录）
+    /// 允许发起 http 请求（`adl.httpGet`，需 trusted 模式才真正放行）
     #[serde(default)]
     pub net: bool,
     /// 允许读取的目录前缀（空 = 不允许读任何文件）
@@ -240,6 +240,18 @@ pub struct Manifest {
     /// 两个都开就会给同一个文件发两条提醒（用户 m12538 报的就是这个）。
     #[serde(default = "default_true")]
     pub enabled_by_default: bool,
+    /// 是不是"软件自带的功能"（用户 m29085：「现在的内置插件只有终端嘛，
+    /// 我想我们这里有的已安装插件可以变成内置插件」）。
+    ///
+    /// 判据不是"名字带 com.adl. 前缀"，而是**这个功能是不是我们写进发行包、
+    /// 跟着 exe 一起分发的**。`ua-fixer` / `block-html` / `auto-concurrency` /
+    /// `notify-on-complete` 都是我们自己的代码、随安装包放在 `plugins/` 下，
+    /// 所以标 true；用户从插件市场或压缩包装进来的自然没有这个字段（false）。
+    ///
+    /// 内置插件在插件页里只读、没有启停开关：关掉 ua-fixer 只会让人以为
+    /// 程序坏了，而它本来就是我们替用户调好的默认行为。
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 fn default_true() -> bool {
@@ -248,6 +260,56 @@ fn default_true() -> bool {
 
 fn default_kind() -> String {
     "quickjs".to_string()
+}
+
+/// 插件「信息分级」——用户 m29085：「插件的信息分级你也可以做」。
+///
+/// 只看 **manifest 声明**，不看插件自己写的好话（`description` 想怎么写都行）。
+/// 分三档，判据是"这个插件能碰到什么"：
+///
+/// | 档位 | 判据 | 等于交出了什么 |
+/// |---|---|---|
+/// | 低 | 只有 notify / 观察类 hook | 什么也没给，最多弹个通知 |
+/// | 中 | 能联网，或能读写指定目录，或能改写请求/响应 | 你的数据流 |
+/// | 高 | 能执行外部程序，或读写 `*` 任意路径 | 这台机器 |
+///
+/// 为什么"能改写请求"算中而不是低：Transform 类 hook 能把 URL 换掉、
+/// 把 Cookie 塞进去，等于能替你去访问任何站点（用户 m09142 那一版
+/// 就是靠这个把 safe 模式做成默认值的）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+}
+
+impl Risk {
+    /// 给 UI 用的稳定字符串（写进 `collect()` 的 JSON）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Risk::Low => "low",
+            Risk::Medium => "medium",
+            Risk::High => "high",
+        }
+    }
+
+    /// 给人看的中文档名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Risk::Low => "低风险",
+            Risk::Medium => "中风险",
+            Risk::High => "高风险",
+        }
+    }
+
+    /// 一句话说明"这一档意味着什么"，鼠标悬停时显示。
+    pub fn explain(self) -> &'static str {
+        match self {
+            Risk::Low => "只发通知、只看下载过程，不碰文件也不联网。",
+            Risk::Medium => "能联网，或能读写它声明过的目录，或能改写下载请求。",
+            Risk::High => "能执行外部程序，或能读写任意路径 —— 等于交出了这台机器。",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +381,30 @@ impl Manifest {
             .map(|(p, _)| p)
             .collect()
     }
+
+    /// 按 manifest 声明算风险等级（见 [`Risk`]）。
+    ///
+    /// 只用声明、不看运行模式：用户在插件页要先看到"它**想**要什么"，
+    /// 才知道要不要开信任模式。safe 模式下 hook 被挡住这件事由
+    /// 「生效几个 hook」那一行单独表达。
+    pub fn risk(&self) -> Risk {
+        let p = &self.permissions;
+        // 高：能跑程序 / 能读写任意路径。这两样等价于"能在这台机器上做任何事"，
+        // 路径白名单再多也没意义（`*` 就是明写"随便"）。
+        let any_path = |v: &Vec<String>| v.iter().any(|s| s.trim() == "*");
+        if p.exec || any_path(&p.fs_read) || any_path(&p.fs_write) {
+            return Risk::High;
+        }
+        // 中：联网、读写具体目录、或能改写请求/响应。
+        let transforms = self
+            .hook_subscriptions()
+            .into_iter()
+            .any(|(hp, _)| hp.needs_transform());
+        if p.net || !p.fs_read.is_empty() || !p.fs_write.is_empty() || transforms {
+            return Risk::Medium;
+        }
+        Risk::Low
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +465,38 @@ fs_read = ["E:/dl"]
         assert!(safe.contains(&HookPoint::Complete));
         let trusted = m.active_hooks(true);
         assert!(trusted.contains(&HookPoint::BeforeRequest));
+    }
+
+    #[test]
+    fn risk_low_for_notify_only() {
+        let text = SAMPLE.replace("fs_read = [\"E:/dl\"]", "").replace(
+            "point = \"onBeforeRequest\"",
+            "point = \"onComplete\"",
+        );
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!(m.risk(), Risk::Low);
+    }
+
+    #[test]
+    fn risk_medium_for_dir_access_or_net_or_transform() {
+        // SAMPLE 里既有 onBeforeRequest（Transform）又有 fs_read 白名单 → 中
+        let m = Manifest::parse(SAMPLE).unwrap();
+        assert_eq!(m.risk(), Risk::Medium);
+    }
+
+    #[test]
+    fn risk_high_for_exec_or_any_path() {
+        let exec = SAMPLE.replace("[permissions]", "[permissions]\nexec = true");
+        assert_eq!(Manifest::parse(&exec).unwrap().risk(), Risk::High);
+        let star = SAMPLE.replace("fs_read = [\"E:/dl\"]", "fs_read = [\"*\"]");
+        assert_eq!(Manifest::parse(&star).unwrap().risk(), Risk::High);
+    }
+
+    #[test]
+    fn risk_labels_are_stable() {
+        // UI 侧按字符串判等，改名等于改协议。
+        assert_eq!(Risk::Low.as_str(), "low");
+        assert_eq!(Risk::Medium.as_str(), "medium");
+        assert_eq!(Risk::High.as_str(), "high");
     }
 }

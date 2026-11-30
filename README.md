@@ -260,11 +260,13 @@ adl.onBeforeRequest(function (ctx) {
 - 9 个 hook 点：`onResolve` / `onPlan` / `onBeforeRequest` / `onResponse` / `onProgress` / `onRetry` / `onPreempt` / `onDegrade` / `onComplete`；另有 `onAction` / `onCommand` 两个**用户主动触发**的入口（不在下载管线里）。
 - **安全模式**：`--safe`（默认）只允许 Observe（观察类）+ Guard（拦截类，只能放行/拒绝）；`--trusted` 才允许 Transform（改写 URL / 请求头 / 分片方案）。默认从配置文件 `mode` 读取。
 - 权限**声明 ≠ 授权**：manifest 里声明了才可能被允许，未声明的调用一律拒绝并审计。
-- 插件能拿到的东西：`adl.notify()`、`adl.settings.get()`、文件读写（`fs.read` / `fs.write` / `fs.writeBytes` / `fs.exists`，受 `fs_read`/`fs_write` 白名单约束）、`adl.pluginDir()`（自己的安装目录，用来调随包分发的可执行文件）、`adl.exec({ program, args, cwd, timeoutMs })`（**需要 `exec` 权限 + 信任模式**，子进程不弹黑框、带超时与 kill、stdout/stderr 并发读取不会卡管道）。
+- 插件能拿到的东西：`adl.notify()`、`adl.settings.get()`、`adl.httpGet(url, opts)`（发 HTTP 请求，**需要 `net` 权限 + 信任模式**，同步返回、默认 8 MiB 上限、超出置 `truncated`）、文件读写（`fs.read` / `fs.write` / `fs.writeBytes` / `fs.exists`，受 `fs_read`/`fs_write` 白名单约束）、`adl.pluginDir()`（自己的安装目录，用来调随包分发的可执行文件）、`adl.exec({ program, args, cwd, timeoutMs })`（**需要 `exec` 权限 + 信任模式**，子进程不弹黑框、带超时与 kill、stdout/stderr 并发读取不会卡管道）。
+- **风险分级**：每个插件按 manifest 声明自动打一个「低/中/高风险」徽章（`Manifest::risk()`）—— `exec` 或 `fs_*` 里出现 `"*"` → 高；`net` / 目录读写 / 能改写请求的 hook → 中；只发通知、只看进度 → 低。悬停有解释，判据只看声明、不看运行模式。
 - **从压缩包安装**：插件页右上角「从压缩包安装…」选一个 zip，ADL 解开到 `plugins/<id>/`、**装完立刻删除压缩包**；包内 `plugin.toml` 在根目录或第一层子目录都能认（GitHub 打的包会多套一层）。路径穿越（`../`、绝对路径、盘符）一律拒绝。
-- 详见 [plugins/README.md](plugins/README.md)。内置示例：`ua-fixer`、`auto-concurrency`、`notify-on-complete`、`block-html`、`ui-demo`。
-- 扩展插件在另一个仓库：[**KralisXC/adl-extensions**](https://github.com/KralisXC/adl-extensions)。每个扩展是一个目录 + 一个挂在 Releases 上的 zip，`index.json` 是给插件市场页用的清单。目前有一个：`com.kralisxc.media-converter`（ffmpeg 无损转封装 / 抽音轨）。
+- 详见 [plugins/README.md](plugins/README.md)。随包分发的小插件打 `builtin = true`（`ua-fixer`、`auto-concurrency`、`notify-on-complete`、`block-html`），进「内置插件」组；`ui-demo` 是示例、`com.kralisxc.media-converter` 来自市场，仍归「已安装插件」。
+- 扩展插件在另一个仓库：[**KralisXC/adl-extensions**](https://github.com/KralisXC/adl-extensions)。每个扩展是一个目录 + 一个挂在 Releases 上的 zip，`index.json` 是给插件市场页用的清单。目前有一个：`com.kralisxc.media-converter`（ffmpeg 无损转封装 / 抽音轨 / m3u8 直转 MP4）。
 - **插件市场**：插件页「插件市场」页签直接读扩展中心的 `index.json` 并列出可装的扩展，点「安装」就下载 → 比对 `sha256`（对不上立刻丢弃、绝不解包）→ 解压到 `plugins/<id>/` → 删压缩包。索引地址可在设置里换（`market_url`，留空即默认源）。
+- 🔴 **索引必须带 `index.json.sig`**（对索引原始字节的 ed25519 签名）：sha256 是索引自己写的，改索引就能配新哈希，所以清单本身也要验签，公钥硬编码在 `crates/adl-gui/src/market.rs`。没有签名文件的源直接拒绝。签用自己的索引：`node scripts/sign-index.js <index.json> <私钥.pem>`。
 
 ## 插件 UI 扩展点
 
@@ -408,7 +410,11 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ 任务行文件名可点，直接进任务详情页
 - ✅ 扩展误接管下载历史修复：`looksResumed` 三条判据 + `chrome.storage.session` 会话闸
 - ✅ 本地接口端口自动选（优先 17800，被占就顺延，界面显示真实端口，无需配置）
-- ✅ 内置插件改按 `builtin` 标记判定：`plugins/` 里的真插件一律进「已安装插件」、有开关
+- ✅ 内置插件改按 `builtin` 标记判定：随包分发的四个小插件进「内置插件」组（不可卸载、默认无开关；出厂关着的 `notify-on-complete` 例外仍可打开）
+- ✅ 插件风险分级（低/中/高）：按 manifest 声明自动判定并显示徽章，悬停有解释
+- ✅ 插件市场索引签名校验：`index.json.sig`（ed25519，`ring`）+ 既有 sha256 双保险，没签名的源直接拒绝
+- ✅ 插件 `adl.httpGet(url, opts)`：`net` 权限 + 信任模式，同步返回、8 MiB 上限、超限置 `truncated`
+- ✅ m3u8 / HLS 直转 MP4：插件把 playlist URL 交给 ffmpeg（`-f hls -protocol_whitelist … -c copy`），ADL 不自己拉分片
 - ✅ 扩展渠道以 Edge 商店为主，「打开扩展目录（备用）」留给其他 Chromium 走开发者模式
 - ✅ 「新建下载」改成 IDM 式独立小窗：每下载一个真 OS 窗口、可拖动、可并存，同地址只留一个；无系统标题栏（自绘标题条 + 右上关闭），两档固定高度；**首次弹出置顶 0.6 秒压住浏览器，到点自动降回普通窗口**
 - ✅ 扩展改成**先 `pause` 按住、再判断、再投递**：`onCreated` 里第一条异步动作就是 `downloads.pause`（不压任何 `await`），实测 `created → paused` 间隔 0~10ms、`→ cancel` 2~55ms，浏览器那条一个字节都流不出去；放弃接管的分支 `resume` 回去，投递失败自动 `downloads.download` 还回浏览器，`blob:`/小于 `min_mb` 的下载根本不碰

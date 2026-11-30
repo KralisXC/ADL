@@ -3642,7 +3642,113 @@ ADL 同样处理：新增 `applyUiOptions(enabled)`（`setUiOptions` 优先，�
   一直跑旧脚本，改多少次都没效果（本轮踩过一次：0.3.0 改了 `looksResumed`
   却仍打印旧日志）。本轮一路升到 **0.3.4**。
 
-### 13.30 待续
+### 13.30 插件生态补四块：`httpGet`、风险分级、索引验签、内置与外置的分界
+
+用户 m29085 一次点了七件事，其中四件落在插件体系上。
+
+#### 13.30.1 `adl.httpGet`：插件终于能自己发请求了
+
+M3 时代 `httpGet` 是个桩：`hostapi.rs` 里直接
+`json!({"ok": false, "error": "httpGet 在 M3 尚未实现"})`，manifest 里
+`net` 权限的注释也写着"暂未实现实际请求，仅记录"。现在补上：
+
+- **权限双闸**：`declared.net` 必须为真（manifest 声明），且当前必须是
+  `--trusted` 模式。少一个都拒绝，错误文案分别点明"没声明 net"和
+  "safe 模式不允许联网"。
+- **同步阻塞实现**：插件跑在自己的 OS 线程上，宿主只能同步回话
+  （`invoke_sync` 走 `sync_channel`），所以 `http_get` 内部临时建一个
+  `current_thread` 的 tokio runtime 跑 `block_on`。跟 `exec` 同一条路子。
+- **8 MiB 上限**（`MAX_HTTP_BYTES`）：插件拿网络是问 API、取 JSON，
+  不是当第二个下载器；真要下文件走 `download` 链路（分段/断点/限速全都有）。
+  读满置 `truncated: true`，不靠 `content-length`（chunked 时它不准）。
+- JS 侧在 `PRELUDE` 里补了 `adl.httpGet(url, opts)` 薄封装，`opts` 支持
+  `method` / `headers` / `body` / `timeoutMs` / `maxBytes`。
+- 单测：`http_get_requires_declaration_and_trust`（safe 拒绝、缺 net 拒绝）、
+  `http_get_rejects_empty_url`。
+
+#### 13.30.2 风险分级：只看 manifest，不看插件自己写的好话
+
+`adl_plugin::manifest::Risk { Low, Medium, High }`，`Manifest::risk()` 的判据：
+
+| 级别 | 条件 |
+| --- | --- |
+| **High** | `exec = true`，或 `fs_read`/`fs_write` 里有 `"*"` |
+| **Medium** | `net = true`，或声明了任何目录读写，或有 `needs_transform()` 的 hook |
+| **Low** | 其余（只发通知、只看下载过程） |
+
+三个设计取舍：
+
+1. **只算声明，不算运行模式**。用户要先看到"它想要什么"才知道该不该开
+   信任模式；safe 模式下 hook 被挡这件事由「生效几个 hook」那一行单独表达，
+   两种信息不该混在一个徽章里。
+2. `as_str()` 返回 `"low"/"medium"/"high"`，**这个名字是协议**：UI 侧按字符串
+   判等选颜色，改名等于改协议。
+3. `explain()` 给一句人话（"能执行外部程序，或能读写任意路径 —— 等于交出了
+   这台机器"），挂在 badge 的悬停提示上，不占版面。
+
+#### 13.30.3 索引验签：sha256 挡不住"索引本身被改"
+
+以前的防线只有"比对 zip 的 sha256"，而 sha256 是 `index.json` 自己写的 ——
+谁改了索引就能指定任意 zip 并配上一个对得上的哈希，这条防线等于零。
+
+现在的做法：
+
+- `index.json` 旁边必须有 `index.json.sig`（对**索引原始字节**的 ed25519 签名，
+  base64 单行）。**没有签名文件的源直接拒绝**，不是"警告后继续"。
+- 公钥硬编码在 `crates/adl-gui/src/market.rs` 的 `INDEX_PUBKEY_B64`。
+  私钥离线保存（`probe/adl-index-priv.pem`，**不入库**），发布用
+  `node scripts/sign-index.js <index.json> [私钥]`。
+- 用 `ring::signature::ED25519` 而不是 `ed25519-dalek`：ring 本来就在依赖树里
+  当 rustls 的加密后端，引它几乎零成本；dalek 是一条全新依赖链。
+- 🔴 **签的是字节，不是 JSON**。第一次签名失败就是踩在这里：本地文件是 CRLF、
+  GitHub 存的是 LF，签出来的 `.sig` 永远对不上远端内容。**先取远端实际字节
+  再签**（本轮 `remote-index.json` 591 字节 vs 本地 607 字节）。
+- 🔴 raw.githubusercontent 有 CDN 缓存，推完立刻验证会拿到旧 `.sig`；
+  等约 1 分钟，或者用 commit sha 直链（`.../adl-extensions/599405b/index.json.sig`）
+  绕过缓存。
+
+#### 13.30.4 内置 ≠ 名字带前缀
+
+上一版靠 `id.starts_with("com.adl.")` 判断内置，结果把四个真正随包分发的小插件
+（auto-concurrency / block-html / notify-on-complete / ua-fixer）也算成了"用户装的"，
+而它们其实是 exe 自带。用户 m29085 原话：「我们现在的内置插件只有终端嘛，
+我想我们这里又有的已安装插件可以变成内置插件就是集合到里面」。
+
+改成 manifest 里显式声明 `builtin = true`（`#[serde(default)]`，缺省 false），
+判据变成"是不是随发行包分发"。三个衍生规则：
+
+- 内置组**不给卸载按钮**，也不给开关 —— 但**出厂就关着的那个例外**：
+  `notify-on-complete` 的 `enabled_by_default = false`，它必须有开关，
+  否则用户永远打不开。所以渲染条件是 `card_toggle = can_toggle || !enabled_by_default`。
+- `ui-demo` 与 `com.kralisxc.media-converter` 仍归「已安装」：前者是示例，
+  后者是真正从市场装的第三方插件。
+- 内置组的 hint 要写清"出厂关着的那个仍可自己打开"，否则用户找不到开关会以为坏了。
+
+#### 13.30.5 m3u8 / HLS：让 ffmpeg 去拉分片，ADL 不碰
+
+`-c copy` 那套对单个 `.ts` 早就能用（`VIDEO_EXT` 里一直有 `ts`），但 `.m3u8`
+不行：ADL 会把 playlist 当普通文件下成 200 字节的文本，插件又因为 `m3u8`
+不在 `VIDEO_EXT`/`AUDIO_EXT` 里而 `classify()` 成 `unknown`，报
+`Error when loading first segment` / `exit=-1094995529`。
+
+修法不是让 ADL 自己下分片（那要重做一套播放列表解析 + 并发 + 合并），
+而是**把 playlist 的 URL 直接交给 ffmpeg**：
+
+```
+-f hls -protocol_whitelist file,http,https,tcp,tls,crypto -i <m3u8>
+-c copy -bsf:a aac_adtstoasc -movflags +faststart
+```
+
+`payload.url` 本来就在 `run_task_action` 给的 payload 里，所以插件只需在
+`adl.onAction` 开头判 `if (/\.m3u8(\?|#|$)/i.test(url))`，把 `url` 而不是
+`path` 传下去。`outDir` 用 `payload.dir`，文件名从 URL 末段推（`stemFromUrl`），
+重名加时间戳，绝不覆盖。
+
+实测：本地 playlist（相对段）与远程 playlist（相对段，range-server）都
+`exit=0`，输出 94,589 B 可直接播。🔴 插件自带那个 ffmpeg 没有 libx264
+（造测试流只能用 `h264_mf`），但 `-c copy` 不需要编码器。
+
+### 13.31 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。
@@ -3677,9 +3783,9 @@ ADL 同样处理：新增 `applyUiOptions(enabled)`（`setUiOptions` 优先，�
   或 `IFileOperation`，跨平台没统一 API）。
 - 插件通知目前都是 `Level::Info`。`notify` 权限没带级别字段，若要区分
   "警告/错误"，得先在 manifest 或 `adl.notify()` 的 payload 里加 `level`。
-- 插件市场已接上扩展中心的 `index.json`（见 §13.18.5），但**没有签名校验**：
-  现在只比对压缩包 `sha256`（防传输损坏/半包），防不了"索引本身被改"。
-  真要防，得对 `index.json` 做签名（或直接 pin 一份 index 的哈希进二进制）。
+- 插件市场的索引签名已做（§13.30.3）。仍开着的口子：**公钥只能在发新版本时换**，
+  一旦私钥泄露没有吊销机制（除非发一个把公钥设成空的版本，代价是所有人暂时装不了
+  市场插件）。要更稳妥得引入多把公钥 + 版本化签名，暂时不做。
 - 终端页的命令是硬编码的 `match`，没有子命令级别的 `--help`、没有把插件命令
   动态列进 `help`（`plugin list` 只列 id，不带命令）。Tab 补全只到第二级，
   插件 id / 任务 id 这类动态参数没补。语法着色也是"按词查表"这种最粗糙的实现，
