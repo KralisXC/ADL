@@ -78,12 +78,23 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
     if version.is_empty() {
         return Err("发布信息里没有 tag_name".to_string());
     }
-    // 挑 Windows 可执行文件。不用 `ends_with(".exe")` 之外的条件：
-    // 我们的打包约定就是"一个 exe"，不搞安装器。
+    // 挑 Windows 可执行文件。
+    //
+    // 🔴 优先精确匹配 `adl-gui.exe`：release 里还会挂 `ADL-Setup-x.y.z.exe`
+    // （安装包），两个都以 `.exe` 结尾，只按后缀找的话拿到哪个取决于 GitHub
+    // 返回 asset 的顺序 —— 万一把安装包当成新版本，用户点"立即更新"后原地
+    // 替换出来的 exe 会是个安装器，程序再也起不来。
+    let name_is = |a: &&RawAsset, want: &str| a.name.eq_ignore_ascii_case(want);
     let exe = raw
         .assets
         .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .find(|a| name_is(a, "adl-gui.exe"))
+        .or_else(|| {
+            raw.assets.iter().find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".exe") && !n.starts_with("adl-setup")
+            })
+        })
         .map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
     Ok(ReleaseInfo {
         version,
@@ -384,5 +395,30 @@ mod tests {
         let text = r#"{"tag_name":"v0.3.0","assets":[{"name":"src.tgz","browser_download_url":"u","size":1}]}"#;
         let r = parse_release(text).expect("parse");
         assert!(r.exe.is_none());
+    }
+
+    /// 安装包也以 `.exe` 结尾。自动更新必须挑 `adl-gui.exe`，不能把
+    /// `ADL-Setup-x.y.z.exe` 当成新版本原地替换（那样程序会变成一个安装器）。
+    #[test]
+    fn prefers_app_exe_over_installer() {
+        let text = r####"{
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": "ADL-Setup-0.2.0.exe", "browser_download_url": "https://x/setup.exe", "size": 99},
+                {"name": "adl-gui.exe", "browser_download_url": "https://x/app.exe", "size": 1024}
+            ]
+        }"####;
+        let r = parse_release(text).expect("parse");
+        assert_eq!(r.exe.expect("应该有 exe").0, "adl-gui.exe");
+
+        // 只剩安装包时宁可"没有可替换的目标"，也不能挑错。
+        let text = r####"{
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": "ADL-Setup-0.2.0.exe", "browser_download_url": "https://x/setup.exe", "size": 99}
+            ]
+        }"####;
+        let r = parse_release(text).expect("parse");
+        assert!(r.exe.is_none(), "安装包不能当自动更新目标");
     }
 }

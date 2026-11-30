@@ -15,7 +15,7 @@
 ; ─────────────────────────────────────────────────────────────────────
 
 #define MyAppName "ADL 下载器"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "KralisXC"
 #define MyAppURL "https://github.com/KralisXC/ADL"
 #define MyAppExeName "adl-gui.exe"
