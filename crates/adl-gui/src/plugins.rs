@@ -36,6 +36,18 @@ pub(crate) fn is_builtin(v: &Value) -> bool {
     v.get("builtin").and_then(|x| x.as_bool()).unwrap_or(false)
 }
 
+/// 内置插件里「固定不可改」的那一档（用户 m30554：「内部插件是有分类的，
+/// 就是固定不可改的（比如终端），还有就是可开可关的内置插件比如下载好发
+/// 系统通知」）。为真时界面上连开关都不画。
+///
+/// 判据只看 `builtin_fixed`，**不再拿 `enabled_by_default` 猜** ——
+/// 后者只是"出厂默认为开还是关"，与"能不能让用户调"是两件事。
+pub(crate) fn is_builtin_fixed(v: &Value) -> bool {
+    v.get("builtin_fixed")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+}
+
 /// 从 `ui_snapshot["all"][i]["hooks"]` 这类 JSON 数组里取字符串列表。
 fn str_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(|x| x.as_array())
@@ -148,6 +160,7 @@ fn disabled_plugin_entries(root: Option<&PathBuf>, known: &[String]) -> Vec<Valu
             "risk_label": m.risk().label(),
             "risk_explain": m.risk().explain(),
             "builtin": m.builtin,
+            "builtin_fixed": m.builtin_fixed,
             "pages": m.ui.pages.len(),
             "actions": m.ui.actions.len(),
             "settings": m.ui.settings.len(),
@@ -205,6 +218,8 @@ impl App {
             }),
             "enabled_by_default": true,
             "builtin": true,
+            // 终端是"固定不可改"的那一档：它是页面，不是能开关的东西。
+            "builtin_fixed": true,
         }));
 
         // 顶部：目录位置 + 两个动作
@@ -366,14 +381,29 @@ impl App {
         // 卸载同理：先记下 id，卡片全部画完再动配置和磁盘。
         let mut uninstall: Option<String> = None;
 
-        // 分两组显示：内置插件是软件自带的功能（记录里 `builtin: true`），
-        // 在插件页里只能看、不能关 —— 关掉 ua-fixer 之类的没有意义，
-        // 只会让人以为程序坏了。用户自己装的才给开关。
-        let builtin: Vec<Value> = all.iter().filter(|p| is_builtin(p)).cloned().collect();
+        // 分三组显示（用户 m30554 / m30651：「内置的也把可调整和不可调整的分开，
+        // 就如同已安装插件与内置插件那样，只是再加一个细分」）：
+        //   · 内置 · 不可调整：软件自带、由我们调好的行为（终端 / UA Fixer /
+        //     Auto Concurrency / Block HTML），只有展示，没有开关；
+        //   · 内置 · 可调整：出厂自带但用户可能想自己拧（Notify On Complete），
+        //     右侧给开关，不给卸载；
+        //   · 已安装：用户自己装的，开关 + 卸载都给。
+        // 判据是 manifest 的 `builtin` + `builtin_fixed`，不看 id 前缀。
+        let builtin_fixed: Vec<Value> = all
+            .iter()
+            .filter(|p| is_builtin(p) && is_builtin_fixed(p))
+            .cloned()
+            .collect();
+        let builtin_adj: Vec<Value> = all
+            .iter()
+            .filter(|p| is_builtin(p) && !is_builtin_fixed(p))
+            .cloned()
+            .collect();
         let external: Vec<Value> = all.iter().filter(|p| !is_builtin(p)).cloned().collect();
 
         for (group, list, can_toggle) in [
-            ("内置插件", &builtin, false),
+            ("内置插件 · 不可调整", &builtin_fixed, false),
+            ("内置插件 · 可调整", &builtin_adj, false),
             ("已安装插件", &external, true),
         ] {
             if list.is_empty() {
@@ -384,10 +414,13 @@ impl App {
             adl_ui::widgets::hint(
                 ui,
                 if can_toggle {
-                    "你自己放进插件目录的插件，可以随时启用或停用。"
+                    "你自己放进插件目录的插件，可以随时启用或停用、也可以卸载。"
+                } else if group.contains("不可调整") {
+                    "程序自带的关键功能，我们替你调好了，这里只做展示 —— \
+                     关掉它们只会让人以为程序坏了。"
                 } else {
-                    "程序自带的功能，已经按默认调好，这里只做展示。\
-                     出厂就关着的那个（Notify On Complete）仍可自己打开。"
+                    "程序自带、但你可能想自己决定的功能。右侧可以开关，不能卸载 —— \
+                     删了程序就残了。"
                 },
             );
             ui.add_space(8.0);
@@ -415,12 +448,22 @@ impl App {
                 let active = str_list(p.get("active_hooks"));
                 // 这一张卡片要不要给开关。
                 //
-                // 内置插件默认没有开关（见上面的分组注释），唯一的例外是
-                // **内置但默认关着**的那些 —— 现在只有 Notify On Complete：
-                // 它和本体的「下载完成」通知重复，所以出厂是关的，但用户
-                // 可能就想要系统通知，得让他自己拧开（用户 m12538 / m29085）。
-                // 卸载按钮仍然只给外部插件，内置的删了程序就残了。
-                let card_toggle = can_toggle || !enabled_by_default;
+                // 三档（用户 m30554：「内部插件是有分类的，就是固定不可改的
+                // （比如终端），还有就是可开可关的内置插件比如下载好发系统
+                // 通知」）：
+                //   · 已安装插件（外部）：能给开关，也能卸载；
+                //   · 内置 + 固定不可改（`builtin_fixed`，终端 / ua-fixer /
+                //     auto-concurrency / block-html）：不给开关，连"关掉之后
+                //     以为程序坏了"的机会都不留；
+                //   · 内置 + 可开关（`notify-on-complete`）：给开关、不给卸载。
+                //     这个档**显式看 `builtin_fixed`**，不再拿
+                //     `enabled_by_default` 猜 —— 后者只是"出厂默认为开还是关"，
+                //     两者不是一回事。
+                let builtin_fixed = p
+                    .get("builtin_fixed")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let card_toggle = can_toggle || (is_builtin(p) && !builtin_fixed);
                 // 权限是"声明"，不等于授权：safe 模式下 Transform 类 hook 不生效，
                 // 所以同时显示"声明了几个"和"当前生效几个"。
                 let perms = permission_labels(p.get("permissions"));

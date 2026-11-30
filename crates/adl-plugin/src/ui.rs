@@ -89,6 +89,9 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
             "risk_explain": p.manifest.risk().explain(),
             // 内置 = 随发行包分发、由我们调好的功能（不是名字带前缀）。
             "builtin": p.manifest.builtin,
+            // 内置里"固定不可改"的那一档（终端、ua-fixer…）：界面连开关都不画。
+            // 用户 m30554 要求把内置再分两类。
+            "builtin_fixed": p.manifest.builtin_fixed,
             "pages": ui.pages.len(),
             "actions": ui.actions.len(),
             "settings": ui.settings.len(),

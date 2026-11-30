@@ -134,7 +134,7 @@ cargo build --release -p adl-gui
 - **左右式外壳**：标题栏（左上折叠键 + 右侧窗口三键）与左侧栏同色连成一整块；内容区浅灰底、**左上角圆角**浮在上面。**不画装饰性分隔线**，边界全靠底色差；只有表头下沿保留一条 0.6px 的极淡线（`palette.hair`），页面标题下用一条更浅的黑色细线（`widgets::rule`）。
 - **顶栏 chips**：`标准模式`/限速档位（不限速时显示"标准模式"，点开可选 不限速 / 1·2·5·10 MB/s 直接切换）· `N 条线路`（进行中任务的活跃连接数之和）· `完成 N 总计 M`（点开是任务卡片列表，每行可点直接跳任务列表，右上角可「清空已完成」）。三个 chip 带手画图标（表盘 / 服务器机架 / 菱形堆叠），不依赖字体符号。
 - **侧栏**：顶部只写 `ADL` 三个字（无方块图标）→ `+ 新建下载` → 主页 / 任务列表 / 插件 / 终端 → 插件页面（一条细线分隔后紧接，不再有小字分组标题）→ 底部「消息」在「设置」正上方，下面是模式胶囊。**可完全收起**（不留窄轨，收起时品牌字一起消失），收起/展开是 0.22 秒的宽度动画；折叠键图标固定为带竖线的圆角矩形，不随状态变化。
-- **常驻「插件」页**（`ADL_TAB=plugins`，代码在独立文件 `crates/adl-gui/src/plugins.rs`）：仿 DSH 布局 —— 顶部「刷新」，下面「已安装 / 插件市场」两个页签。已安装页先把插件分成**内置插件**（`plugin.toml` 里写了 `builtin = true` 的那些 —— 判据是"随发行包一起分发"，不是名字前缀；只展示不给开关，出厂就关着的那个仍可自己打开 —— 这里面除了 ua-fixer / auto-concurrency / notify-on-complete / block-html 四个真插件，还**把终端也列进来**：它不是 QuickJS 插件、没有 `plugin.toml`，但属于程序自带能力，混在同一组里能一眼看全 ADL 有什么）和**已安装插件**（你自己放进目录的，右侧开关可启停），每项显示版本、描述、生效/被安全模式挡住的 hook、声明的权限；开关直接写回 `config.toml` 并立刻重建插件集合。停用的插件仍留在列表底部，随时能再启用。右上角「从压缩包安装…」直接选一个 zip 就能装（装完自动删包）。**插件市场页读扩展中心的 `index.json`**，列出可装的扩展，点「安装」就下载 → 比对 `sha256` → 解压 → 删包（详见下文「插件」节）。
+- **常驻「插件」页**（`ADL_TAB=plugins`，代码在独立文件 `crates/adl-gui/src/plugins.rs`）：仿 DSH 布局 —— 顶部「刷新」，下面「已安装 / 插件市场」两个页签。已安装页把插件分成**三组**：**内置插件 · 不可调整**（`builtin = true` + `builtin_fixed = true` —— 随发行包分发、我们已经调好的关键功能：终端、UA Fixer、Auto Concurrency、Block HTML，只展示、连开关都不给，杜绝"关掉之后以为程序坏了"）、**内置插件 · 可调整**（`builtin = true`、`builtin_fixed` 不写 —— 出厂自带但你可能想自己决定，比如下载完成发系统通知，右侧给开关、不给卸载）、**已安装插件**（你自己放进目录的，开关 + 卸载都有），每项显示版本、描述、生效/被安全模式挡住的 hook、声明的权限；开关直接写回 `config.toml` 并立刻重建插件集合。停用的插件仍留在列表底部，随时能再启用。右上角「从压缩包安装…」直接选一个 zip 就能装（装完自动删包）。**插件市场页读扩展中心的 `index.json`**，列出可装的扩展，点「安装」就下载 → 比对 `sha256` → 解压 → 删包（详见下文「插件」节）。
 - **消息中心**：下载完成 / 失败 / 插件 `notify` 提醒都会落成一条消息（`notices.json`，最多 200 条），侧栏入口带未读数；每条消息是 **alert 样式**（级别底色块 + 左侧色条，绿=提示、橙=注意、红=失败），一眼分得清。同时右下角弹一个 4 秒的 toast，点它直接跳到「消息」页。支持「全部已读」「清空」。
 - **终端页**（`ADL_TAB=terminal`，Ctrl+K 直达，代码在独立文件 `crates/adl-gui/src/terminal.rs`）：仿 PowerShell 的深色控制台 —— 无描边、**启动只有一行用法提示**（原来照 PowerShell 摆的 `ADL 终端 <版本>` 那行已删）、**`PS ADL>` 提示符**（`PS` 青绿、`ADL>` 蓝；不再显示绝对路径 —— Windows 的 `canonicalize` 会返回 `\\?\E:\...`，屏幕上变成 `//?/E:/...`，而且长路径会把每行都挤断；目录用 `cd` 看）、**输入行就在日志末尾**（跟在最后一条输出后面接着打，不是钉在框底）、**输入的文字与提示符严格同基线**（`TextEdit` 显式 12.5 号 monospace + `Align2::LEFT_CENTER`，否则它会贴在自己 30px 高的框顶，比提示符高出一截）、**边打字边着色**（已识别的命令显绿、`-` 开头显黄、子命令显蓝）、滚动历史最多 500 行，`↑/↓` 翻历史、`Tab` 循环补全、`Esc` 清空输入。**敲过的行连提示符一起留在屏幕上**（`PS ADL> ver` 整条保留，和真 PowerShell 一样）、**`Tab` 补完光标跟到词尾**（补全/翻历史是整行替换，光标会手工复位，不会卡在原来那个字后面）、**空输入时光标不再偏低**（根因是空串的 `LayoutJob` 没有 section、galley 高度为 0，光标拿它居中后整体低半行；在 `term_layouter` 里给空串补一个零宽 section 并钉死 `line_height` 即可）。`help` 输出照 `Get-Help` 的形状排（主题 / 简短说明 / 详细说明 / 参数 / 联机帮助，两空格缩进、同色系，没有色块和卡片）。输出分六级（横幅 / 回显 / 正常 / 提示 / 警告 / 错误），警告单独一色是抄 PowerShell 的多流设计。命令：`help` / `clear` / `tasks` / `add <url> [文件名]` / `pause <id>|all` / `resume <id>` / `rm <id>` / `open <id>` / `cd [目录]` / `history` / `ver` / `settings` / `set dir|connections|limit` / `mode safe|trusted` / `plugin list` / `plugin run <插件> <命令>`。`help` 的命令表与 Tab 补全共用 `TERM_COMMANDS` 一份，不会出现"补得出来但 help 里没有"。
 
@@ -266,7 +266,7 @@ adl.onBeforeRequest(function (ctx) {
 - 插件能拿到的东西：`adl.notify()`、`adl.settings.get()`、`adl.httpGet(url, opts)`（发 HTTP 请求，**需要 `net` 权限 + 信任模式**，同步返回、默认 8 MiB 上限、超出置 `truncated`）、文件读写（`fs.read` / `fs.write` / `fs.writeBytes` / `fs.exists`，受 `fs_read`/`fs_write` 白名单约束）、`adl.pluginDir()`（自己的安装目录，用来调随包分发的可执行文件）、`adl.exec({ program, args, cwd, timeoutMs })`（**需要 `exec` 权限 + 信任模式**，子进程不弹黑框、带超时与 kill、stdout/stderr 并发读取不会卡管道）。
 - **风险分级**：每个插件按 manifest 声明自动打一个「低/中/高风险」徽章（`Manifest::risk()`）—— `exec` 或 `fs_*` 里出现 `"*"` → 高；`net` / 目录读写 / 能改写请求的 hook → 中；只发通知、只看进度 → 低。悬停有解释，判据只看声明、不看运行模式。
 - **从压缩包安装**：插件页右上角「从压缩包安装…」选一个 zip，ADL 解开到 `plugins/<id>/`、**装完立刻删除压缩包**；包内 `plugin.toml` 在根目录或第一层子目录都能认（GitHub 打的包会多套一层）。路径穿越（`../`、绝对路径、盘符）一律拒绝。
-- 详见 [plugins/README.md](plugins/README.md)。随包分发的小插件打 `builtin = true`（`ua-fixer`、`auto-concurrency`、`notify-on-complete`、`block-html`），进「内置插件」组；`ui-demo` 是示例、`com.kralisxc.media-converter` 来自市场，仍归「已安装插件」。
+- 详见 [plugins/README.md](plugins/README.md)。随包分发的小插件打 `builtin = true`，再按"能不能让用户调"分两档：`ua-fixer` / `auto-concurrency` / `block-html` 加 `builtin_fixed = true`（进「内置插件 · 不可调整」），`notify-on-complete` 不写（进「内置插件 · 可调整」，出厂关着但可以自己打开）；`ui-demo` 是示例、`com.kralisxc.media-converter` 来自市场，仍归「已安装插件」。
 - 扩展插件在另一个仓库：[**KralisXC/adl-extensions**](https://github.com/KralisXC/adl-extensions)。每个扩展是一个目录 + 一个挂在 Releases 上的 zip，`index.json` 是给插件市场页用的清单。目前有一个：`com.kralisxc.media-converter`（ffmpeg 无损转封装 / 抽音轨 / m3u8 直转 MP4）。
 - **插件市场**：插件页「插件市场」页签直接读扩展中心的 `index.json` 并列出可装的扩展，点「安装」就下载 → 比对 `sha256`（对不上立刻丢弃、绝不解包）→ 解压到 `plugins/<id>/` → 删压缩包。索引地址可在设置里换（`market_url`，留空即默认源）。
 - 🔴 **索引必须带 `index.json.sig`**（对索引原始字节的 ed25519 签名）：sha256 是索引自己写的，改索引就能配新哈希，所以清单本身也要验签，公钥硬编码在 `crates/adl-gui/src/market.rs`。没有签名文件的源直接拒绝。签用自己的索引：`node scripts/sign-index.js <index.json> <私钥.pem>`。
@@ -351,7 +351,7 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ 侧栏收起/展开动画（0.22s 宽度过渡，内容按全宽排版靠裁切收边）
 - ✅ 常驻插件页（全部插件含已停用、启用/停用落盘、打开目录、重新扫描）+ 停用的插件不再"消失"
 - ✅ 插件页 DSH 式双页签（已安装 / 插件市场）+ `switch` 开关控件
-- ✅ 插件分「内置插件」（只展示不给开关）/「已安装插件」（可启停）；safe 模式下已调好的设置只读，`--trusted` 才放开
+- ✅ 插件分三组：「内置插件 · 不可调整」（只展示、无开关）/「内置插件 · 可调整」（能开关、不能卸载）/「已安装插件」（能开关、能卸载）；safe 模式下已调好的设置只读，`--trusted` 才放开
 - ✅ 消息中心 + 右下角 toast（下载完成/失败/插件通知统一落档，未读数、全部已读、清空），消息卡用 alert 样式按级别着色
 - ✅ 终端页（独立文件 crates/adl-gui/src/terminal.rs，插件页「内置插件」组里也有条目；Ctrl+K，仿 PowerShell 深色控制台，一行用法提示 + `Get-Help` 式 `help` 排版，**输入行在日志末尾、边打字边着色、敲过的行连提示符一起保留**，输入文字与提示符同基线，空输入时光标与提示符严格居中，`Tab` 补完光标跟到词尾，500 行历史，↑/↓ 翻历史，`Tab` 循环补全，17 条命令，六级输出着色）
 - ✅ 插件页独立文件 crates/adl-gui/src/plugins.rs（`PluginsTab` / `is_builtin` / `plugins_root` / `disabled_plugin_entries` + 四个 `App` 方法），main.rs 从 5398 → 3755 行
@@ -415,7 +415,7 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ 任务行文件名可点，直接进任务详情页
 - ✅ 扩展误接管下载历史修复：`looksResumed` 三条判据 + `chrome.storage.session` 会话闸
 - ✅ 本地接口端口自动选（优先 17800，被占就顺延，界面显示真实端口，无需配置）
-- ✅ 内置插件改按 `builtin` 标记判定：随包分发的四个小插件进「内置插件」组（不可卸载、默认无开关；出厂关着的 `notify-on-complete` 例外仍可打开）
+- ✅ 内置插件按 `builtin` + `builtin_fixed` 两个标记分两档：关键功能（终端 / ua-fixer / auto-concurrency / block-html）进「不可调整」组无开关，`notify-on-complete` 进「可调整」组可开关；两者都不能卸载
 - ✅ 插件风险分级（低/中/高）：按 manifest 声明自动判定并显示徽章，悬停有解释
 - ✅ 插件市场索引签名校验：`index.json.sig`（ed25519，`ring`）+ 既有 sha256 双保险，没签名的源直接拒绝
 - ✅ 插件 `adl.httpGet(url, opts)`：`net` 权限 + 信任模式，同步返回、8 MiB 上限、超限置 `truncated`

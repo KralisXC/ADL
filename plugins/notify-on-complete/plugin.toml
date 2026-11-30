@@ -9,9 +9,9 @@ api_version = 1
 entry = "main.js"
 kind = "quickjs"
 # 随发行包分发、由我们调好的功能（用户 m29085）→ 插件页归「内置插件」。
-# 🔴 它是内置里唯一"默认关着"的一个：本体自己已经会发完成通知，
-# 两套一起开就会重复（用户 m12538）。所以内置组里它仍然保留开关 ——
-# 见 `plugins.rs` 的 `can_toggle = !builtin || !enabled_by_default`。
+# 内置里再分两档（用户 m30554）：这一档是"可开可关的内置插件"——
+# 不写 `builtin_fixed`（默认 false），所以界面上保留开关、但不给卸载。
+# 终端 / UA Fixer / Auto Concurrency / Block HTML 才是固定不可改的那一档。
 builtin = true
 
 # 默认不启用：本体自己在下载完成/失败时已经会发一条通知，

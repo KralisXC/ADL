@@ -3895,7 +3895,68 @@ UI Tree 里 `[#1] (548,785) 按钮 "下载更新"`，但 `Click(loc=[548,785])` 
 - Cargo 的 `build.rs` 一定能拿到 `CARGO_PKG_VERSION`，PE 版本信息这种"编译期常量"
   就该在那里算，不要指望人记得手工同步。
 
-### 13.33 待续
+### 13.33 内置插件再分两档：固定不可改 / 可开可关
+
+用户 m30554：「对了我们内部插件是有分类的，就是固定不可改的（比如终端），还有就是可开可关的内置插件比如下载好发系统通知。」m30651 又补了一句：「内置的也把可调整和不可调整的分开，就如同已安装插件与内置插件那样，只是再加一个细分。」
+
+#### 13.33.1 之前是怎么判的（以及为什么不够）
+
+上一轮（§13.30.4）只区分了「内置 / 已安装」两档，判据是 manifest 的 `builtin`。
+内置组里"能不能开关"是靠 `enabled_by_default == false` 反推的：
+
+```rust
+let card_toggle = can_toggle || !enabled_by_default;
+```
+
+`enabled_by_default` 表达的是**出厂默认为开还是关**，不是**能不能让用户调**。
+这两件事只是恰好在那一个插件（Notify On Complete）上重合，换个插件就错：
+以后若有个内置插件出厂默认开、但用户应该能关，这行代码会把它锁死。
+
+#### 13.33.2 现在的三档
+
+`Manifest` 新增一个显式标记（`crates/adl-plugin/src/manifest.rs`）：
+
+```rust
+/// 内置插件里是不是"固定不可改"的那一档。
+#[serde(default)]
+pub builtin_fixed: bool,
+```
+
+插件页按 `builtin` × `builtin_fixed` 分三组（`crates/adl-gui/src/plugins.rs`）：
+
+| 组 | 判据 | 开关 | 卸载 |
+|---|---|---|---|
+| 内置插件 · 不可调整 | `builtin && builtin_fixed` | 没有 | 没有 |
+| 内置插件 · 可调整 | `builtin && !builtin_fixed` | 有 | 没有 |
+| 已安装插件 | `!builtin` | 有 | 有 |
+
+`card_toggle` 也跟着改成显式判定，不再看 `enabled_by_default`：
+
+```rust
+let builtin_fixed = p.get("builtin_fixed").and_then(|x| x.as_bool()).unwrap_or(false);
+let card_toggle = can_toggle || (is_builtin(p) && !builtin_fixed);
+```
+
+`crates/adl-plugin/src/ui.rs::collect()` 与 `plugins.rs::disabled_plugin_entries()`
+两处快照都补了 `"builtin_fixed"` 键（停用的插件也要能算对分组）；终端那条手工 push
+的 JSON 写 `"builtin_fixed": true`（它是页面，不是能开关的东西）。
+
+现有插件的归属：
+
+- **不可调整**：`auto-concurrency`（并发策略）、`block-html`（拦 HTML 假下载，安全性兜底）、
+  `ua-fixer`（改 UA 是"能下下来"的前提）、终端。
+- **可调整**：`notify-on-complete`（本体已发完成通知，它出厂关着，但用户可能就想要系统通知）。
+- **已安装**：`ui-demo`（示例）、`com.kralisxc.media-converter`（外部插件）。
+
+#### 13.33.3 复用教训
+
+- **「默认值」和「权限」是两件事，不能互相推导。** `enabled_by_default` 是数据，
+  `builtin_fixed` 是策略；用数据推策略，只在当前这一组数据上碰巧成立。
+- 分组文案也要跟着改：不能只写一句"程序自带的功能只做展示"，因为可调整那一组
+  明明有开关。现在各有各的 hint（不可调整说"关掉只会让人以为程序坏了"，
+  可调整说"右侧可以开关，不能卸载 —— 删了程序就残了"）。
+
+### 13.34 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。
