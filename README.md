@@ -173,6 +173,9 @@ cargo build --release -p adl-gui
 - **最小化后也能唤回**：窗口最小化时 eframe 只调 `App::logic`、不调 `App::ui`，所以托盘事件轮询放在 `logic()` 里；另外 `logic()` 每帧 `request_repaint_after(250ms)` 自己催帧（没有输入时 egui 默认不重绘，`logic` 也跟着不跑）。winit 的 `set_minimized` 在无边框窗口上不可靠，最终靠 `platform::force_show_main_window()` 对 HWND 直接 `SW_RESTORE` → `SW_SHOW` → `SetForegroundWindow`，并延后 30ms/120ms 各补一刀（等 eframe 处理完 viewport 命令）。
 - **代码签名**：`scripts/new-codesign-cert.ps1` 生成自签证书（`CN=棱汐 Risk, O=KralisXC`，RSA 4096 / 10 年），`scripts/sign.ps1` 给 exe 签名并自校验。**自签名治不了 SmartScreen** —— 它看的是文件信誉而不是签名是否有效，自签名永远拿不到信誉；跨机器不弹只有 EV 证书或 SignPath。
 - **CI**：`.github/workflows/release.yml` 在打 `v*` tag 时于 `windows-latest` 构建 GUI + CLI、跑冒烟测试、把 `.exe` 作为 release asset 上传（自动更新只认 asset 里的 exe）。SignPath 的签名 job 已留占位。
+- **自动更新走镜像加速**：GitHub 直连在本机 180 秒都下不完一个 11 MB 的 exe，所以 `update.rs` 会按 `gh-proxy.com` → `ghfast.top` → `ghproxy.net` 的顺序试镜像，实测约 5 MB/s。
+  🔴 **只有拿到 GitHub 官方 `digest`（`sha256:…`）才允许走镜像**：清单来自 `api.github.com`（可信），字节来自第三方代理（不可信），下完本地算 sha256 比对，对不上一律删掉换下一个源。老 release 没有 `digest` 字段时只走直连 —— 慢，但不会让第三方决定我们装的是什么。
+- **换完文件要主动放开单实例锁**：`swap_and_spawn` 拉起新进程时本进程还活着，互斥量还在手里，新进程会把自己当"第二个实例"唤醒旧进程然后自杀，用户看到的是"更新完程序没了"。现在 `platform::release_single_instance()` 在 spawn 之前就把句柄关掉，新进程另外带 `--wait-lock`（拿不到锁就 15 秒内每 120 ms 重试）作双保险。
 
 > **渲染后端可切换**（环境变量 `ADL_RENDERER`）：
 > - 不设 / `glow`：OpenGL，**默认**，兼容性最好（虚拟机、远程桌面、老核显都能开）。
@@ -385,6 +388,8 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ **数据目录统一到 exe 同级 `data/`**（配置 / 任务表 / 历史 / 消息 / 插件设置 / 缓存 / 更新包；写不进去才回退 `%LOCALAPPDATA%`）
 - ✅ **插件目录固定为 exe 同级 `plugins/`**（不再可配，设置里只读显示路径）
 - ✅ **自动更新改走 GitHub API 端点**（网页端点对非浏览器请求回 406；零 release 时是 200 + 空数组，两种都给了人话提示）
+- ✅ **自动更新走镜像加速（实测 5 MB/s），并用 GitHub 给 asset 的 `digest` 做信任锚**——清单可信、字节不可信，sha256 对不上就丢弃换源；没有 `digest` 的老 release 只走直连
+- ✅ 修掉「重启并安装后新进程被旧实例单实例锁挡回、程序整个消失」（换成 spawn 之前主动 `release_single_instance()`，新进程另带 `--wait-lock` 重试）
 - ✅ **设置页草稿模式**：改动绿、原值黄、顶部「已更改 N 项」+ 取消，点「保存设置」才落盘
 - ✅ 修掉「并发上限」与「同时下载」两个分段控件交互 id 撞车（点一个另一个跟着动）
 - ✅ 程序图标（`.ico` 嵌 PE 资源 + 版本信息 + 窗口图标）；托盘图标按 GUID 固定身份并带兜底

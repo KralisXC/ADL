@@ -1,4 +1,4 @@
-; ─────────────────────────────────────────────────────────────────────
+﻿; ─────────────────────────────────────────────────────────────────────
 ;  ADL 下载器 —— Inno Setup 安装脚本
 ;
 ;  用 scripts\build-installer.ps1 来调它（脚本会先编译、暂存、签名，
@@ -15,7 +15,7 @@
 ; ─────────────────────────────────────────────────────────────────────
 
 #define MyAppName "ADL 下载器"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "KralisXC"
 #define MyAppURL "https://github.com/KralisXC/ADL"
 #define MyAppExeName "adl-gui.exe"

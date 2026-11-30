@@ -3748,7 +3748,108 @@ M3 时代 `httpGet` 是个桩：`hostapi.rs` 里直接
 `exit=0`，输出 94,589 B 可直接播。🔴 插件自带那个 ffmpeg 没有 libx264
 （造测试流只能用 `h264_mf`），但 `-c copy` 不需要编码器。
 
-### 13.31 待续
+### 13.31 自动更新：走镜像加速，但只信 GitHub 给的摘要
+
+#### 13.31.1 直连下不动
+
+用户 m29921 原话：「额，这个下载是不是太慢了，要不要加一个镜像加速？」
+
+实测直连 `https://github.com/KralisXC/ADL/releases/download/v0.2.0/adl-gui.exe`
+（11.4 MB）：`System.Net.WebClient.DownloadData` **180 秒都没返回**，移到后台 job
+仍然挂住 —— 设置页一直停在「正在下载…」不是逻辑卡住，是 GitHub 在这条线路上
+就是不通。
+
+四个镜像各发一次 `Range: bytes=0-1023`：
+
+| 镜像 | 首字节 | 结论 |
+| --- | --- | --- |
+| `gh-proxy.com` | 1007 ms | 最快，全量实测 11,439,648 B / 2160 ms ≈ **5.05 MB/s** |
+| `ghfast.top` | 3375 ms | 次选 |
+| `ghproxy.net` | 6090 ms | 备选 |
+| `gh.llkk.cc` | 10049 ms 超时 | 不用 |
+
+#### 13.31.2 信任链：清单来自 api.github.com，字节来自镜像
+
+镜像站是第三方，它完全可以给你一个别的 exe。凭什么是安全的：
+
+GitHub 的 release asset 现在带 **`digest: "sha256:<hex>"`** 字段
+（`api.github.com` 返回，走 TLS 校验过的官方 API）。所以判据是：
+
+1. **清单**（哪个版本、哪个 URL、多大、摘要多少）从 `api.github.com` 拿 —— 可信。
+2. **字节**从镜像拿 —— 不可信。
+3. 下完本地算 `sha256`，和清单里的 `digest` 比对，**对不上就删掉重试下一个源**。
+
+`update.rs` 因此多了两样东西：`ReleaseInfo.exe_sha256`（解析 asset 的 `digest`，
+只认 `sha256:` 前缀且长度 64、全 hex，别的算法一律当没有）和
+`download_exe(client, url, size, expect_sha256)`。
+
+🔴 **没有 digest 就只走直连**，绝不因为"慢"而信任镜像。老 release 没有这个字段，
+那条路就是"慢但安全"。
+
+#### 13.31.3 「下载更新」按钮点不中
+
+UI Tree 里 `[#1] (548,785) 按钮 "下载更新"`，但 `Click(loc=[548,785])` 没反应 ——
+`loc` 是屏幕绝对像素，而这个按钮的可点区域比看到的文字块窄。**用
+`mcp__windows__Click(label=N)`** 才稳定。
+
+#### 13.31.4 🔴 换完文件，程序整个消失
+
+换 exe 是成功的：`adl-gui.exe` 变成 11,439,648 B（0.2.0），旧的变成
+`adl-gui.exe.old`。但新进程起来后 `startup.log` 写着：
+
+```
+=== ADL 0.2.0 启动 ===
+[..] main 开始
+[..] 已有实例在运行，唤醒它并退出（本次不建窗口、不建托盘）
+```
+
+然后 `Get-Process adl-gui` 一个都不剩 —— 用户看到的是"更新完程序没了"。
+
+**根因**：`swap_and_spawn` 是"换好文件 → 立刻 `spawn` 新进程"，而**本进程这时
+还活着**（调用方收到 `Ok` 之后才走关闭流程，中间还要存配置、销毁托盘、放锁）。
+单实例互斥量 `Global\ADL_SingleInstance_v1` 还在旧进程手里，新进程
+`CreateMutexW` 拿到 `ERROR_ALREADY_EXISTS`，于是把自己当成第二个实例，
+`signal_existing_instance()` 唤醒旧进程然后 `return Ok(())` 退出。而旧进程正
+忙着退出，根本不会理这条唤醒。两边都没了。
+
+**修法（两道）**：
+
+1. `platform::release_single_instance()` —— 新增，`swap_and_spawn` 在 `spawn`
+   **之前**主动 `CloseHandle` 掉互斥量。这是主修：老版本（0.1.x）不认识任何新
+   参数，也必须能被新版本顺利接管，所以不能只靠"新进程会等"。
+   为此互斥量句柄从 `SingleInstance { _mutex: HANDLE }` 挪到全局
+   `static INSTANCE_HANDLE: AtomicIsize`，`SingleInstance` 变成空结构。
+2. `--wait-lock` —— 新进程带这个参数时，拿不到锁就在 15 秒内每 120 ms 重试，
+   而不是立刻自杀。这是双保险：`CloseHandle` 到内核真正回收句柄之间不是同一
+   瞬间，有它在，那几十毫秒的空档不会翻车。
+
+顺手修掉一个泄漏：`acquire_single_instance` 在 `ERROR_ALREADY_EXISTS` 分支
+原来直接 `return None`，**把刚拿到的句柄扔了**。单进程只泄漏一次无所谓，但
+`--wait-lock` 会反复重试，一轮下来能漏上百个内核句柄 —— 现在先 `CloseHandle`
+再返回。
+
+实测（`probe\uptest`，0.1.9 → 0.2.0）：
+
+- 只带 `--wait-lock`、旧实例还活着：新进程等到 15 秒超时，走"已有实例"分支
+  退出 —— 这条单独不够用，证明主修必须是主动放锁。
+- 旧实例被杀掉后新进程立刻接手，日志出现
+  `等到了旧实例退出，单实例锁已拿到（自动更新）`。
+- 全链路（点「下载更新」→ 镜像我 11,439,648 B → 点「重启并安装」）：
+  `adl-gui.exe` 11,439,648 / `adl-gui.exe.old` 14,013,440，新进程 pid 10664，
+  `/status` 回 **0.2.0**。✅
+
+#### 13.31.5 复用教训
+
+- **凡是"我起一个新进程，然后我退出"的地方，都要想清楚锁/端口/文件句柄谁先放手。**
+  顺序错一步，用户看到的就是"程序把自己弄没了"。
+- 让"新版本配合"来修"旧版本升级到新版本"这个场景是循环依赖 —— 老版本不会为了
+  被你替换而先打补丁。**必须由旧版本自己能做的事来兜底**（这里是主动放锁），
+  新版本的适配只能是锦上添花。
+- 镜像测速用 `Range: bytes=0-1023` 就够，比全量下载快两个数量级。
+- PS 5.1 里 `[System.Net.Http.HttpClient]::new()` 会报"找不到类型"，必须
+  `New-Object System.Net.Http.HttpClient`。
+
+### 13.32 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

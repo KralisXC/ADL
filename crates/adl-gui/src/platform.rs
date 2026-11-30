@@ -100,9 +100,16 @@ pub fn integrity_level() -> String {
 // ───────────────────────── 单实例 ─────────────────────────
 
 #[cfg(windows)]
-pub struct SingleInstance {
-    _mutex: windows_sys::Win32::Foundation::HANDLE,
-}
+pub struct SingleInstance;
+
+/// 当前进程握着的单实例互斥量句柄（0 = 没拿到 / 已释放）。
+///
+/// 存成全局而不是塞进 `SingleInstance` 里：自动更新时**必须能在拉新进程之前
+/// 主动放开**，否则新进程（尤其是还没带 `--wait-lock` 的老版本）会把自己当成
+/// 第二个实例、唤醒我们然后自杀，最后谁都不剩。`SingleInstance` 因此改成空
+/// 结构，句柄生命周期由这里管。
+#[cfg(windows)]
+static INSTANCE_HANDLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// 尝试获取单实例锁。
 /// - `Some(inst)`：本进程是第一个实例，`inst` 必须活到进程结束（持有互斥量）。
@@ -116,14 +123,36 @@ pub fn acquire_single_instance() -> Option<SingleInstance> {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if h.is_null() {
             // 创建失败（受限令牌等）时放行启动，不挡用户
-            return Some(SingleInstance { _mutex: h });
+            return Some(SingleInstance);
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            // 🔴 这个句柄必须关掉。以前直接 `return None` 泄漏一个内核句柄，
+            // 单个进程只泄漏一次无所谓，但自动更新那条路会**反复重试**
+            // （见 main.rs 的 `--wait-lock`），一轮下来能漏上百个。
+            windows_sys::Win32::Foundation::CloseHandle(h);
             return None;
         }
-        Some(SingleInstance { _mutex: h })
+        INSTANCE_HANDLE.store(h as isize, std::sync::atomic::Ordering::SeqCst);
+        Some(SingleInstance)
     }
 }
+
+/// 主动放开单实例锁（自动更新专用）。
+///
+/// 调用之后本进程不再持有互斥量，新拉起的进程能立刻拿到锁 —— 不依赖新版本
+/// 认识 `--wait-lock` 参数（老版本也要能顺利接管）。
+#[cfg(windows)]
+pub fn release_single_instance() {
+    let h = INSTANCE_HANDLE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(h as *mut core::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn release_single_instance() {}
 
 #[cfg(not(windows))]
 pub struct SingleInstance;

@@ -52,6 +52,12 @@ struct RawAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// GitHub 给的官方摘要，形如 `sha256:3a0f…`。
+    ///
+    /// 这是**走镜像时的信任锚**：清单来自 `api.github.com`（可信），字节来自
+    /// 第三方代理（不可信），只有对得上这串哈希才敢替换程序。
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// 一个已解析的 release。
@@ -65,6 +71,10 @@ pub struct ReleaseInfo {
     pub page: String,
     /// `(文件名, 下载地址, 字节数)`。只有 Windows 的 `.exe` 才会被识别成可用。
     pub exe: Option<(String, String, u64)>,
+    /// 上面那个 exe 的官方 sha256（小写十六进制）。GitHub 从 2024 年起在
+    /// assets 里给 `digest`，但老 release 可能没有 —— 那时只能直连、
+    /// 不准走镜像。
+    pub exe_sha256: Option<String>,
 }
 
 /// 解析 GitHub 的 release JSON。
@@ -85,7 +95,7 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
     // 返回 asset 的顺序 —— 万一把安装包当成新版本，用户点"立即更新"后原地
     // 替换出来的 exe 会是个安装器，程序再也起不来。
     let name_is = |a: &&RawAsset, want: &str| a.name.eq_ignore_ascii_case(want);
-    let exe = raw
+    let picked = raw
         .assets
         .iter()
         .find(|a| name_is(a, "adl-gui.exe"))
@@ -94,8 +104,17 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
                 let n = a.name.to_ascii_lowercase();
                 n.ends_with(".exe") && !n.starts_with("adl-setup")
             })
-        })
-        .map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
+        });
+    let exe = picked.map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
+    // `digest` 形如 `sha256:3a0fb5…`；不是 sha256 的一律当没有（GitHub 以后
+    // 可能加别的算法，那时我们宁可不走镜像）。
+    let exe_sha256 = picked.and_then(|a| {
+        a.digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+    });
     Ok(ReleaseInfo {
         version,
         title: if raw.name.is_empty() {
@@ -106,6 +125,7 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
         notes: raw.body,
         page: raw.html_url,
         exe,
+        exe_sha256,
     })
 }
 
@@ -193,35 +213,117 @@ fn update_dir() -> PathBuf {
     adl_app::config::app_data_dir().join("update")
 }
 
+/// GitHub 的加速镜像前缀，按实测速度排序（2026-11 本机测：gh-proxy.com
+/// 约 5 MB/s，直连 180 秒都下不完一个 11 MB 的 exe）。
+///
+/// 🔴 **只有拿到 GitHub 官方 digest 才允许走镜像**（见 `download_exe`）。
+/// 镜像站在中间，能改字节也能换成自己的程序；`api.github.com` 给的
+/// `sha256:` 摘要不在镜像的信任链里，两者一对就知道有没有被换。
+pub const MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+];
+
+/// 把一个 github.com 下载地址套到镜像前缀上。
+///
+/// 只处理 `https://github.com/...` 这种形态 —— 别的域名原样返回，免得
+/// 把不相干的请求也塞给镜像。
+fn mirror_url(prefix: &str, url: &str) -> Option<String> {
+    if url.starts_with("https://github.com/") {
+        Some(format!("{prefix}{url}"))
+    } else {
+        None
+    }
+}
+
 /// 下载新版 exe 到更新目录，返回落盘路径。
+///
+/// `expect_sha256` 是 GitHub 官方摘要。给了它就**先试镜像**（快得多），
+/// 每一份都当场算哈希，对不上就丢掉换下一个；实在都不行再直连。
+/// 没给摘要时只走直连 —— 宁可慢，也不能让第三方决定我们装的是什么。
 pub async fn download_exe(
     client: &reqwest::Client,
     url: &str,
     expect_size: u64,
+    expect_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
     let dir = update_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败: {e}"))?;
     let dest = dir.join("adl-gui.new.exe");
 
+    // 候选顺序：能验签时先镜像后直连；不能验签时只有直连。
+    let mut urls: Vec<String> = Vec::new();
+    if expect_sha256.is_some() {
+        urls.extend(MIRRORS.iter().filter_map(|p| mirror_url(p, url)));
+    }
+    urls.push(url.to_string());
+
+    let mut last_err = String::new();
+    for (i, u) in urls.iter().enumerate() {
+        let via = if i + 1 == urls.len() && expect_sha256.is_some() {
+            "直连"
+        } else if i == 0 && expect_sha256.is_none() {
+            "直连"
+        } else {
+            "镜像"
+        };
+        match fetch_one(client, u, expect_size).await {
+            Ok(bytes) => {
+                // 写盘后算哈希：`hash_file` 走 256 KB 缓冲分块读，
+                // 和下载链路的 SHA256 是同一套实现。
+                std::fs::write(&dest, &bytes).map_err(|e| format!("写入新版本失败: {e}"))?;
+                if let Some(want) = expect_sha256 {
+                    let got = adl_core::hash_file(&dest)
+                        .map_err(|e| format!("校验新版本失败: {e}"))?;
+                    if !got.eq_ignore_ascii_case(want) {
+                        let _ = std::fs::remove_file(&dest);
+                        last_err = format!(
+                            "{via}下载的内容和 GitHub 给的摘要对不上（期望 {}…，实际 {}…），已丢弃",
+                            &want[..want.len().min(12)],
+                            &got[..got.len().min(12)]
+                        );
+                        continue;
+                    }
+                }
+                return Ok(dest);
+            }
+            Err(e) => {
+                last_err = format!("{via}下载失败：{e}");
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "没有可用的下载地址".to_string()
+    } else {
+        last_err
+    })
+}
+
+/// 从一个地址把字节全取回来，顺手做大小校验。
+async fn fetch_one(
+    client: &reqwest::Client,
+    url: &str,
+    expect_size: u64,
+) -> Result<Vec<u8>, String> {
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("下载新版本失败: {e}"))?;
+        .map_err(|e| format!("{e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("下载地址返回 HTTP {}", resp.status().as_u16()));
+        return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("读取安装包失败: {e}"))?;
+    let bytes = resp.bytes().await.map_err(|e| format!("{e}"))?;
     // 大小对不上通常意味着下到一半断了，或者被 HTTP 中间层塞了错误页。
     if expect_size > 0 && bytes.len() as u64 != expect_size {
         return Err(format!(
-            "安装包大小不符（期望 {} 字节，实际 {} 字节），已丢弃",
+            "大小不符（期望 {} 字节，实际 {} 字节）",
             expect_size,
             bytes.len()
         ));
     }
-    std::fs::write(&dest, &bytes).map_err(|e| format!("写入新版本失败: {e}"))?;
-    Ok(dest)
+    Ok(bytes.to_vec())
 }
 
 /// 把 `new_exe` 换成当前正在运行的可执行文件，然后由调用方退出程序。
@@ -320,17 +422,21 @@ pub fn start_check(gui: &Arc<Gui>, api: String) -> Receiver<Result<ReleaseInfo, 
 }
 
 /// 后台下载新版 exe。
+///
+/// `sha256` 来自 release 清单（GitHub 官方 digest）。有它就能走镜像并在
+/// 落盘后强校验；没有就只能直连。
 pub fn start_download(
     gui: &Arc<Gui>,
     url: String,
     size: u64,
+    sha256: Option<String>,
 ) -> Receiver<Result<PathBuf, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let rt_gui = Arc::clone(gui);
     let cfg_gui = Arc::clone(gui);
     rt_gui.rt.spawn(async move {
         let out = match update_client(&cfg_gui) {
-            Ok(client) => download_exe(&client, &url, size).await,
+            Ok(client) => download_exe(&client, &url, size, sha256.as_deref()).await,
             Err(e) => Err(e),
         };
         let _ = tx.send(out);
@@ -345,7 +451,22 @@ pub fn start_download(
 /// "文件换好 + 新进程起来"。
 pub fn swap_and_spawn(new_exe: &Path) -> Result<PathBuf, String> {
     let target = apply_update(new_exe)?;
+    // 🔴 先放开单实例锁，再拉新进程。
+    //
+    // 这里是"换好文件 → 立刻拉起新进程"，而**本进程还活着**（调用方收到 Ok 之后
+    // 才走关闭流程，中间还要存配置、销毁托盘）。只要锁还在我们手里，新进程就会
+    // 把自己当成第二个实例、唤醒我们然后退出 —— 而正忙着退出的我们不会理它，
+    // 用户看到的就是"点完重启并安装，程序整个消失"。
+    //
+    // 老版本（0.1.x）不认识 `--wait-lock`，所以不能只靠那个参数；必须在拉起
+    // 之前就把锁放掉。放掉之后到本进程真正退出之间还有一个极短窗口，理论上能被
+    // 别人的第二个实例钻进来，但那个窗口只有几十毫秒，且第三方实例同样会走
+    // `signal_existing_instance`，用户无感。
+    crate::platform::release_single_instance();
+    // `--wait-lock` 是给**新版本**用的双保险：万一锁还没完全释放（句柄关闭是
+    // 异步生效的），新进程会重试而不是立刻自杀。
     std::process::Command::new(&target)
+        .arg("--wait-lock")
         .spawn()
         .map_err(|e| format!("新版本已就位，但拉起失败（请手动重启）: {e}"))?;
     Ok(target)
@@ -420,5 +541,54 @@ mod tests {
         }"####;
         let r = parse_release(text).expect("parse");
         assert!(r.exe.is_none(), "安装包不能当自动更新目标");
+    }
+
+    /// GitHub 在 asset 里给 `digest`（`sha256:<hex>`），这是走镜像的唯一
+    /// 信任锚 —— 解析时必须认出来，认不出来就只能直连（慢但安全）。
+    #[test]
+    fn parses_official_digest() {
+        let text = r####"{
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": "adl-gui.exe", "browser_download_url": "https://x/a.exe", "size": 10,
+                 "digest": "sha256:3A0FB552A5039BCB1A9551BEE31EEF0BB82A749A5339C63F6C206382F502EB40"}
+            ]
+        }"####;
+        let r = parse_release(text).expect("parse");
+        // 统一转小写，方便和本地算出来的比。
+        assert_eq!(
+            r.exe_sha256.as_deref(),
+            Some("3a0fb552a5039bcb1a9551bee31eef0bb82a749a5339c63f6c206382f502eb40")
+        );
+    }
+
+    #[test]
+    fn ignores_missing_or_odd_digest() {
+        // 老 release 没有 digest → None（→ 只走直连）。
+        let text = r####"{"tag_name":"v0.1.0","assets":[
+            {"name":"adl-gui.exe","browser_download_url":"u","size":10}]}"####;
+        assert!(parse_release(text).expect("parse").exe_sha256.is_none());
+
+        // 别的算法或者长度不对 → 也当没有，绝不拿它去校验。
+        for d in ["md5:abc", "sha256:tooshort", "sha256:"] {
+            let text = format!(
+                r#"{{"tag_name":"v0.1.0","assets":[{{"name":"adl-gui.exe","browser_download_url":"u","size":10,"digest":"{d}"}}]}}"#
+            );
+            assert!(
+                parse_release(&text).expect("parse").exe_sha256.is_none(),
+                "不该认 {d}"
+            );
+        }
+    }
+
+    /// 镜像只接管 github.com 的下载地址，别的域名原样不动。
+    #[test]
+    fn mirrors_only_github_urls() {
+        let u = "https://github.com/KralisXC/ADL/releases/download/v0.2.0/adl-gui.exe";
+        assert_eq!(
+            mirror_url("https://gh-proxy.com/", u).as_deref(),
+            Some("https://gh-proxy.com/https://github.com/KralisXC/ADL/releases/download/v0.2.0/adl-gui.exe")
+        );
+        assert!(mirror_url("https://gh-proxy.com/", "https://example.com/a.exe").is_none());
     }
 }

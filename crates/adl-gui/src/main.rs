@@ -4044,6 +4044,7 @@ impl App {
                         &self.gui,
                         url.clone(),
                         *size,
+                        info.exe_sha256.clone(),
                     ));
                 }
             }
@@ -6316,13 +6317,34 @@ fn main() -> eframe::Result {
     // 免得以后又把"环境限制"当成"代码 bug"查半天。
     logfile::log(&format!("进程完整性级别: {}", platform::integrity_level()));
 
-    // 单实例：已有实例则唤醒它并退出
-    let _single = platform::acquire_single_instance();
-    if _single.is_none() {
+    // 单实例：已有实例则唤醒它并退出。
+    //
+    // 🔴 自动更新时不能用这条路。`swap_and_spawn` 是"换好文件 → 立刻拉起新
+    // 进程"，而旧进程这时**还活着**（它收到 Ok 之后才走关闭流程，中间还要
+    // 存配置、销毁托盘）。新进程抢先抢锁必然拿到 `None`，于是把自己当成
+    // "第二个实例"唤醒旧进程然后退出 —— 而旧进程正忙着退出，谁也不管这条
+    // 唤醒。结果就是用户点完「重启并安装」，程序整个消失。
+    //
+    // 所以更新拉起的那个进程带 `--wait-lock`：等旧进程真正放手（窗口关掉、
+    // 互斥量释放）再拿锁。最多等 15 秒，超时说明旧进程卡住了，照常唤醒退出。
+    let wait_lock = std::env::args().any(|a| a == "--wait-lock");
+    let mut single = platform::acquire_single_instance();
+    if single.is_none() && wait_lock {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            single = platform::acquire_single_instance();
+            if single.is_some() {
+                logfile::log("等到了旧实例退出，单实例锁已拿到（自动更新）");
+                break;
+            }
+        }
+    }
+    let Some(_single) = single else {
         logfile::log("已有实例在运行，唤醒它并退出（本次不建窗口、不建托盘）");
         platform::signal_existing_instance();
         return Ok(());
-    }
+    };
     logfile::log("单实例锁已拿到");
 
     // 上一次自动更新留下的 `<exe>.old`：那一刻它还是正在运行的旧程序，
