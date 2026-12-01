@@ -45,14 +45,25 @@ ADL 管"怎么接管"。
 
 如果你在扩展里开着接管、但 ADL 没运行：
 
-1. 扩展先试着连一下已知端口，问不到就 `chrome.tabs.create({url:"adl://open"})`
-2. Windows 认出 `adl://` 协议（ADL 启动时会自己注册，见下），把 ADL 拉起来
-3. ADL 带着 `--from-browser` 参数启动 → 静默缩到托盘、只开本地接口，不弹窗口
-4. 扩展每 500ms 轮询一次 `/bridge`，最多 12 秒，通了就投递
+1. 扩展先 `connectNative("com.kralisxc.adl")` 发一条 `{"cmd":"launch"}`
+   —— 这是**原生消息宿主**，ADL 的 exe 自己兼任，不需要浏览器弹任何确认框
+2. 宿主把主程序拉起来（带 `--from-browser` → 静默缩到托盘、只开本地接口）
+3. 扩展每 500ms 轮询一次 `/bridge`，最多 12 秒，通了就投递
+4. 宿主连不上（旧版本、未注册）才退回 `chrome.tabs.create({url:"adl://open"})`
 
-`adl://` 协议写在 `HKCU\Software\Classes\adl`（当前用户，不需要管理员）。
-ADL 每次启动都会检查一遍，没注册就注册；装好后第一次运行就生效。
-如果桌面端把「允许浏览器拉起」关掉，扩展不会试这一步。
+原生宿主注册在 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.kralisxc.adl`，
+清单文件在程序目录的 `data\native-host\` 下，ADL 每次启动自己写一遍。
+如果桌面端把「允许浏览器拉起」关掉，扩展不会试这几步。
+
+### 页面上悬停媒体就能下载
+
+`content.js` 会在鼠标停到足够大的 `<img>` / `<video>` 上时，在元素右上角内侧
+浮出一个「ADL」按钮，点一下就把它交给 ADL（走和下载接管一样的确认流程）。
+
+- 只在接管开着时出现
+- 小于 120px 的元素不吸附（图标、占位图、追踪像素太多了）
+- 按钮装在 `attachShadow({mode:"closed"})` 里，不带任何页面样式进去，也不会被页面样式污染
+
 
 ## 权限说明（上架要写）
 
@@ -64,6 +75,7 @@ ADL 每次启动都会检查一遍，没注册就注册；装好后第一次运�
 | `storage` | 只存两样东西：接管开关、上次问到的端口 |
 | `contextMenus` | 右键「用 ADL 下载这个链接」 |
 | `tabs` | `adl://` 拉起 ADL、读当前页地址 |
+| `nativeMessaging` | ADL 没开时直接把它拉起来（不用弹「此站点正在尝试打开…」确认框） |
 
 `host_permissions` 里 `<all_urls>` 是为了在新标签页/任何站点上都能右键投递；
 真正会发出去的请求只有两个：`127.0.0.1` 上的 `/bridge` 和 `/add`。
