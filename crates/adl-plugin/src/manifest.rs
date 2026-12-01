@@ -173,6 +173,14 @@ pub struct UiAction {
     pub place: String,
     #[serde(default)]
     pub icon: String,
+    /// 这些扩展名的下载**一完成就自动执行**这个动作，不用用户点按钮。
+    ///
+    /// 为 HLS 而生：`.m3u8` 落到本地只有几百字节的播放清单，本身不是能播的
+    /// 视频；真正的内容在服务器的分片里，得拿 URL 让 ffmpeg 自己拉。用户
+    /// 要的是"下完就能播"，不该让他再去任务详情页点一次「转成 MP4」
+    /// （用户 m31709）。按扩展名声明是纯数据，插件依旧不注入任何代码。
+    #[serde(default)]
+    pub auto_ext: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

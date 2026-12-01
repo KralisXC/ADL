@@ -204,6 +204,18 @@ pub struct DownloadOptions {
     pub http1_only: bool,
     /// HTTP 代理，如 `http://127.0.0.1:7890`
     pub proxy: Option<String>,
+    /// 「停下来」的外部信号（用户按暂停时由界面线程置位）。
+    ///
+    /// 传进来而不是直接 abort 下载 future：`abort()` 只取消子流程本身，
+    /// 真正在写盘的 worker 是 `tokio::spawn` 出来的、句柄早已丢弃，它们
+    /// 只能靠 `stop_rx` 在**下一个 chunk 边界**退出。abort 之后控制文件
+    /// 不会保存最后那点进度，且旧 worker 还会和新一轮下载并发写同一个
+    /// 文件（用户 m31707 报的"暂停后改线程数再继续，文件某段坏"）。
+    ///
+    /// 置位后引擎会：给所有在跑的线路发停止信号 → 等它们退到 chunk 边界
+    /// → 把位图存进控制文件 → 返回 `AdlError::Cancelled`。已写入的字节
+    /// 一个都不丢。
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for DownloadOptions {
@@ -222,6 +234,7 @@ impl Default for DownloadOptions {
             speed_limit: 0,
             http1_only: false,
             proxy: None,
+            cancel: None,
         }
     }
 }
@@ -435,8 +448,10 @@ pub async fn download(
             };
 
             let table = if probe.supports_ranges() {
-                let pieces = (total.div_ceil(opts.piece_length)).max(1) as usize;
-                SegmentTable::split(total, pieces)
+                // 必须与续传位图同几何（piece 对齐）—— 见 `split_pieces` 的注释。
+                // 用 `split(total, pieces)` 那种"等字节切段"会在第一次存盘时
+                // 把段尾没下到的字节标成已完成，续传留下空洞（用户 m31707）。
+                SegmentTable::split_pieces(total, opts.piece_length)
             } else {
                 SegmentTable::single(total)
             };
@@ -474,12 +489,14 @@ pub async fn download(
             path: result.path.clone(),
             total: 0,
             sha256: Some(result.sha256.clone()),
+            url: url.clone(),
         })?;
         return Ok(result);
     }
 
     // ── 4. onPlan：决定分片方案（插件可改并发数 / 分片表）───────────
     let mut plan = DownloadPlan {
+        url: url.clone(),
         total,
         segments: table.clone(),
         concurrency: clamp_concurrency(opts.concurrency),
@@ -555,6 +572,9 @@ pub async fn download(
     // 最近一次"拿到新字节"的时间，用来判断"服务器彻底不发了"（反爬/限速）→ 主动暂停。
     let mut last_any_progress = Instant::now();
     let mut fatal: Option<AdlError> = None;
+    // 外部要求停下（用户按暂停）后进入「收尾」：不再派新段，等在跑的线路
+    // 退到 chunk 边界，再把位图存进控制文件。见 `DownloadOptions::cancel`。
+    let mut cancelling = false;
 
     let mut ticker = tokio::time::interval(SCHED_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -564,8 +584,36 @@ pub async fn download(
             break;
         }
 
+        // ── 用户要求暂停：先让所有在跑的线路退到 chunk 边界 ────────────
+        //
+        // 顺序很重要：先发停止信号，**再**等 `active` 清空，最后才存盘返回。
+        // 反过来（直接 abort 下载 future，`queue_fn::pause_task` 以前的做法）
+        // 会留下仍在写盘的孤儿 worker，而且控制文件停在最后一次 2 秒存盘的
+        // 位图上 —— 用户看到的"暂停后改线程数再继续，文件某段坏"就是这么来的。
+        if !cancelling {
+            let want_stop = opts
+                .cancel
+                .as_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(false);
+            if want_stop {
+                cancelling = true;
+                for r in active.values() {
+                    let _ = r.stop_tx.send(true);
+                }
+            }
+        } else if active.is_empty() {
+            // 线路都退干净了：把当前位图落盘，下次续传从"真正写进磁盘的字节"接着走。
+            cf.update_from(&table);
+            let _ = cf.save(&target_path);
+            emit_progress(&table, total, &speed, 0, &hooks, &on_progress);
+            return Err(AdlError::Cancelled);
+        }
+
         // ── 派发：有空位就发新段 ────────────────────────────────────
-        while active.len() < ctrl.effective {
+        //
+        // 正在收尾时一律不再派新段，否则线路退一批、又派一批，永远停不下来。
+        while !cancelling && active.len() < ctrl.effective {
             if let Some(ra) = retry_after {
                 if Instant::now() < ra {
                     break;
@@ -882,6 +930,7 @@ pub async fn download(
         path: result.path.clone(),
         total,
         sha256: Some(result.sha256.clone()),
+        url: url.clone(),
     })?;
 
     Ok(result)
@@ -1224,6 +1273,7 @@ async fn download_unknown_length(
         path: result.path.clone(),
         total,
         sha256: Some(result.sha256.clone()),
+        url: url.to_string(),
     })?;
 
     Ok(result)

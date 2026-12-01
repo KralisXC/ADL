@@ -15,6 +15,7 @@
 
 mod addwin;
 mod api_server;
+mod hooks_all;
 mod install;
 mod logfile;
 mod market;
@@ -82,6 +83,17 @@ pub(crate) struct Task {
     /// 「下完一段时间后自动从列表里消失」靠它算时长（用户 m25147）。
     pub(crate) done_unix: u64,
     pub(crate) handle: Option<tokio::task::JoinHandle<()>>,
+    /// 「停下来」信号（传给引擎的 `DownloadOptions::cancel`）。
+    ///
+    /// 暂停不再直接 `abort()` —— 那会留下还在写盘的 worker，并丢掉最后那点
+    /// 进度。这里只是置位，引擎自己在 chunk 边界收线、存盘、返回
+    /// `AdlError::Cancelled`（用户 m31707 报的损坏就是 abort 导致的）。
+    pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// 正在收线：用户已经点了暂停，引擎还没退干净。
+    ///
+    /// 这期间 `pump_queue` 不能把"排队中"的它再拉起来（会变成两个引擎
+    /// 同时写同一个文件）；等收线结束、`cancel` 生效返回后清掉。
+    pub(crate) stopping: bool,
 }
 
 pub(crate) struct Gui {
@@ -89,7 +101,8 @@ pub(crate) struct Gui {
     pub(crate) next_id: AtomicU64,
     pub(crate) rt: tokio::runtime::Runtime,
     pub(crate) cfg: Mutex<Config>,
-    pub(crate) hooks: Mutex<Arc<PluginHooks>>,
+    /// 引擎用的钩子：Rust 原生内置插件 + 用户装的 QuickJS 插件（见 `hooks_all`）。
+    pub(crate) hooks: Mutex<Arc<hooks_all::GuiHooks>>,
     /// 后台（下载任务、插件线程）要弹给用户的消息。界面每帧取走，
     /// 因为那些线程拿不到 `App`，只能往这里塞。
     pub(crate) pending_notices: Mutex<Vec<(notice::Level, String, String)>>,
@@ -134,6 +147,8 @@ struct TaskView {
     path: Option<String>,
     error: Option<String>,
     added_unix: u64,
+    /// 已点暂停、引擎还在收线（见 `status_style_task`）。
+    stopping: bool,
 }
 
 fn snapshot(gui: &Gui) -> Vec<TaskView> {
@@ -154,6 +169,7 @@ fn snapshot(gui: &Gui) -> Vec<TaskView> {
             path: t.path.clone(),
             error: t.error.clone(),
             added_unix: t.added_unix,
+            stopping: t.stopping,
         })
         .collect()
 }
@@ -252,6 +268,9 @@ struct App {
     /// 用户 m24756：「删除文件这边没在设置选回是直接删除文件还是删除列表不删文件」
     /// —— 原来只有删除弹窗里的「记住我的选择」能写，写进去之后就再也改不回来。
     s_delete_files: Option<bool>,
+    /// 界面缩放倍率 —— 草稿值。`0.0` = 跟随系统（用户 m32132：
+    /// 「就是类似 win 的那种缩放的」）。
+    s_ui_zoom: f32,
     // 限速显示单位（"auto" 或固定单位）
     limit_unit: String,
     // 侧栏收起
@@ -262,6 +281,8 @@ struct App {
     close_ask: Option<CloseAsk>,
     // 删除任务确认弹窗（None = 不显示）
     del_ask: Option<DeleteAsk>,
+    // 插件要危险能力时的确认弹窗（None = 不显示；用户 m32088）
+    grant_ask: Option<GrantAsk>,
     // 提示
     status: Option<(String, bool, Instant)>,
     // 插件 UI 缓存
@@ -425,6 +446,35 @@ struct BulkAsk {
     ids: Vec<u64>,
     /// 是否连本地文件一起删
     delete_files: bool,
+}
+
+/// 确认之后要做什么（`GrantAsk` 的"剧本"）。
+///
+/// 用户 m32088：「必须弹窗确认是用户需要（权限单独放行），这样不用信任模式
+/// 也行」—— 弹框本身不区分意图，但确认后得知道该替用户接着干哪件事，
+/// 否则用户点了「允许」还得再点一次按钮。
+enum GrantThen {
+    /// 插件页上的通用动作（`Dispatch::Action`）
+    Action { action: String },
+    /// 作用于单个任务的动作（「⋯」菜单 / 详情页顶栏 / m3u8 的「转 MP4」）
+    TaskAction { action: String, task_id: u64 },
+    /// 插件页上的命令
+    Command { command: String },
+}
+
+/// 插件要「危险能力」（跑程序 / 读写文件）时的确认框。
+///
+/// 只问一次：点「允许」后 `adl_plugin::hostapi::grant` 会把这个插件记进
+/// 进程内的放行表，之后同一进程里不再弹（用户 m32176 第 4 条：「应用一直
+/// 开着就弹一次…重新开启软件就要重新弹窗」）。整机信任模式下压根不会出现。
+struct GrantAsk {
+    plugin: String,
+    /// 显示给人看的插件名（不是 id）
+    name: String,
+    /// 它想要什么能力，人话（来自 manifest 的 `risk_explain`）
+    why: String,
+    /// 确认之后接的动作
+    then: GrantThen,
 }
 
 /// 起一个线程去弹系统的「选择文件夹」对话框，立刻返回收结果的 channel。
@@ -683,6 +733,7 @@ impl App {
                 cfg.close_action.clone()
             },
             s_delete_files: cfg.delete_files_choice,
+            s_ui_zoom: cfg.ui_zoom,
             limit_unit: if cfg.limit_unit.trim().is_empty() {
                 "auto".to_string()
             } else {
@@ -692,6 +743,7 @@ impl App {
             home_range: Range::Month,
             close_ask: None,
             del_ask: None,
+            grant_ask: None,
             status: None,
             plugin_snapshot: json!({}),
             plugin_snapshot_at: Instant::now() - Duration::from_secs(3600),
@@ -877,6 +929,8 @@ impl App {
                 None => Value::Null,
                 Some(b) => json!(b),
             },
+            // 界面缩放：0 = 跟随系统，别的值按倍率叠加在系统缩放之上。
+            "ui_zoom": self.s_ui_zoom,
         });
         match set_settings(&self.gui, &args) {
             Ok(_) => {
@@ -926,6 +980,7 @@ impl App {
             cfg.close_action.clone()
         };
         self.s_delete_files = cfg.delete_files_choice;
+        self.s_ui_zoom = cfg.ui_zoom;
         self.limit_unit = if cfg.limit_unit.trim().is_empty() {
             "auto".to_string()
         } else {
@@ -1010,6 +1065,11 @@ impl App {
             n += 1;
         }
         if self.s_delete_files != cfg_delete_files {
+            n += 1;
+        }
+        // 浮点比较：都是 0.0 / 都夹到 1.0 的两种情况要视为相同，否则
+        // 跟随系统时永远显示"已更改 1 项"。
+        if (self.s_ui_zoom.max(0.0) - cfg.ui_zoom.max(0.0)).abs() > 0.001 {
             n += 1;
         }
         n
@@ -1097,7 +1157,76 @@ impl App {
         save_tasks(&self.gui);
     }
 
+    /// 这个插件跑动作之前要不要先问一句。
+    ///
+    /// 不需要问的两种情况：整机已经在信任模式；或者用户这次开机之后已经
+    /// 对它点过「允许」（`hostapi::is_granted`）。其余一律先弹确认框 ——
+    /// 用户 m32088 的原话是「必须弹窗确认是用户需要（权限单独放行），
+    /// 这样不用信任模式也行」。
+    fn needs_grant(&self, plugin: &str) -> bool {
+        let granted = adl_plugin::hostapi::is_granted(plugin);
+        if granted {
+            return false;
+        }
+        // 信任模式下 `trusted` 为真，也不需要问。
+        let trusted = self
+            .plugin_snapshot
+            .get("all")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter().any(|p| {
+                    p.get("id").and_then(|v| v.as_str()) == Some(plugin)
+                        && p.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        !trusted
+    }
+
+    /// 拼一个「要危险能力」的确认框，`then` 是用户点「允许」之后接着做的事。
+    fn grant_prompt(&self, plugin: &str, then: GrantThen) -> GrantAsk {
+        let entry = self
+            .plugin_snapshot
+            .get("all")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(plugin))
+            });
+        let name = entry
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(plugin)
+            .to_string();
+        let why = entry
+            .and_then(|p| p.get("risk_explain"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "它需要运行程序或读写文件的能力。".to_string());
+        GrantAsk {
+            plugin: plugin.to_string(),
+            name,
+            why,
+            then,
+        }
+    }
+
     fn run_action(&mut self, plugin: &str, action: &str) {
+        if self.needs_grant(plugin) {
+            let ask = self.grant_prompt(
+                plugin,
+                GrantThen::Action {
+                    action: action.to_string(),
+                },
+            );
+            self.grant_ask = Some(ask);
+            return;
+        }
+        self.do_run_action(plugin, action);
+    }
+
+    fn do_run_action(&mut self, plugin: &str, action: &str) {
         let hooks = self.gui.hooks.lock().unwrap().clone();
         match hooks.run_action(plugin, action, &json!({})) {
             Some(v) => {
@@ -1109,7 +1238,36 @@ impl App {
                 self.set_status(msg, false);
                 self.reload_plugin_view();
             }
-            None => self.set_status("插件动作不可用（需要 trusted 模式）", true),
+            None => self.set_status("插件动作没有返回结果，看看消息中心", true),
+        }
+    }
+
+    fn run_command(&mut self, plugin: &str, command: &str) {
+        if self.needs_grant(plugin) {
+            let ask = self.grant_prompt(
+                plugin,
+                GrantThen::Command {
+                    command: command.to_string(),
+                },
+            );
+            self.grant_ask = Some(ask);
+            return;
+        }
+        self.do_run_command(plugin, command);
+    }
+
+    fn do_run_command(&mut self, plugin: &str, command: &str) {
+        let hooks = self.gui.hooks.lock().unwrap().clone();
+        match hooks.run_command(plugin, command) {
+            Some(v) => {
+                let msg = v
+                    .get("message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("命令已执行")
+                    .to_string();
+                self.set_status(msg, false);
+            }
+            None => self.set_status("命令没有返回结果", true),
         }
     }
 
@@ -1123,6 +1281,21 @@ impl App {
     /// 是同步等待 JS 返回的。在 UI 线程上直接调，整个窗口会卡死到转完为止。
     /// 结果从 `pending_notices` 回来，走的是和后台下载任务同一条通道。
     fn run_task_action(&mut self, plugin: &str, action: &str, id: u64) {
+        if self.needs_grant(plugin) {
+            let ask = self.grant_prompt(
+                plugin,
+                GrantThen::TaskAction {
+                    action: action.to_string(),
+                    task_id: id,
+                },
+            );
+            self.grant_ask = Some(ask);
+            return;
+        }
+        self.do_run_task_action(plugin, action, id);
+    }
+
+    fn do_run_task_action(&mut self, plugin: &str, action: &str, id: u64) {
         let task = snapshot(&self.gui).into_iter().find(|t| t.id == id);
         let Some(t) = task else {
             self.set_status(format!("任务 #{id} 已经不在了"), true);
@@ -1167,7 +1340,7 @@ impl App {
                 None => (
                     crate::notice::Level::Warn,
                     format!("{plugin} · {name}"),
-                    "插件动作不可用（需要信任模式）".to_string(),
+                    "插件动作没有返回结果，看看消息中心".to_string(),
                 ),
             };
             if let Ok(mut q) = gui.pending_notices.lock() {
@@ -1218,6 +1391,17 @@ fn dirty_title(ui: &mut egui::Ui, title: &str, dirty: bool) {
         }
     });
 }
+/// 界面缩放的人类可读标签：`0.0` = 跟随系统，其余按百分比。
+///
+/// 设置页「原：…」和状态提示两处共用，避免两处各写一遍格式化。
+fn zoom_label(z: f32) -> String {
+    if z <= 0.0 {
+        "跟随系统".to_string()
+    } else {
+        format!("{:.0}%", z * 100.0)
+    }
+}
+
 /// 侧栏左右内边距，必须与 `sidebar_frame()` 的 `Margin::symmetric(12, 14)`
 /// 保持一致：面板内的可用宽度已经是 `sidebar_w - 2*PAD`，内容再按
 /// `sidebar_w` 定宽就会溢出 24px，导航项的右侧圆角正好被面板裁平。
@@ -1393,6 +1577,16 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // 界面缩放：每帧对齐一次配置（`set_zoom_factor` 内部会判等，
+        // 值没变就是空操作，不触发重排）。
+        //
+        // 放在 `ui()` 最前面而不是启动时设一次：用户改完设置点「保存设置」
+        // 之后要立刻看到效果，重启才生效的缩放很难试出自己想要多大。
+        let want_zoom = self.gui.cfg.lock().unwrap().zoom_factor();
+        if (ctx.zoom_factor() - want_zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(want_zoom);
+        }
 
         // 托盘/菜单/唤醒/静默启动都在 `logic()` 里处理（最小化时只有它被调用）。
 
@@ -1896,6 +2090,8 @@ impl eframe::App for App {
             3
         } else if self.bulk_ask.is_some() {
             4
+        } else if self.grant_ask.is_some() {
+            5
         } else {
             0
         };
@@ -1920,6 +2116,11 @@ impl eframe::App for App {
         // 批量删除确认（多选管理）
         if self.bulk_ask.is_some() {
             self.show_bulk_modal(&ctx);
+        }
+
+        // 插件要危险能力：单次确认（用户 m32088 / m32176）
+        if self.grant_ask.is_some() {
+            self.show_grant_modal(&ctx);
         }
 
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -2043,6 +2244,29 @@ impl App {
             .cloned()
             .unwrap_or_default();
         // 有设置的插件各算一个入口；最多在侧栏放 5 个，其余收进"更多"
+        //
+        // 显示名用插件自己声明的 `name`（"本地媒体转换 设置"），不是 id ——
+        // 之前直接拿 id 拼，侧栏上是一串 `com.kralisxc.media-conve…` 被截断
+        // 的反向域名，看不出是什么东西。
+        let plugin_names: std::collections::HashMap<String, String> = self
+            .plugin_snapshot
+            .get("all")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        let id = p.get("id")?.as_str()?.to_string();
+                        let name = p
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&id)
+                            .to_string();
+                        Some((id, name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut setting_plugins: Vec<(String, String)> = Vec::new();
         if let Some(arr) = self.plugin_snapshot.get("settings").and_then(|x| x.as_array()) {
             for s in arr {
@@ -2051,7 +2275,11 @@ impl App {
                     continue;
                 }
                 if !setting_plugins.iter().any(|(p, _)| p == plugin) {
-                    setting_plugins.push((plugin.to_string(), plugin.to_string()));
+                    let name = plugin_names
+                        .get(plugin)
+                        .cloned()
+                        .unwrap_or_else(|| plugin.to_string());
+                    setting_plugins.push((plugin.to_string(), name));
                 }
             }
         }
@@ -2213,7 +2441,26 @@ impl App {
                 // 插件设置伪页面：`adl` + `settings:<pluginId>`
                 if plugin == "adl" {
                     if let Some(pid) = page.strip_prefix("settings:") {
-                        return format!("{pid} · 设置");
+                        // 标题用插件自己声明的 `name`，与侧栏入口保持一致
+                        // （侧栏已经改成 name 了，标题还写 id 会一页两个名字）。
+                        let shown = self
+                            .plugin_snapshot
+                            .get("all")
+                            .and_then(|x| x.as_array())
+                            .and_then(|a| {
+                                a.iter().find_map(|p| {
+                                    if p.get("id").and_then(|x| x.as_str()) == Some(pid) {
+                                        p.get("name")
+                                            .and_then(|x| x.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| s.to_string())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                        let shown = shown.unwrap_or_else(|| pid.to_string());
+                        return format!("{shown} · 设置");
                     }
                 }
                 let p = page.clone();
@@ -2498,7 +2745,7 @@ impl App {
         };
 
         let name = display_name(t);
-        let (status_txt, status_color) = status_style(&t.status);
+        let (status_txt, status_color) = status_style_task(&t.status, t.stopping);
         let frac = if t.total > 0 {
             (t.completed as f32 / t.total as f32).clamp(0.0, 1.0)
         } else {
@@ -2549,6 +2796,15 @@ impl App {
                             let _ = platform::open_path(&dir);
                         } else {
                             self.set_status("这个任务还没有落盘路径", true);
+                        }
+                    }
+                    // 插件声明的「作用于单个任务」的动作（`place = "task"`），
+                    // 在详情页也放一份 —— 转码这类动作最自然的入口就是"我看着
+                    // 这个文件，现在把它转成 MP4"。用户 m30744 要的 m3u8 直转
+                    // 就是走这条路：插件拿任务 URL 交给 ffmpeg 自己拉分片。
+                    for (plugin, action, label) in task_actions_for(&self.plugin_snapshot) {
+                        if ui.button(label.as_str()).clicked() {
+                            self.run_task_action(&plugin, &action, t.id);
                         }
                     }
                 });
@@ -2985,30 +3241,14 @@ impl App {
         let mut detail_id: Option<u64> = None;
         let mut copy_url: Option<String> = None;
         // 插件声明的「作用于单个任务」的动作，以及这一帧用户点了哪一个。
-        let task_actions: Vec<(String, String, String)> = self
-            .plugin_snapshot
-            .get("actions")
-            .and_then(|x| x.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|a| a.get("place").and_then(|x| x.as_str()) == Some("task"))
-                    .filter_map(|a| {
-                        Some((
-                            a.get("plugin")?.as_str()?.to_string(),
-                            a.get("id")?.as_str()?.to_string(),
-                            a.get("label")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let task_actions: Vec<(String, String, String)> = task_actions_for(&self.plugin_snapshot);
         let mut task_action: Option<(String, String, u64)> = None;
 
         // 行数可能上千（重装系统后补历史时就是），整表渲染会让每帧都画全部行。
         // virtual_table 自带 ScrollArea + show_rows，只画视口里的那几十行。
         adl_ui::table::virtual_table(ui, &cols, tasks.len(), |ui, i, w| {
             let t = &tasks[i];
-            let (txt, color) = status_style(&t.status);
+            let (txt, color) = status_style_task(&t.status, t.stopping);
 
             // 行首复选框。用自绘的 `widgets::check` 而不是 `ui.checkbox("")`：
             // egui 的复选框填充取 `widgets.inactive.bg_fill`，本主题把它设成了
@@ -3047,7 +3287,23 @@ impl App {
             // 改成在进度列给一行短标记，完整原因挂到状态列的悬停提示上。
             adl_ui::widgets::cell(ui, w[3], |ui| {
                 if t.status == "completed" {
-                    ui.label(egui::RichText::new("已完成").color(teal()));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("已完成").color(teal()));
+                        // HLS 播放清单落到本地只是几百字节的 .m3u8 文本，双击
+                        // 播放器打不开 —— 用户看到的就是"下完了但播不了"
+                        // （m31709）。这里给一个就地转 MP4 的按钮，不用再翻
+                        // 「⋯」菜单（m32060：转换让用户来点）。
+                        if is_hls_url(&t.url) {
+                            if ui
+                                .small_button("转 MP4")
+                                .on_hover_text("把这个播放清单交给插件，拉分片并封装成 MP4")
+                                .clicked()
+                            {
+                                task_action =
+                                    Some((HLS_PLUGIN.to_string(), HLS_ACTION.to_string(), t.id));
+                            }
+                        }
+                    });
                 } else if t.status == "failed" {
                     ui.label(
                         egui::RichText::new("已中断")
@@ -3379,6 +3635,85 @@ impl App {
                 let _ = cfg.save();
             }
             self.do_remove_task(id, del_files);
+        }
+    }
+
+    /// 插件要「危险能力」（跑程序 / 读写文件）时的确认框。
+    ///
+    /// 用户 m32088：「必须弹窗确认是用户需要（权限单独放行），这样不用信任
+    /// 模式也行」；m32176 第 4 条：「做成单次确认，就是应用一直开着就弹一次…
+    /// 重新开启软件就要重新弹窗」。所以：
+    ///   · 点「允许」→ `hostapi::grant` 记进进程内的放行表，**并立刻**接着
+    ///     执行刚才点的那个动作（不然用户还得再点一次按钮）；
+    ///   · 点「取消」→ 什么都不做，也不留记录（下次点还会问）。
+    fn show_grant_modal(&mut self, ctx: &egui::Context) {
+        let mut allow = false;
+        let mut cancel = false;
+
+        let a = self.fade.alpha(FADE_SECS);
+        let resp = egui::Modal::new(egui::Id::unique("adl_grant_modal"))
+            .frame(fade_frame(ctx, a))
+            .backdrop_color(fade_color(egui::Color32::from_black_alpha(100), a))
+            .show(ctx, |ui| {
+                ui.set_opacity(a);
+                ui.set_width(440.0);
+                if let Some(ask) = self.grant_ask.as_ref() {
+                    adl_ui::widgets::section_title(
+                        ui,
+                        &format!("允许「{}」运行吗？", ask.name),
+                    );
+                    ui.add_space(10.0);
+                    adl_ui::widgets::hint(
+                        ui,
+                        "这个动作需要运行程序或读写文件，默认是不允许的。",
+                    );
+                    ui.add_space(6.0);
+                    // 它想要什么，说人话（manifest 里的 risk_explain）。
+                    ui.label(
+                        egui::RichText::new(&ask.why)
+                            .size(12.5)
+                            .color(pal().ink),
+                    );
+                    ui.add_space(10.0);
+                    adl_ui::widgets::hint(
+                        ui,
+                        "允许之后本次运行期间不再询问（关掉软件就失效）。\
+                         想去掉这个插件的权限，把设置里的「运行模式」调回安全模式再重启。",
+                    );
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("允许并继续").clicked() {
+                        allow = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if resp.should_close() {
+            cancel = true;
+        }
+        if cancel {
+            self.grant_ask = None;
+            return;
+        }
+        if !allow {
+            return;
+        }
+        let Some(ask) = self.grant_ask.take() else {
+            return;
+        };
+        adl_plugin::hostapi::grant(&ask.plugin);
+        // 放行之后快照里的 `granted` 变了，插件页的徽章要跟着变。
+        self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
+        match ask.then {
+            GrantThen::Action { action } => self.do_run_action(&ask.plugin, &action),
+            GrantThen::TaskAction { action, task_id } => {
+                self.do_run_task_action(&ask.plugin, &action, task_id)
+            }
+            GrantThen::Command { command } => self.do_run_command(&ask.plugin, &command),
         }
     }
 
@@ -3733,6 +4068,7 @@ impl App {
             was_close,
             was_show_on_boot,
             was_delete_files,
+            was_ui_zoom,
         ) = {
             let cfg = self.gui.cfg.lock().unwrap();
             (
@@ -3760,6 +4096,7 @@ impl App {
                 },
                 cfg.show_on_auto_start,
                 cfg.delete_files_choice,
+                cfg.ui_zoom,
             )
         };
         // 自启动的"原值"不取配置，取注册表实际状态（任务管理器关掉后
@@ -4325,9 +4662,53 @@ impl App {
             );
         });
 
+        // ── 界面缩放 ──
+        // 用户 m32132：「就是类似 win 的那种缩放的」＋ m32176 第 5 条：
+        // 「可以跟随系统，…可能会有人开很小的比如 75% 但是软件又开大的
+        // 比如 150% 这种」。
+        //
+        // 两态：跟随系统 / 手动倍率。手动档只给七个常用值，不给自由输入 ——
+        // 这个值一旦填错界面就会糊成一屏一个字，用户还得靠改 config.toml 救回来。
+        ui.add_space(10.0);
+        adl_ui::widgets::card(ui, |ui| {
+            let dirty = (self.s_ui_zoom.max(0.0) - was_ui_zoom.max(0.0)).abs() > 0.001;
+            dirty_title(ui, "界面缩放", dirty);
+            ui.add_space(5.0);
+            // 「跟随系统」= 0.0，其余是倍率 ×100 展示。
+            let opts: [(u64, &str); 8] = [
+                (0, "跟随系统"),
+                (75, "75%"),
+                (90, "90%"),
+                (100, "100%"),
+                (115, "115%"),
+                (125, "125%"),
+                (150, "150%"),
+                (200, "200%"),
+            ];
+            let cur = if self.s_ui_zoom <= 0.0 {
+                0u64
+            } else {
+                (self.s_ui_zoom * 100.0).round() as u64
+            };
+            if let Some(v) = adl_ui::widgets::segmented(ui, "ui_zoom", cur, &opts) {
+                self.s_ui_zoom = v as f32 / 100.0;
+            }
+            if dirty {
+                adl_ui::widgets::hint_was(
+                    ui,
+                    &format!("原：{}", zoom_label(was_ui_zoom)),
+                );
+            }
+            ui.add_space(5.0);
+            adl_ui::widgets::hint(
+                ui,
+                "「跟随系统」= 系统缩放多少就多少（Windows 里 150% 时界面自然变大）。\
+                 手动倍率是在系统缩放**之上**再乘一次，所以系统 150% + 这里 150% 会是 225%。",
+            );
+        });
+
         // 底部不再放「保存设置」——它已经固定到页面顶部了（见 `settings_bar`）。
         // 这里只留一点空白，和上面的插件设置区隔开。
-
         // 插件设置区
         let settings = self
             .plugin_snapshot
@@ -5677,8 +6058,48 @@ fn install_cjk_font(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn status_style(status: &str) -> (&'static str, egui::Color32) {
-    match status {
+/// 插件声明的、作用于**单个任务**的动作（`[[ui.actions]] place = "task"`）。
+///
+/// 返回 `(plugin_id, action_id, 按钮文案)`。任务列表的「⋯」菜单和任务详情页
+/// 顶栏都用这一份 —— 详情页是用户"看着这个文件"的地方，转码/转 MP4 这类
+/// 动作从这里点最自然（用户 m30744 要的 m3u8 直转就走这条路：插件拿任务的
+/// URL 交给 ffmpeg 自己拉分片，ADL 不碰分片）。
+fn task_actions_for(snapshot: &serde_json::Value) -> Vec<(String, String, String)> {
+    snapshot
+        .get("actions")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|a| a.get("place").and_then(|x| x.as_str()) == Some("task"))
+                .filter_map(|a| {
+                    Some((
+                        a.get("plugin")?.as_str()?.to_string(),
+                        a.get("id")?.as_str()?.to_string(),
+                        a.get("label")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// HLS 播放清单的扩展名判断。`url` 可能带 query/fragment，
+/// 也可能写成大写（有的站是 `.M3U8`），统一在路径末段上比。
+fn is_hls_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    ext.eq_ignore_ascii_case("m3u8")
+}
+
+/// 内置的 m3u8 → MP4 快捷按钮指向哪个插件动作。
+///
+/// 写死 id 是刻意的：这个按钮是**给 HLS 这个场景**做的（用户 m32060
+/// 「在 m3u8 那边添加一个转换 mp4 的按钮」），不是通用的插件动作面板 ——
+/// 通用的那一份在「⋯」菜单里，由 `[[ui.actions]]` 自动生成。
+const HLS_PLUGIN: &str = "com.kralisxc.media-converter";
+const HLS_ACTION: &str = "to-mp4";
+
+fn status_style(status: &str) -> (&'static str, egui::Color32) {    match status {
         "completed" => ("完成", egui::Color32::from_rgb(0x2E, 0x7D, 0x6B)),
         "failed" => ("失败", egui::Color32::from_rgb(0xB0, 0x30, 0x30)),
         "paused" => ("已暂停", egui::Color32::from_rgb(0x8A, 0x6D, 0x1F)),
@@ -5686,6 +6107,19 @@ fn status_style(status: &str) -> (&'static str, egui::Color32) {
         "queued" => ("排队中", egui::Color32::from_rgb(0x5E, 0x6D, 0x6B)),
         _ => ("下载中", egui::Color32::from_rgb(0x1F, 0x5F, 0x8A)),
     }
+}
+
+/// 任务行/详情页用的状态样式。
+///
+/// 比 `status_style` 多一档「正在暂停」：点暂停之后引擎要等在跑的线路退到
+/// chunk 边界、把位图落盘，这期间任务在内存里仍是 `downloading`（还占着
+/// 一个并发名额，也确实还在写盘）。直接显示「下载中」会让用户以为按钮没
+/// 生效（用户 m31707 就是在这段时间里又点了一次暂停/继续）。
+fn status_style_task(status: &str, stopping: bool) -> (&'static str, egui::Color32) {
+    if stopping && status == "downloading" {
+        return ("正在暂停", egui::Color32::from_rgb(0x8A, 0x6D, 0x1F));
+    }
+    status_style(status)
 }
 
 /// 顶栏"后台任务"下拉里的一行：状态点 + 文件名 + 进度/大小 + 速度。
@@ -5834,7 +6268,7 @@ fn piece_matrix(ui: &mut egui::Ui, pieces: usize, done: &[bool], active: &[usize
 /// 刻意做得比任务列表松（不带操作按钮）—— 它只是"瞥一眼"的面板，
 /// 真正的操作在任务列表页。返回 true 表示这一行被点了。
 fn task_row(ui: &mut egui::Ui, t: &TaskView) -> bool {
-    let (_, color) = status_style(&t.status);
+    let (_, color) = status_style_task(&t.status, t.stopping);
     let name = display_name(t);
 
     let row = ui.horizontal(|ui| {
@@ -5991,9 +6425,42 @@ fn find_plugin_dir(root: &std::path::Path, id: &str) -> Option<PathBuf> {
     None
 }
 
-fn build_hooks(cfg: &Config) -> Arc<PluginHooks> {
+/// 内置插件（`adl-builtin`）发通知的出口。
+///
+/// 为什么不直接让 `build_hooks` 闭包捕获 `Arc<Gui>`：`build_hooks(&cfg)` 在
+/// `App::new` 里就被调用了，那时 `Gui` 还在构造中；而且重建钩子的地方有六处
+/// （插件页、终端页、设置保存…），每处都传一遍 `Gui` 纯属重复。
+///
+/// 这里用进程级 `OnceLock`：`main()` 起来后设一次，之后任何一次 `build_hooks`
+/// 造出来的 `BuiltinHooks` 都接到同一条通道上。
+static BUILTIN_NOTIFY: std::sync::OnceLock<adl_builtin::NotifyFn> =
+    std::sync::OnceLock::new();
+
+fn builtin_notify() -> Option<adl_builtin::NotifyFn> {
+    BUILTIN_NOTIFY.get().cloned()
+}
+
+/// 重建整条钩子链：内置（Rust 原生）+ 用户插件（QuickJS）。
+///
+/// 内置那四个的行为不再是 `plugins/` 下的 JS（用户 m32088/m32176），
+/// 它们的开关仍然走 `Config.plugins`（键就是 `com.adl.*` 那四个 id），
+/// 所以"插件页关掉自动并发"这条路径没变，只是执行体换了。
+fn build_hooks(cfg: &Config) -> Arc<hooks_all::GuiHooks> {
+    let builtin = adl_builtin::BuiltinHooks::from_flags(
+        cfg.plugin_enabled_or("com.adl.auto-concurrency", true),
+        cfg.plugin_enabled_or("com.adl.block-html", true),
+        cfg.plugin_enabled_or("com.adl.ua-fixer", true),
+        cfg.plugin_enabled_or("com.adl.notify-on-complete", false),
+    );
+    // 完成通知的出口是进程级的（见 `BUILTIN_NOTIFY`）；还没设好就先空着，
+    // 通知这一步会自己跳过，不影响其它三个行为。
+    let builtin = match builtin_notify() {
+        Some(f) => builtin.with_notify(f),
+        None => builtin,
+    };
+
     let mode = if cfg.mode_trusted() { Mode::Trusted } else { Mode::Safe };
-    match plugins_root() {
+    let plugins = match plugins_root() {
         Some(dir) if dir.is_dir() => {
             let all = adl_plugin::load_dir(&dir, mode);
             let kept: Vec<_> = all
@@ -6008,7 +6475,9 @@ fn build_hooks(cfg: &Config) -> Arc<PluginHooks> {
             Arc::new(PluginHooks::new(kept))
         }
         _ => Arc::new(PluginHooks::new(Vec::new())),
-    }
+    };
+
+    Arc::new(hooks_all::GuiHooks::new(builtin, plugins))
 }
 
 fn plugin_settings_dir() -> PathBuf {
@@ -6118,6 +6587,7 @@ fn settings_json(cfg: &Config) -> Value {
             None => Value::Null,
             Some(b) => json!(b),
         },
+        "ui_zoom": cfg.ui_zoom,
     })
 }
 
@@ -6198,6 +6668,11 @@ fn set_settings(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
             Some(Value::Bool(b)) => Some(*b),
             _ => None,
         };
+    }
+    // 界面缩放：0 = 跟随系统；非有限值当 0；别的一律夹进 0.5–3.0。
+    if let Some(z) = args.get("ui_zoom").and_then(|x| x.as_f64()) {
+        let z = z as f32;
+        cfg.ui_zoom = if !z.is_finite() || z <= 0.0 { 0.0 } else { z.clamp(0.5, 3.0) };
     }
     cfg.save().map_err(|e| format!("保存配置失败: {e}"))?;
     let snapshot = settings_json(&cfg);
@@ -6539,6 +7014,24 @@ fn main() -> eframe::Result {
         )));
     }
 
+    // 内置插件的「完成通知」出口（见 `BUILTIN_NOTIFY`）。
+    // 必须在这里设：`Gui` 还没构造完时 `build_hooks` 就拿不到 `Arc<Gui>`，
+    // 所以先把出口挂上，再把钩子链重建一次，让早先那份也带上 notify。
+    {
+        let g = gui.clone();
+        let sink: adl_builtin::NotifyFn = std::sync::Arc::new(
+            move |title: &str, body: &str| {
+                if let Ok(mut q) = g.pending_notices.lock() {
+                    q.push((notice::Level::Ok, title.to_string(), body.to_string()));
+                }
+            },
+        );
+        let _ = BUILTIN_NOTIFY.set(sink);
+        let cfg_now = gui.cfg.lock().unwrap().clone();
+        let rebuilt = build_hooks(&cfg_now);
+        *gui.hooks.lock().unwrap() = rebuilt;
+    }
+
     // 浏览器接管用的本地 API（与 UI 同进程共享状态）
     //
     // 端口优先取环境变量（测试用），否则取配置里的 `browser_port`；
@@ -6613,7 +7106,11 @@ fn main() -> eframe::Result {
         renderer,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 700.0])
-            .with_min_inner_size([760.0, 520.0])
+            // 最小尺寸要兜住任务页那一整条工具条（搜索框 220 + 筛选 96 +
+            // 排序 104 + 条数 + 全选/反选 + 右侧全部暂停/全部继续）。
+            // 原来的 760×520 能把窗口拖到工具条开始互相压字（用户 m32072
+            // 的截图就是这样：右边两个按钮被裁掉一半）。
+            .with_min_inner_size([1000.0, 640.0])
             .with_title("ADL 下载器")
             // 任务栏 / Alt+Tab 的窗口图标。exe 文件本身的图标在 PE 资源里
             // （assets/adl.rc，由 build.rs 编译进去），两者是分开的两处。

@@ -686,27 +686,27 @@ impl App {
                     self.term.push(LineKind::Err, "用法：resume <id>");
                     return;
                 };
-                let url = snapshot(&self.gui)
-                    .into_iter()
-                    .find(|t| t.id == id)
-                    .map(|t| t.url);
-                match url {
-                    None => self.term.push(LineKind::Err, format!("#{id} 不存在")),
-                    Some(url) => {
-                        // 续传走的是"重新 add 同一条 URL"：引擎会找到同名
-                        // `.adl` 控制文件，从断点接着下，而不是从头开始。
-                        match add_task(&self.gui, &json!({ "url": url })) {
-                            Ok(v) => {
-                                let nid =
-                                    v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-                                self.term.push(
-                                    LineKind::Out,
-                                    format!("已继续 #{id}（新任务 #{nid}，从断点续传）"),
-                                );
-                            }
-                            Err(e) => self.term.push(LineKind::Err, format!("继续失败：{e}")),
+                // 🔴 以前这里是"取到 URL 再 add_task 一次"，看起来也能续传
+                // （引擎会按 URL 找到 `.adl`），实际有两个坑：
+                // ① `add_task` 收不到原任务的 `dir` / `out_name`，新任务会
+                //    落到默认下载目录、用 URL 末段当文件名 —— 于是同一个文件
+                //    在别处从零下一份，用户看到的却是原任务还停在暂停状态
+                //    （m31707 那次"文件坏了"就是这么误判出来的）；
+                // ② 原任务永远停在 `paused`，列表里堆一个假的半成品。
+                // `resume_task` 是同一个 id 原地改回 queued，`dir`/`out_name`
+                // 一个都不会丢，和任务行上的「继续」按钮走同一条路。
+                match resume_task(&self.gui, &json!({ "id": id })) {
+                    Ok(v) => {
+                        if v.get("skipped").and_then(|x| x.as_bool()) == Some(true) {
+                            self.term.push(
+                                LineKind::Warn,
+                                format!("#{id} 不在可继续的状态（暂停/失败/排队）"),
+                            );
+                        } else {
+                            self.term.push(LineKind::Out, format!("已继续 #{id}"));
                         }
                     }
+                    Err(e) => self.term.push(LineKind::Err, format!("继续失败：{e}")),
                 }
             }
             "rm" => {
@@ -949,6 +949,22 @@ impl App {
                                 .push(LineKind::Err, "用法：plugin run <插件> <命令>");
                             return;
                         };
+                        // 和插件页上的按钮走同一道闸：没放行就先弹确认框，
+                        // 允许后由 `show_grant_modal` 接着把这条命令跑完。
+                        if self.needs_grant(p) {
+                            let ask = self.grant_prompt(
+                                p,
+                                crate::GrantThen::Command {
+                                    command: c.to_string(),
+                                },
+                            );
+                            self.grant_ask = Some(ask);
+                            self.term.push(
+                                LineKind::Warn,
+                                "这个插件还没被允许，先在弹出的确认框里点「允许并继续」。",
+                            );
+                            return;
+                        }
                         let hooks = self.gui.hooks.lock().unwrap().clone();
                         match hooks.run_command(p, c) {
                             Some(v) => {
@@ -963,7 +979,7 @@ impl App {
                                 // 警告而不是错误：命令没跑，但程序没坏，
                                 // 只是当前模式不允许 —— 一屏红字会像出事了。
                                 LineKind::Warn,
-                                "命令不可用（要用 trusted 模式，且插件确实声明了该命令）",
+                                "命令不可用：插件没声明这个命令，或者它需要的权限没被放行。",
                             ),
                         }
                     }

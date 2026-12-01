@@ -222,6 +222,30 @@ impl App {
             "builtin_fixed": true,
         }));
 
+        // 另外四个内置功能已经是 Rust 原生实现（`adl-builtin` crate），
+        // 不再有 `plugin.toml`，所以快照里根本没有它们 —— 这里从 `CATALOG`
+        // 补进来，让插件页和以前长得一样（用户 m32088：「内置插件都是像终端
+        // 那种的」，即"看起来是插件、实际是本体功能"）。
+        for info in adl_builtin::CATALOG {
+            all.push(json!({
+                "id": info.id,
+                "builtin": true,
+                "name": info.name,
+                "version": info.version,
+                "description": info.description,
+                "has_ui": false,
+                "trusted": false,
+                "hooks": info.hooks,
+                "active_hooks": info.hooks,
+                "permissions": json!({
+                    "net": false, "exec": false, "notify": info.id == "com.adl.notify-on-complete",
+                    "fs_read": Vec::<String>::new(), "fs_write": Vec::<String>::new()
+                }),
+                "enabled_by_default": info.enabled_by_default,
+                "builtin_fixed": info.fixed,
+            }));
+        }
+
         // 顶部：目录位置 + 两个动作
         let root = plugins_root();
 
@@ -369,8 +393,7 @@ impl App {
         if all.is_empty() {
             adl_ui::widgets::empty_state(
                 ui,
-                "还没装任何插件。内置的 ua-fixer / auto-concurrency / notify-on-complete / \
-                 block-html 在程序目录的 plugins/ 下。",
+                "还没装任何插件。把插件文件夹（含 plugin.toml）放进上面的目录就会出现在这里。",
             );
             return;
         }
@@ -416,7 +439,7 @@ impl App {
                 if can_toggle {
                     "你自己放进插件目录的插件，可以随时启用或停用、也可以卸载。"
                 } else if group.contains("不可调整") {
-                    "程序自带的关键功能，我们替你调好了，这里只做展示 —— \
+                    "程序自带的关键功能（Rust 原生实现），我们替你调好了，这里只做展示 —— \
                      关掉它们只会让人以为程序坏了。"
                 } else {
                     "程序自带、但你可能想自己决定的功能。右侧可以开关，不能卸载 —— \
@@ -987,7 +1010,7 @@ impl App {
                         }
                     });
                     if !editable {
-                        adl_ui::widgets::hint(ui, "（信任模式下才可改）");
+                        adl_ui::widgets::hint(ui, "（要信任模式，或先在任务上点一次它的动作并允许）");
                     }
                 });
                 if let Some(n) = note {

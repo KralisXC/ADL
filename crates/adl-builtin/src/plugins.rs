@@ -1,0 +1,104 @@
+//! 内置插件的元数据目录。
+//!
+//! 这里只有"身份证"（`BuiltinInfo`），没有任何执行逻辑 —— 插件页要像列真插件
+//! 一样把这四个列出来（id/名字/描述/版本/hook 点/能否关闭），但它不需要、
+//! 也不该为了画一行字就构造一个 `BuiltinHooks`。
+//!
+//! 四个插件原本是 QuickJS 写的（`plugins/*/main.js`），改成 Rust 原生实现是为了
+//! 不再为这几行策略背一个 JS 引擎（用户 m32088）。行为必须与 JS 一一对应，
+//! 对应关系见 `hooks.rs` 里各自的注释。
+
+/// 一个内置插件的"身份证"，只描述、不执行。
+#[derive(Debug, Clone)]
+pub struct BuiltinInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub version: &'static str,
+    /// 随发行包分发、由我们调好，用户不该关掉（界面上连开关都不画）。
+    pub fixed: bool,
+    /// 没写过配置时默认开还是关。
+    pub enabled_by_default: bool,
+    /// 它实现了哪些 hook 点（`onResolve` 这种规范名），插件页要显示。
+    pub hooks: &'static [&'static str],
+}
+
+/// 全部内置插件的身份证（顺序 = 展示顺序）。
+///
+/// `fixed` / `enabled_by_default` 沿用原 `plugin.toml` 的 `builtin_fixed` /
+/// `enabled_by_default`（用户 m29085、用户 m30554）：
+/// - auto-concurrency / block-html / ua-fixer 是"替用户调好的"，关掉会被当成程序坏了；
+/// - notify-on-complete 是可开可关的那一档，而且默认关 —— 本体在完成/失败时
+///   已经发过一条通知，再发一条同一个文件就会弹两次（用户 m12538）。
+pub const CATALOG: &[BuiltinInfo] = &[
+    BuiltinInfo {
+        id: "com.adl.auto-concurrency",
+        name: "自动并发",
+        description: "按站点给出并发上限，避免把大站挂满",
+        version: "0.1.0",
+        fixed: true,
+        enabled_by_default: true,
+        // 只声明 onPlan：JS 版为了跨 hook 传 host 才注册了 onResolve，
+        // Rust 版直接从 `DownloadPlan.url` 取 host，不需要那个空转的 hook。
+        hooks: &["onPlan"],
+    },
+    BuiltinInfo {
+        id: "com.adl.block-html",
+        name: "拦截 HTML 错误页",
+        description: "服务器返回 HTML（登录页/错误页）时拒绝写入文件",
+        version: "0.1.0",
+        fixed: true,
+        enabled_by_default: true,
+        hooks: &["onResponse"],
+    },
+    BuiltinInfo {
+        id: "com.adl.ua-fixer",
+        name: "伪装成浏览器",
+        description: "给不带 UA 的请求补一个真实浏览器 UA，否则很多站点直接拒绝",
+        version: "0.1.0",
+        fixed: true,
+        enabled_by_default: true,
+        hooks: &["onResolve"],
+    },
+    BuiltinInfo {
+        id: "com.adl.notify-on-complete",
+        name: "完成通知",
+        description: "每个任务下载完成后弹一条系统通知",
+        version: "0.1.0",
+        fixed: false,
+        enabled_by_default: false,
+        hooks: &["onComplete"],
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_ids_are_unique_and_namespaced() {
+        let mut seen = std::collections::HashSet::new();
+        for info in CATALOG {
+            assert!(
+                info.id.starts_with("com.adl."),
+                "内置插件 id 必须带 com.adl. 前缀：{}",
+                info.id
+            );
+            assert!(seen.insert(info.id), "内置插件 id 重复：{}", info.id);
+            assert!(!info.hooks.is_empty(), "{} 没声明任何 hook", info.id);
+        }
+    }
+
+    #[test]
+    fn first_three_are_fixed_and_on_by_default() {
+        assert_eq!(CATALOG.len(), 4);
+        for info in &CATALOG[..3] {
+            assert!(info.fixed, "{} 应该是固定不可关的", info.id);
+            assert!(info.enabled_by_default, "{} 应该默认开启", info.id);
+        }
+        // 第四个是可开可关、默认关的（用户 m12538：否则同一个文件弹两条通知）
+        let notify = &CATALOG[3];
+        assert!(!notify.fixed);
+        assert!(!notify.enabled_by_default);
+    }
+}

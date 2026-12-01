@@ -286,6 +286,24 @@ pub struct Config {
     pub auto_clean_completed: bool,
     /// 自动清理的等待时长（分钟）。默认 30。
     pub auto_clean_minutes: u64,
+    /// 界面缩放倍率。`0.0`（默认）= 跟随系统（即 egui 的 zoom_factor 1.0）。
+    ///
+    /// 用户 m32132：「就是类似 win 的那种缩放的」＋ m32176 第 5 条：
+    /// 「可以跟随系统，…可能会有人开很小的比如 75% 但是软件又开大的比如 150%，
+    /// 你看看怎么弄比较好」。
+    ///
+    /// 语义分两层，缺一不可：
+    /// - **跟随系统**（`0.0`）：egui 的 `pixels_per_point` = 系统 DPI 缩放 × 1.0，
+    ///   也就是**不额外缩放**。系统调到 150% 时界面自然跟着放大 —— 这正是
+    ///   "跟随系统"该有的样子，我们不该再乘一遍。
+    /// - **手动倍率**：`zoom_factor` 直接取这个值，**叠加**在系统缩放之上。
+    ///   所以 Windows 里已经是 150%、这里又选 150%，实际是 225%。
+    ///
+    /// 之所以是"叠加"而不是"绝对值"，是 egui 的模型决定的：
+    /// `pixels_per_point = zoom_factor * native_pixels_per_point`，
+    /// 而 `native_pixels_per_point` 只能由后端写入、改不了。想要"绝对值"就得
+    /// 自己除以系统缩放，可那个值在多显示器切换时会变，反而更难解释。
+    pub ui_zoom: f32,
 }
 
 impl Default for Config {
@@ -328,6 +346,7 @@ impl Default for Config {
             browser_confirm_first: true,
             auto_clean_completed: true,
             auto_clean_minutes: 30,
+            ui_zoom: 0.0,
         }
     }
 }
@@ -411,6 +430,18 @@ impl Config {
             None
         } else {
             Some(self.user_agent.clone())
+        }
+    }
+
+    /// 真正交给 `ctx.set_zoom_factor()` 的倍率。
+    ///
+    /// `0.0` / 负数 / 非有限值一律当"跟随系统"（1.0），并夹在 0.5–3.0 之间 ——
+    /// 手改配置写成 `ui_zoom = 100` 会让界面变成一屏一个字，比不缩放还糟。
+    pub fn zoom_factor(&self) -> f32 {
+        if !self.ui_zoom.is_finite() || self.ui_zoom <= 0.0 {
+            1.0
+        } else {
+            self.ui_zoom.clamp(0.5, 3.0)
         }
     }
 
@@ -562,6 +593,10 @@ browser_confirm_first = true
 auto_clean_completed = true
 # 等多久算"下完一段时间"（分钟）。
 auto_clean_minutes = 30
+
+# 界面缩放倍率。0 = 跟随系统（系统调到 125%/150% 时界面自然跟着放大）。
+# 填 1.15 / 1.5 这种 = 在系统缩放**之上**再乘一次。
+ui_zoom = 0.0
 "#;
 
 #[cfg(test)]
@@ -595,6 +630,9 @@ mod tests {
         assert!(c.browser_confirm_first);
         assert!(c.auto_clean_completed);
         assert_eq!(c.auto_clean_minutes, 30);
+        assert_eq!(c.ui_zoom, 0.0);
+        // 0 = 跟随系统，交给 egui 时必须是 1.0（否则整个界面缩成 0）。
+        assert_eq!(c.zoom_factor(), 1.0);
     }
 
     #[test]
@@ -618,8 +656,26 @@ mod tests {
     }
 
     #[test]
-    fn template_roundtrips() {
-        let c: Config = toml::from_str(TEMPLATE).unwrap();
+    fn zoom_factor_clamps_and_defaults_to_system() {
+        let mut c = Config::default();
+        // 0 / 负数 / NaN 都等于"跟随系统"。
+        c.ui_zoom = 0.0;
+        assert_eq!(c.zoom_factor(), 1.0);
+        c.ui_zoom = -2.0;
+        assert_eq!(c.zoom_factor(), 1.0);
+        c.ui_zoom = f32::NAN;
+        assert_eq!(c.zoom_factor(), 1.0);
+        // 手改配置写成离谱的值要夹住，别让界面缩成一屏一个字。
+        c.ui_zoom = 100.0;
+        assert_eq!(c.zoom_factor(), 3.0);
+        c.ui_zoom = 0.01;
+        assert_eq!(c.zoom_factor(), 0.5);
+        c.ui_zoom = 1.25;
+        assert_eq!(c.zoom_factor(), 1.25);
+    }
+
+    #[test]
+    fn template_roundtrips() {        let c: Config = toml::from_str(TEMPLATE).unwrap();
         assert_eq!(c.connections, 16);
         assert_eq!(c.mode, "safe");
         assert!(c.history_enabled);

@@ -4063,7 +4063,207 @@ let native_host_mode = first_arg == "--native-host"
   宿主自己的日志 + 浏览器到底传了什么参数。
 - **一个 exe 分饰两角时，分流点要放在最前面**：比日志初始化还早，比单实例锁更早。
 
-### 13.35 待续
+### 13.35 暂停要「收线」，不能 `abort()`；顺带把分片几何对齐
+
+这一节记的是用户 m31707 报的「暂停之后改线程数再继续，文件某个节点坏了」，
+以及查这个问题时连带改的其他几处。
+
+#### 13.35.1 先说结论：分片几何曾经真的会漂
+
+初版建表用的是 `SegmentTable::split(total, pieces)`，它走 `path::split_segments`，
+按**等字节**切（`base = total / n`，最后一段吃余数）。而续传时
+`ControlFile::resume_table` → `SegmentTable::from_bitfield` 恢复出来的是
+**按 1 MiB 片对齐**的表。
+
+两套几何不一致，`to_bitfield` 原来又是「段和片有交集就置位」——于是**段尾那片里
+没下载的字节被标成 Done**，续传跳过，`set_len` 预分配出来的零字节就成了永久空洞。
+
+修法三处：
+
+1. 新增 `SegmentTable::split_pieces(total, piece_length)`，实现就是
+   `Self::from_bitfield(total, piece_length, &[])` —— **复用同一条路径**，
+   初始表和续传表不可能再漂。
+2. `engine.rs` 建表改用 `split_pieces`。原来的 `split` 保留但加了警告注释：
+   段边界不对齐 `piece_length`，不要再拿它建初始表。
+3. `to_bitfield` 判据收紧成「整片被 Done 段逐字节覆盖才置位」
+   （`piece_fully_done`，游标单调推进）。宁可少标一片多下一次，也不能多标
+   导致数据永久缺失。
+
+对应测试 `crates/adl-core/tests/resume_geometry.rs`（3 条）：初始表与位图恢复
+逐段相等、位图声称完成的字节数不超过实际写入、等字节切分全 Done 时位图必须全置位。
+
+#### 13.35.2 🔴 但那次「复现」是误判 —— 半成品被当成损坏
+
+排查到一半用真实 GUI 复现出了「8 片首字节为 0」，差点当成新 bug。**是假象**：
+
+- 控制文件位图 `ffffffffffbf0200` 解出来 Done 0–45 / Missing 46 / Done 47–49 /
+  Missing 50–55 / Missing 56–63；
+- 坏掉的 8 片**全部落在 Missing 区间**，本来就是没下的片；
+- 而当时的测试样本 `test64m.bin` 每 1 MiB **只有片首一个非零字节**
+  （其余全 0），于是「没下（预分配 0）」和「少写了首字节」在字节层面完全不可区分。
+
+教训：**造测试数据不能用退化样本**。现在测试统一用 `(i*31+7) % 251`（每字节都不同）
+或 `os.urandom`。另外判「下完了没」要看状态，不能看文件长度 —— `set_len` 预分配
+之后，暂停态文件的长度**总是**等于总大小。
+
+#### 13.35.3 真正的两个缺陷
+
+1. **终端 `resume <id>` 丢参数**。旧实现是「取到 URL 再 `add_task` 一次」，
+   新任务没有 `dir` / `out`，回落到全局默认目录 + URL 末段文件名 ——
+   于是同一个文件在 `C:\Users\...\Downloads` 又下一份，而原任务永远停在 `paused`。
+   用户看到的「坏了」有一半来自这个走错目录的分身。
+   现在改调 `queue_fn::resume_task`：**同 id 原地复用**，`dir`/`out_name` 都不丢，
+   与界面上的「继续」按钮走同一条路径。
+2. **`pause_task` 用 `JoinHandle::abort()`**。`abort()` 只取消 `download()` 这个
+   future，真正写盘的 worker 是 `tokio::spawn` 出来的、句柄早丢了，只能靠
+   `stop_rx` 在**下一个 chunk 边界**退出（慢速服务器上这个窗口有好几秒）。
+   abort 之后控制文件不会保存最后那点进度，旧 worker 还可能和新一轮下载
+   同时写一个文件。
+
+#### 13.35.4 优雅收线：`DownloadOptions::cancel`
+
+给 `DownloadOptions` 加了 `cancel: Option<Arc<AtomicBool>>`。引擎主循环里：
+
+```rust
+if !cancelling {
+    if opts.cancel.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        cancelling = true;
+        for r in active.values() { let _ = r.stop_tx.send(true); }
+    }
+} else if active.is_empty() {
+    cf.update_from(&table);
+    let _ = cf.save(&target_path);
+    return Err(AdlError::Cancelled);
+}
+```
+
+并把派发条件从 `while active.len() < ctrl.effective` 改成
+`while !cancelling && active.len() < ctrl.effective` —— 否则退一批又派一批，
+永远停不下来。
+
+`AdlError::Cancelled` 这个变体早就在 `error.rs` 里躺着（`aria2_code` 31）
+但一直没人构造，正好给它一个语义。GUI 侧收尾时把它当「已暂停」而不是失败：
+
+```rust
+Err(adl_core::AdlError::Cancelled) => {
+    t.status = "paused".into();
+    t.error = None;
+}
+```
+
+界面多一档「正在暂停」（`status_style_task`）：点暂停到引擎真退出之间，任务在
+内存里仍是 `downloading`、还占并发名额、也确实还在写盘。显示「下载中」会让
+用户以为按钮没生效，然后去点第二次。
+
+#### 13.35.5 测试矩阵
+
+| 文件 | 条数 | 覆盖 |
+| --- | --- | --- |
+| `tests/resume_geometry.rs` | 3 | 几何不漂 / 位图不谎报 / 等字节切分全 Done |
+| `tests/resume_abort.rs` | 3 | `abort()` 后换并发续传（老路径）、位图诚实性、**`cancel` 后换并发续传** |
+| `tests/resume_race.rs` | 1 | abort 后**不等**立刻换并发（16/8/4/2 逐轮比对） |
+| `tests/resume_gui_path.rs` | 2 | 完全照 GUI 参数 4 → 16 并发，随机载荷 + 稀疏载荷各一遍 |
+
+真实 GUI 也验过一遍：64 MiB、`connections = 4` 跑到 62.6 MiB 点暂停 →
+改成 16 → 终端 `resume 21` → 完成后 **sha256 与源文件一致**，控制文件被正常清掉。
+
+### 13.36 内置插件改用 Rust 原生，`plugins\` 只放用户插件
+
+用户 m32176：「内置插件可以全部改成 rust 原生，但是单独开文件夹」+「外面的这个
+plugins 是给用户加插件用的」。
+
+新 crate `crates/adl-builtin`，**只依赖 `adl-core` + `serde_json`** ——
+不能依赖 `adl-plugin`，那是反向依赖（`adl-plugin` → `adl-core` 是单向的）。
+
+- `plugins.rs`：`CATALOG: &[BuiltinInfo]` 四条元数据（id / 名字 / 说明 / 版本 /
+  `fixed` / `enabled_by_default` / 声明的 hook 名），顺序即展示顺序。
+- `hooks.rs`：`BuiltinHooks { auto_concurrency, block_html, ua_fixer,
+  notify_on_complete, notify: Option<NotifyFn> }`，`impl Hooks`。
+  四个原 JS 插件的行为照搬：并发上限（`github.com`/`githubusercontent.com`/
+  `sourceforge.net` → 4，`tencent` → 1，命中多条取 **min**）、
+  `text/html` 拦成 Deny、UA 换成 Chrome/131 串、完成通知。
+- `crates/adl-gui/src/hooks_all.rs`：`GuiHooks { builtin, plugins }` 把两层合成一个
+  `Hooks`。顺序按原 JS 的 priority 定：`on_resolve` 用户插件先、内置只补空缺；
+  `on_before_request`/`on_response` 内置先，非 Allow 直接返回。
+
+🔴 `on_plan` 拿不到 URL（`DownloadPlan` 原来只有 total/segments/concurrency…），
+而「按域名压并发」必须要 host。给 `DownloadPlan` 加了 `pub url: String`
+（`engine.rs` 唯一构造点补上）。这是这次唯一一处动 `adl-core` 的接口。
+
+`plugins\` 下五个 `com.adl.*` 目录（auto-concurrency / block-html / ua-fixer /
+notify-on-complete / ui-demo）**全部删除**，`ui-demo` 按用户要求直接不要了。
+
+### 13.37 单次授权：不用信任模式也能跑带权限的插件
+
+用户 m32088 / m32176：要弹窗确认、**一次放行对本次运行有效**，重启再问。
+
+原来信任是三层硬闸，而且**在加载期就固化了**（`LoadedPlugin.mode`）：
+
+1. `PluginHooks::run_action` / `run_command` 开头 `if !p.mode.trusted()`
+2. `HostCtx::respond` 的每个能力分支各查一次 `mode.trusted()`
+3. `Manifest::active_hooks(trusted)` 决定哪些 hook 注册
+
+改法：新增进程级登记簿 `hostapi::GRANTS`（`HashMap<plugin_id, Arc<AtomicBool>>`），
+`HostCtx` 加 `granted: Arc<AtomicBool>` 字段（构造时按 id 取同一份），
+`fn allowed(&self) -> bool { self.mode.trusted() || self.granted.load(..) }`，
+七处 `if !self.mode.trusted()` 全换成 `if !self.allowed()`。
+
+🔴 键必须是**插件 id** 而不是目录：重扫插件（`build_hooks` 重建）会重新
+`load_plugin`，新 `HostCtx` 得继承刚才那次放行。
+
+`ui.rs::collect` 的 `if trusted { actions / commands }` 包裹整块删掉 ——
+现在 actions **无条件输出**，每条多一个 `needs_trusted`，界面据此把按钮画成
+「可点但会弹确认」。`settings` 的 `editable` 也从 `trusted` 改成 `trusted || granted`
+（以前安全模式下连「关掉通知」都做不到）。
+
+GUI 侧：`GrantThen::{Action, TaskAction, Command}` + `GrantAsk{plugin,name,why,then}`
++ `show_grant_modal`。三个入口（`run_action`/`run_task_action`/`run_command`）
+先过 `needs_grant`，需要就先记下 `then`、弹框，用户点「允许并继续」才真正执行。
+
+🔴 自动转码那条路**不弹框**：`spawn_auto_actions` 里
+`if !trusted && !is_granted(plugin) { continue }` —— 弹窗出现在用户没看着屏幕的
+时候（下载刚完成）等于替他点「允许」。要么事先允许过，要么就是信任模式。
+
+### 13.38 m3u8：任务行一个「转 MP4」，开关默认关
+
+`.m3u8` 落到本地只是几百字节的播放清单，双击播放器打不开 —— 用户看到的就是
+「下完了但播不了」。视频真身在服务器分片里，所以必须**把 URL 交给 ffmpeg 自己拉**。
+
+- `Completed` 加 `pub url: String`（四处构造点补上）。插件据此判断「这东西其实
+  是 HLS 播放列表」—— `path` 可能是用户改过的任意名字，看不出来源。
+- 任务行「进度」列：状态是 `completed` 且 `is_hls_url(&t.url)` 时，横向多一个
+  「转 MP4」小按钮，直接调 `HLS_PLUGIN = "com.kralisxc.media-converter"` 的
+  `to-mp4`。写死 id 是刻意的：这个按钮专为 HLS 场景，通用动作仍在「⋯」菜单里
+  由 `[[ui.actions]]` 生成。
+- 插件侧 `plugin.toml` 加 `[[ui.settings]] key = "auto_convert"`，
+  **默认 `false`**。`spawn_auto_actions` 查表：声明了这个 key 的插件必须用户
+  亲手拨到开才自动跑；没声明的（老插件）保持「声明了 `auto_ext` 就等于要自动跑」。
+
+端到端实测：勾上开关后加 m3u8 任务，`remote.m3u8`(144 B) 落地后 12 秒
+自动出现 `remote.mp4`(94,589 B)，全程不用点。
+
+### 13.39 界面缩放与最小窗口
+
+用户 m32132：「也不是字体缩放，就是类似 win 的那种缩放的」。
+用户 m32176 第 5 条：可以跟随系统，也可以手动开大。
+
+`Config` 加 `ui_zoom: f32`，**`0.0` = 跟随系统**。`Config::zoom_factor()`
+把 0/负数/非有限值都当 1.0，并夹在 0.5–3.0 之间（手改配置写成 `ui_zoom = 100`
+会让界面变成一屏一个字，比不缩放还糟）。
+
+🔴 这里的手动倍率是**叠加**在系统缩放之上，不是绝对值。原因在 egui 的实现：
+`pixels_per_point = zoom_factor * native_pixels_per_point`，而
+`native_pixels_per_point` 只能由后端写入、改不了，多显示器切换时它还会变。
+所以系统 150% + 这里 150% = 实际 225%，设置页的 hint 里写清楚了。
+
+应用点在 `fn ui` 开头每帧对齐一次（`set_zoom_factor` 内部判等，值没变就是空操作）。
+放这里而不是启动时设一次，是为了「点保存立刻看到效果」。
+
+最小窗口从 760×520 提到 **1000×640**：任务页工具条是
+搜索框(220) + 筛选(96) + 排序(104) + 条数 + 全选/反选 + 右侧全部暂停/继续，
+760 宽时右边两个按钮会被裁掉一半（用户 m32072 的截图就是）。
+
+### 13.40 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

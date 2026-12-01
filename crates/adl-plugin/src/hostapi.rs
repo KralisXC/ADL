@@ -8,6 +8,43 @@ use crate::manifest::Permissions;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// 单次放行的登记簿（进程级，重启即清空）。
+///
+/// 为什么放在全局而不是只留 `HostCtx.granted` 字段：用户点「允许」发生在
+/// UI 线程上，那一刻要改的是**已经被加载、正跑在别的线程里**的那份 `HostCtx`；
+/// 而且插件重扫（`build_hooks` 重建）会重新 `load_plugin`，新 `HostCtx` 必须
+/// 继承刚才的放行，否则用户允许一次、界面刷新一下就又弹。
+///
+/// 键是插件 id（不是目录），一个 id 一份 `AtomicBool`。
+static GRANTS: OnceLock<Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
+    OnceLock::new();
+
+fn grant_slot(plugin_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+    let map = GRANTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut g = match map.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    g.entry(plugin_id.to_string())
+        .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .clone()
+}
+
+/// 放行一个插件（用户点了「允许」）。本进程内一直有效。
+pub fn grant(plugin_id: &str) {
+    grant_slot(plugin_id).store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 收回放行（用户关掉开关、或卸载插件时）。
+pub fn revoke(plugin_id: &str) {
+    grant_slot(plugin_id).store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 有没有放过行。界面上要据此显示「已允许」而不是再弹一次。
+pub fn is_granted(plugin_id: &str) -> bool {
+    grant_slot(plugin_id).load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 插件主动通知的出口。宿主（GUI）在启动时注册一个回调，把 `notify` 变成
 /// 界面上的消息；CLI 不注册，就还退化成写 stderr。
 ///
@@ -62,18 +99,33 @@ pub struct HostCtx {
     pub plugin_dir: String,
     pub declared: Permissions,
     pub mode: Mode,
+    /// 单次放行标记（用户 m32088：「必须弹窗确认是用户需要（权限单独放行），
+    /// 这样不用信任模式也行」）。
+    ///
+    /// `mode` 是**加载期**定的（`safe`/`trusted`）改不了；这个标记是进程内的
+    /// 运行期开关：用户点一次「允许」就置位，之后同一个插件在本进程内一路放行，
+    /// 重启自然失效（用户 m32176 第 4 条：「应用一直开着就弹一次，重新开启
+    /// 软件就要重新弹窗」）。
+    pub granted: Arc<std::sync::atomic::AtomicBool>,
     pub audit: Arc<Mutex<Vec<String>>>,
 }
 
 impl HostCtx {
     pub fn new(plugin_id: String, declared: Permissions, mode: Mode) -> Self {
+        let granted = grant_slot(&plugin_id);
         Self {
             plugin_id,
             plugin_dir: String::new(),
             declared,
             mode,
+            granted,
             audit: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// 这个插件现在能不能用「要授权」的能力：整机信任模式 **或** 用户放过一次。
+    fn allowed(&self) -> bool {
+        self.mode.trusted() || self.granted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 带上插件目录（由 `load_plugin` 传进来）。
@@ -124,7 +176,7 @@ impl HostCtx {
                 self.ok_data(json!({}))
             }
             "settings.get" => {
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许读取设置");
                 }
                 let key = p.get("key").and_then(Value::as_str).unwrap_or("");
@@ -139,7 +191,7 @@ impl HostCtx {
                 if !self.declared.net {
                     return self.deny(op, "manifest 未声明 net 权限");
                 }
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许联网");
                 }
                 let url = p.get("url").and_then(Value::as_str).unwrap_or("");
@@ -183,7 +235,7 @@ impl HostCtx {
                 }
             }
             "fs.read" => {
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许读文件");
                 }
                 let path = p.get("path").and_then(Value::as_str).unwrap_or("");
@@ -199,7 +251,7 @@ impl HostCtx {
                 }
             }
             "fs.write" => {
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许写文件");
                 }
                 let path = p.get("path").and_then(Value::as_str).unwrap_or("");
@@ -220,7 +272,7 @@ impl HostCtx {
             "fs.exists" => {
                 // 只问"在不在"，不读内容，所以 fs_read 白名单够用，不需要 trusted
                 // 之外的新权限。仍要求 trusted：路径本身也是信息。
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许探测文件");
                 }
                 let path = p.get("path").and_then(Value::as_str).unwrap_or("");
@@ -232,7 +284,7 @@ impl HostCtx {
             "fs.writeBytes" => {
                 // 二进制写：`content` 是 base64。媒体插件要用它写封面、切片之类
                 // 的二进制，文本写（fs.write）办不到。
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许写文件");
                 }
                 let path = p.get("path").and_then(Value::as_str).unwrap_or("");
@@ -253,7 +305,7 @@ impl HostCtx {
                 if !self.declared.exec {
                     return self.deny(op, "manifest 未声明 exec 权限");
                 }
-                if !self.mode.trusted() {
+                if !self.allowed() {
                     return self.deny(op, "safe 模式不允许执行外部程序");
                 }
                 let program = p.get("program").and_then(Value::as_str).unwrap_or("");

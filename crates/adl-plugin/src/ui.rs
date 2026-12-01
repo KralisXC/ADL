@@ -58,6 +58,8 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
 
     for p in plugins {
         let ui = &p.manifest.ui;
+        // 用户对这个插件单独放过行没有（进程内有效）。
+        let granted = crate::hostapi::is_granted(&p.id);
         let has_ui = !ui.pages.is_empty()
             || !ui.actions.is_empty()
             || !ui.settings.is_empty()
@@ -75,6 +77,9 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
             "kind": p.manifest.kind,
             "dir": p.dir.display().to_string(),
             "trusted": p.mode.trusted(),
+            // 单独放过行（用户 m32088 的"单次允许"）：界面据此把徽章从
+            // 「安全模式」改成「已允许」，也让动作按钮点了直接跑不再弹框。
+            "granted": granted,
             "has_ui": has_ui,
             // 宿主算"启用没有"时要用的缺省值：没写过配置的插件按它决定
             // 开还是关（示例插件是 false，用户自装的是 true）。
@@ -126,23 +131,32 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
             }
         }
 
-        if trusted {
-            for a in &ui.actions {
-                actions.push(json!({
-                    "plugin": p.id,
-                    "id": a.id,
-                    "label": a.label,
-                    "place": if a.place.is_empty() { "toolbar" } else { &a.place },
-                    "icon": a.icon,
-                }));
-            }
-            for c in &ui.commands {
-                commands.push(json!({
-                    "plugin": p.id,
-                    "id": c.id,
-                    "title": c.title,
-                }));
-            }
+        // 动作和命令**无条件**输出（用户 m32088 / m32176 第 3 条）：
+        // 以前 safe 模式下连按钮都不画，用户看不见插件能干什么，只能先把整机
+        // 切到信任模式再回来找 —— 那是"要么全信、要么全不信"。现在按钮照常
+        // 显示，点的时候由界面弹一次确认框（`needs_trusted` 告诉它要不要弹），
+        // 允许之后本进程内不再问（`adl_plugin::hostapi::grant`）。
+        for a in &ui.actions {
+            actions.push(json!({
+                "plugin": p.id,
+                "id": a.id,
+                "label": a.label,
+                "place": if a.place.is_empty() { "toolbar" } else { &a.place },
+                "icon": a.icon,
+                // 下完自动执行的扩展名（目前用于 HLS：`.m3u8` 下完直接转 MP4）。
+                // 自动执行**必须**在信任模式下（或用户放行过），否则等于背着用户跑程序。
+                "auto_ext": a.auto_ext,
+                // 界面据此决定：点了之后是先弹确认框，还是直接跑。
+                "needs_trusted": !trusted && !granted,
+            }));
+        }
+        for c in &ui.commands {
+            commands.push(json!({
+                "plugin": p.id,
+                "id": c.id,
+                "title": c.title,
+                "needs_trusted": !trusted && !granted,
+            }));
         }
 
         for s in &ui.settings {
@@ -154,7 +168,9 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
                 "options": s.options,
                 "default": s.default,
                 "value": setting_value(values, &p.id, &s.key, &s.default),
-                "editable": trusted,
+                // 能改 = 信任模式、或用户放过行。以前只有 trusted 一种途径，
+                // 于是 safe 模式下所有插件设置都是灰的 —— 连"关掉通知"都做不到。
+                "editable": trusted || granted,
             }));
         }
 

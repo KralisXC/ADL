@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 adl-core = { path = "../adl-core" }
 adl-plugin = { path = "../adl-plugin" }
+# 内置插件（自动并发 / 拦 HTML / UA / 完成通知）已从 QuickJS 改成 Rust 原生实现。
+adl-builtin = { path = "../adl-builtin" }
 adl-app = { path = "../adl-app" }
 # 自研 UI 组件库（主题令牌 + 控件 + 声明式表单/表格）
 adl-ui = { path = "../adl-ui" }

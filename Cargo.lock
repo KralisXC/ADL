@@ -125,6 +125,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "adl-builtin"
+version = "0.2.2"
+dependencies = [
+ "adl-core",
+ "serde_json",
+]
+
+[[package]]
 name = "adl-core"
 version = "0.2.2"
 dependencies = [
@@ -147,6 +155,7 @@ name = "adl-gui"
 version = "0.2.2"
 dependencies = [
  "adl-app",
+ "adl-builtin",
  "adl-core",
  "adl-plugin",
  "adl-ui",

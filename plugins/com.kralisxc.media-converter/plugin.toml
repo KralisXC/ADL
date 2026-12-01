@@ -31,13 +31,31 @@ memory_mb = 64
 point = "onAction"
 priority = 60
 
-# place = "task" → 出现在任务行的「⋯」菜单里，作用于这一个任务的产物。
+# place = "task" → 出现在任务行的「⋯」菜单和任务详情页顶栏，作用于这一个任务的产物。
+#
+# auto_ext = ["m3u8"] → 这个扩展名的下载**一完成就自动执行**，不用用户点。
+# HLS 必须这样：`.m3u8` 落到本地只有几百字节的播放清单，用户要的是能直接播的
+# 视频；清单里的分片地址只有服务器还认的时候能拉，等用户发现"打不开"再去点
+# 按钮，分片可能已经过期了。真正转的内容由 main.js 拿 URL 交给 ffmpeg 拉。
 [[ui.actions]]
 id = "to-mp4"
 label = "无损转 MP4"
 place = "task"
+auto_ext = ["m3u8"]
 
 [[ui.actions]]
 id = "extract-audio"
 label = "提取音轨（m4a）"
 place = "task"
+
+# 「自动转换」开关（用户 m32163 / m32176 第 3 条）。
+#
+# 默认关：自动执行意味着用户根本没在看屏幕的时候程序自己跑 ffmpeg，
+# 这种事必须由用户显式打开，不能下载完就闷头转。
+# 安全模式下这个开关照常显示，但是灰的 —— 点不动，旁边提示要先允许
+# 这个插件（点「转 MP4」时弹的那次确认框，允许之后开关就能拨了）。
+[[ui.settings]]
+key = "auto_convert"
+label = "m3u8 下载完成后自动转成 MP4"
+kind = "boolean"
+default = "false"

@@ -1,7 +1,7 @@
 // ───────────────────────── 队列 + 持久化 ─────────────────────────
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -148,6 +148,10 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
 
     let hooks: Arc<dyn Hooks> = gui.hooks.lock().unwrap().clone();
 
+    // 暂停信号：界面线程置位，引擎在 chunk 边界收线后返回 `Cancelled`。
+    let cancel = Arc::new(AtomicBool::new(false));
+    opts.cancel = Some(cancel.clone());
+
     let gui2 = gui.clone();
     let handle = gui.rt.spawn(async move {
         let gui3 = gui2.clone();
@@ -171,6 +175,14 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
         });
 
         let res = download(opts, hooks, Some(progress)).await;
+
+        // 下载完成 → 看看有没有插件声明了"这种扩展名下完就自动跑"的动作。
+        // 目前只有 HLS 用它：`.m3u8` 落盘的是几百字节播放清单，用户要的是
+        // 能直接播的 MP4（用户 m31709）。必须在这里（下载 future 已返回、
+        // 但任务状态还没落盘）就派发，因为转码可能要跑几分钟，不能卡 UI。
+        if let Ok(r) = &res {
+            spawn_auto_actions(&gui2, id, &url, r);
+        }
 
         // 完成 / 失败都记一条消息：状态条 6 秒就没了，用户切走页面就看不到
         // "那个到底下完没有"。
@@ -222,6 +234,14 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
                         t.connections = 0;
                         t.done_unix = now;
                     }
+                    // 「暂停」不是失败：引擎已经按位图存好进度，任务停在「已暂停」，
+                    // 用户点「继续」就能从断点接着下（用户 m31707）。
+                    Err(adl_core::AdlError::Cancelled) => {
+                        t.status = "paused".into();
+                        t.error = None;
+                        t.speed = 0;
+                        t.connections = 0;
+                    }
                     Err(e) => {
                         t.status = "failed".into();
                         t.error = Some(e.to_string());
@@ -229,6 +249,8 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
                         t.done_unix = now;
                     }
                 }
+                t.stopping = false;
+                t.cancel = None;
             }
         }
 
@@ -241,6 +263,8 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
         let mut tasks = gui.tasks.lock().unwrap();
         if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
             t.handle = Some(handle);
+            t.cancel = Some(cancel);
+            t.stopping = false;
         }
     }
 }
@@ -323,6 +347,8 @@ pub(crate) fn add_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
             added_unix: adl_app::history::now_unix(),
             done_unix: 0,
             handle: None,
+            cancel: None,
+            stopping: false,
         });
     }
 
@@ -366,6 +392,13 @@ pub(crate) fn add_batch(gui: &Arc<Gui>, text: &str) -> (usize, Vec<String>) {
 }
 
 /// 暂停一条：下载中的停下并让出名额，排队中的直接下队（也停在"已暂停"）。
+///
+/// 🔴 这里**不再** `JoinHandle::abort()`。abort 只取消下载 future，真正写盘的
+/// worker 是引擎内部 `tokio::spawn` 出来的、句柄早就丢了，它们只能靠
+/// `stop_tx` 在下一个 chunk 边界退出；abort 之后控制文件不保存最后那点进度，
+/// 旧 worker 还会和下一轮下载同时写一个文件 —— 用户 m31707 报的「暂停后改
+/// 线程数再继续，文件某段坏」就是这么来的。现在改成置 `cancel` 标志，由引擎
+/// 收线 + 存盘 + 返回 `Cancelled`，本函数只先把状态改成"正在暂停"。
 pub(crate) fn pause_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
     let id = args.get("id").and_then(|x| x.as_u64()).ok_or("缺少 id")?;
     {
@@ -373,17 +406,33 @@ pub(crate) fn pause_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> 
         let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
             return Err("任务不存在".into());
         };
-        if let Some(h) = t.handle.take() {
-            h.abort();
-        }
-        if matches!(t.status.as_str(), "downloading" | "queued") {
+        if t.status == "downloading" {
+            // 交给引擎收线：等在跑的线路退到 chunk 边界、位图落盘之后，
+            // 任务自己会变成 "paused"（见 `launch_task` 的收尾分支）。
+            if let Some(c) = &t.cancel {
+                c.store(true, Ordering::SeqCst);
+                t.stopping = true;
+            } else {
+                // 没有 cancel 句柄（老任务 / 刚恢复），退回到温和的 abort。
+                if let Some(h) = t.handle.take() {
+                    h.abort();
+                }
+                t.status = "paused".into();
+            }
+            // 停下来的任务没有"正在跑的线路"了，残留的区间留着会让人
+            // 以为它还在下（详情页照样会列出来）。
+            t.runs.clear();
+            t.speed = 0;
+            t.connections = 0;
+        } else if matches!(t.status.as_str(), "queued" | "paused") {
+            if let Some(h) = t.handle.take() {
+                h.abort();
+            }
             t.status = "paused".into();
+            t.runs.clear();
+            t.speed = 0;
+            t.connections = 0;
         }
-        // 停下来的任务没有"正在跑的线路"了，残留的区间留着会让人
-        // 以为它还在下（详情页照样会列出来）。
-        t.runs.clear();
-        t.speed = 0;
-        t.connections = 0;
     }
     save_tasks(gui);
     // 让出的名额给排队的任务。
@@ -417,7 +466,19 @@ pub(crate) fn pause_all(gui: &Arc<Gui>) {
     {
         let mut tasks = gui.tasks.lock().unwrap();
         for t in tasks.iter_mut() {
-            if matches!(t.status.as_str(), "downloading" | "queued") {
+            if t.status == "downloading" {
+                // 与 `pause_task` 同一条路径：置 cancel 让引擎收线存盘。
+                if let Some(c) = &t.cancel {
+                    c.store(true, Ordering::SeqCst);
+                    t.stopping = true;
+                } else if let Some(h) = t.handle.take() {
+                    h.abort();
+                    t.status = "paused".into();
+                }
+                t.runs.clear();
+                t.speed = 0;
+                t.connections = 0;
+            } else if t.status == "queued" {
                 if let Some(h) = t.handle.take() {
                     h.abort();
                 }
@@ -454,6 +515,11 @@ pub(crate) fn remove_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String>
             return Err("任务不存在".into());
         };
         let t = tasks.remove(pos);
+        // 删除是"这条我不要了"，不必等它优雅收线；但先把 cancel 置上，
+        // 万一 abort 与 worker 的 chunk 边界撞车，引擎也能自己停下来。
+        if let Some(c) = &t.cancel {
+            c.store(true, Ordering::SeqCst);
+        }
         if let Some(h) = t.handle {
             h.abort();
         }
@@ -515,6 +581,8 @@ pub(crate) fn restore_tasks(gui: &Arc<Gui>) -> usize {
                 added_unix: s.added_unix,
                 done_unix: s.done_unix,
                 handle: None,
+                cancel: None,
+                stopping: false,
             });
         }
     }
@@ -533,4 +601,168 @@ pub(crate) fn restore_tasks(gui: &Arc<Gui>) -> usize {
     // 而不是所有行都停在"排队中"等他手动点。
     pump_queue(gui);
     restored
+}
+
+/// 下载完成后按扩展名自动执行插件动作（目前只有 HLS → MP4 用它）。
+///
+/// 插件在 `[[ui.actions]]` 里写 `auto_ext = ["m3u8"]` 就是在说"这种文件
+/// 下完别问我，直接跑"。判据取自 URL 而不是文件名 —— 用户可能把输出改成
+/// 任意名字，但"它是从哪个地址下的"不会变，而且 HLS 要用 URL 才能让
+/// ffmpeg 拉到分片。
+///
+/// 只有 trusted 模式的插件才会出现在 `plugin_snapshot["actions"]` 里
+/// （`ui.collect` 的 trusted 闸），所以这里不用再判一次权限。
+fn spawn_auto_actions(
+    gui: &Arc<Gui>,
+    id: u64,
+    url: &str,
+    r: &adl_core::DownloadResult,
+) {
+    let ext = auto_ext_of(url);
+    if ext.is_empty() {
+        return;
+    }
+    let (snapshot, hooks) = {
+        let h = gui.hooks.lock().unwrap();
+        (h.ui_snapshot(&crate::load_plugin_settings()), h.clone())
+    };
+    let Some(arr) = snapshot.get("actions").and_then(|x| x.as_array()) else {
+        return;
+    };
+    // 每个插件自己的「自动转换」开关（`[[ui.settings]] key = "auto_convert"`）。
+    // 没声明这个 key 的插件保持老行为（声明了 `auto_ext` 就等于要自动跑），
+    // 声明了的必须用户亲手拨到开 —— 用户 m32176 第 3 条要的就是"默认关闭"。
+    let auto_switch: std::collections::HashMap<String, bool> = snapshot
+        .get("settings")
+        .and_then(|x| x.as_array())
+        .map(|s| {
+            s.iter()
+                .filter(|v| v.get("key").and_then(|x| x.as_str()) == Some("auto_convert"))
+                .filter_map(|v| {
+                    let p = v.get("plugin")?.as_str()?.to_string();
+                    let on = v.get("value").and_then(|x| x.as_str()) == Some("true");
+                    Some((p, on))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut jobs: Vec<(String, String, String)> = Vec::new();
+    for a in arr {
+        let ext_list = a
+            .get("auto_ext")
+            .and_then(|x| x.as_array())
+            .map(|v| {
+                v.iter()
+                    .filter_map(|s| s.as_str())
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !ext_list.iter().any(|e| e == &ext) {
+            continue;
+        }
+        let (Some(plugin), Some(action)) = (
+            a.get("plugin").and_then(|x| x.as_str()),
+            a.get("id").and_then(|x| x.as_str()),
+        ) else {
+            continue;
+        };
+        if let Some(on) = auto_switch.get(plugin) {
+            if !on {
+                continue;
+            }
+        }
+        // 🔴 自动执行只在两种情况放行（用户 m32176 第 3 条）：
+        //   ① 整机信任模式；② 用户这次开机后对这个插件点过「允许」。
+        // 两个都不是就**悄悄跳过**，连"要你授权"的弹窗都不弹 —— 弹窗出现在
+        // 用户没看着屏幕的时候（下载刚完成）等于是在替他点「允许」。
+        // 想让它自动转，就在插件页把「自动转换」打开（那边会先要一次授权）。
+        let trusted = a.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false);
+        if !trusted && !adl_plugin::hostapi::is_granted(plugin) {
+            continue;
+        }
+        let label = a
+            .get("label")
+            .and_then(|x| x.as_str())
+            .unwrap_or("自动处理")
+            .to_string();
+        jobs.push((plugin.to_string(), action.to_string(), label));
+    }
+    if jobs.is_empty() {
+        return;
+    }
+
+    let path = r.path.to_string_lossy().to_string();
+    let dir = std::path::Path::new(&path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let payload = json!({
+        "taskId": id,
+        "url": url,
+        "name": std::path::Path::new(&path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        "path": path,
+        "dir": dir,
+        "status": "completed",
+        "total": r.total,
+    });
+    let gui2 = gui.clone();
+    for (plugin, action, label) in jobs {
+        // 已经发过一条「下载完成」的通知，这里补一条"开始处理"，
+        // 否则用户看着一个几百字节的 m3u8 不知道后面还有事在做。
+        if let Ok(mut q) = gui2.pending_notices.lock() {
+            q.push((
+                notice::Level::Info,
+                format!("{label}：正在处理"),
+                "下载已完成，交给插件继续处理，可以先去干别的。".to_string(),
+            ));
+        }
+        let hooks = hooks.clone();
+        let payload = payload.clone();
+        let gui3 = gui2.clone();
+        let label2 = label.clone();
+        // 转码可能跑几分钟，必须离开下载 future（它正要写任务状态），
+        // 也不能占 tokio worker —— 插件桥自己就是阻塞的同步调用。
+        std::thread::spawn(move || {
+            let res = hooks.run_action(&plugin, &action, &payload);
+            let (level, body) = match res {
+                Some(v) => {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let msg = v
+                        .get("message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(if ok { "处理完成" } else { "处理失败" })
+                        .to_string();
+                    (
+                        if ok {
+                            notice::Level::Ok
+                        } else {
+                            notice::Level::Error
+                        },
+                        msg,
+                    )
+                }
+                None => (
+                    notice::Level::Warn,
+                    "插件动作不可用（需要信任模式）".to_string(),
+                ),
+            };
+            if let Ok(mut q) = gui3.pending_notices.lock() {
+                q.push((level, label2, body));
+            }
+        });
+    }
+}
+
+/// URL 路径上的扩展名（小写、不含点）。查不到返回空串。
+fn auto_ext_of(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let last = path.rsplit('/').next().unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
 }

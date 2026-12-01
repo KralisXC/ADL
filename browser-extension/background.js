@@ -51,7 +51,30 @@ async function setEnabled(on) {
   await chrome.storage.local.set({ enabled: v });
   await paintBadge(v);
   await applyUiOptions(v);
+  broadcastEnabled(v);
   return v;
+}
+
+// 把开关状态推给所有页面的内容脚本（媒体吸附按钮）。
+//
+// 内容脚本也会在显示按钮前主动问一次 `adl-state`（比如标签页是刚打开的），
+// 这里推的是"开关被切了"的那一刻 —— 不推的话已经开着的页面要等用户
+// 再划过一张图才会更新，观感就是"关了还冒出来 / 开了不出来"。
+//
+// 用 `catch` 吞掉单个标签页的失败：有些页面（edge://、扩展页、PDF 预览）
+// 根本注入不了内容脚本，`tabs.sendMessage` 必然 reject，那是正常的。
+function broadcastEnabled(enabled) {
+  try {
+    chrome.tabs.query({}, (tabs) => {
+      if (chrome.runtime.lastError) return;
+      for (const t of tabs) {
+        if (!t.id) continue;
+        chrome.tabs.sendMessage(t.id, { type: "adl-enabled", enabled }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+    });
+  } catch (_) {}
 }
 
 // ── 隐藏浏览器的下载界面（用户 m28671：接管够快了，但"还是会弹出浏览器的下载"）──
@@ -636,6 +659,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "setEnabled") {
       const v = await setEnabled(msg.enabled);
       sendResponse({ ok: true, enabled: v });
+      return;
+    }
+    // 内容脚本（媒体吸附）问"现在接管开着吗"。
+    //
+    // 用户 m30744 的媒体吸附是页面内浮动按钮，它不能自己读
+    // `chrome.storage.local`（content script 没有 storage 权限），所以每次
+    // 要显示按钮前都问这里一句。只回 enabled，不碰网络 —— 这个问答必须够快，
+    // 慢一点鼠标划过图片就会闪。
+    if (msg.type === "adl-state") {
+      sendResponse({ ok: true, enabled: await getEnabled() });
+      return;
+    }
+    // 内容脚本点了「↓ ADL」：把这张图 / 这段视频交给 ADL。
+    //
+    // `confirm` 沿用桌面端的策略（由 deliver 内部读 cfg 决定），所以这条路
+    // 和浏览器原生下载接管完全一致：会弹「新建下载」预填，不会静默开跑。
+    if (msg.type === "adl-deliver") {
+      const ok = await deliver(msg.url, { referer: msg.referer, out: baseName(msg.url) });
+      sendResponse({ ok });
       return;
     }
     if (msg.type === "downloadCurrent") {

@@ -28,6 +28,12 @@ pub struct Candidate {
 /// 下载计划（`onPlan` 的产物）。
 #[derive(Debug, Clone)]
 pub struct DownloadPlan {
+    /// 这个计划是给哪个地址下的。
+    ///
+    /// `onPlan` 本身只有 `&mut plan` 一个参数，拿不到 URL；而"按站点调并发"
+    /// 这类策略（原先靠 `onResolve` 里偷偷记住 host 再跨 hook 用）必须知道
+    /// 主机名。把 URL 随 plan 一起传，插件就不用再维护跨 hook 的隐藏状态了。
+    pub url: String,
     pub total: u64,
     pub segments: SegmentTable,
     pub concurrency: usize,
@@ -90,6 +96,12 @@ pub struct Completed {
     pub path: std::path::PathBuf,
     pub total: u64,
     pub sha256: Option<String>,
+    /// 这个文件是从哪个地址下的。
+    ///
+    /// 插件要据此判断"这东西其实是个 HLS 播放列表"——`.m3u8` 落到本地只有
+    /// 几百字节清单，真正的视频在服务器的分片里，得拿 URL 让 ffmpeg 自己拉。
+    /// 光看 `path` 看不出它来自哪儿（用户可能改成任意文件名）。
+    pub url: String,
 }
 
 /// 插件 hook 接口。
@@ -184,6 +196,7 @@ mod tests {
                 path: std::path::PathBuf::from("x"),
                 total: 1,
                 sha256: None,
+                url: String::new(),
             })
             .is_ok());
     }

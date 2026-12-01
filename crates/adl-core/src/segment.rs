@@ -112,6 +112,14 @@ impl SegmentTable {
     }
 
     /// M2：按 `n` 切分。最后一段吃掉余数（`split_segments` 保证不丢字节）。
+    ///
+    /// ⚠️ 切出来的段边界**不对齐** `piece_length`。而续传是从 1 MiB 位图
+    /// （`from_bitfield`）恢复的，那边一定是 piece 对齐的 —— 两套几何混用
+    /// 会让 `to_bitfield` 把段尾那片里没下的字节也标成已完成，续传跳过它，
+    /// 文件里就留下一个空洞（用户 m31707 报的"某个节点损坏"）。
+    ///
+    /// 所以引擎**不要用这个**建初始分片表，用 [`SegmentTable::split_pieces`]。
+    /// 这个函数保留给单测和"不需要续传"的场景。
     pub fn split(total: u64, n: usize) -> Self {
         let segs = crate::path::split_segments(total, n)
             .into_iter()
@@ -121,6 +129,19 @@ impl SegmentTable {
             segments: segs,
             total,
         }
+    }
+
+    /// 按 `piece_length` 切分：每片恰好一片，边界与续传位图**严格一致**。
+    ///
+    /// 为什么必须这样：控制文件存的是 1 MiB 粒度的位图，续传走
+    /// `from_bitfield` 恢复出来的表天生 piece 对齐。初始表若用别的几何，
+    /// 第一次存盘 (`to_bitfield`) 就会把没下到的尾部字节标成已完成。
+    /// 并发数怎么变（`chunk_pieces`）、暂停几次，都不影响这里 ——
+    /// 分片边界只由 `piece_length` 决定。
+    pub fn split_pieces(total: u64, piece_length: u64) -> Self {
+        // `from_bitfield` + 空位图 == 全 Missing 的 piece 对齐表，
+        // 复用它保证"初始表"与"续传表"是同一份几何，不可能漂移。
+        Self::from_bitfield(total, piece_length, &[])
     }
 
     /// 已完成字节数。
@@ -400,23 +421,54 @@ impl SegmentTable {
     ///
     /// 只有 `Done` 的分片才置位；`written` 部分不算完成 —— 续传时重下整片，
     /// 这与 DESIGN.md §3.4 的"已写字节留文件但整片重下"一致。
+    ///
+    /// 🔴 判据是**整片被 Done 段完全覆盖**，不是"段和这一片有交集"。
+    /// 早先写成 `first..=last` 取交集，段尾没下完的那一片也会被置位 ——
+    /// 续传直接跳过它，文件里就是永久空洞（用户 m31707）。
+    /// 宁可少标（多下一次）也不能多标（数据缺失且永远发现不了）。
     pub fn to_bitfield(&self, piece_length: u64) -> Vec<u8> {
         if piece_length == 0 || self.total == 0 {
             return Vec::new();
         }
         let pieces = self.total.div_ceil(piece_length) as usize;
         let mut bits = vec![0u8; pieces.div_ceil(8)];
-        for seg in &self.segments {
-            if !seg.state.is_done() {
-                continue;
+        // 段是连续的，用一个游标扫过已完成的段，避免每片都从头找。
+        let mut cursor_seg = 0usize;
+        for p in 0..pieces {
+            let piece_start = p as u64 * piece_length;
+            // 上一片之后的段不可能再覆盖到这一片
+            while cursor_seg < self.segments.len()
+                && self.segments[cursor_seg].end < piece_start
+            {
+                cursor_seg += 1;
             }
-            let first = (seg.start / piece_length) as usize;
-            let last = (seg.end / piece_length) as usize;
-            for p in first..=last {
+            if self.piece_fully_done(piece_start, piece_length, cursor_seg) {
                 bits[p / 8] |= 1 << (p % 8);
             }
         }
         bits
+    }
+
+    /// 这一片是否被已完成的段**逐字节**盖满。
+    fn piece_fully_done(&self, piece_start: u64, piece_length: u64, from_seg: usize) -> bool {
+        let piece_end = (piece_start + piece_length - 1).min(self.total - 1);
+        let mut cursor = piece_start;
+        let mut i = from_seg;
+        while cursor <= piece_end {
+            let Some(seg) = self.segments.get(i) else {
+                return false;
+            };
+            if !seg.state.is_done() || seg.start > cursor {
+                return false;
+            }
+            if seg.end < cursor {
+                i += 1;
+                continue;
+            }
+            cursor = seg.end + 1;
+            i += 1;
+        }
+        true
     }
 
     /// 从位图恢复分片表（续传）。

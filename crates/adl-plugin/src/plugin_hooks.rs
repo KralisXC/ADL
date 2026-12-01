@@ -84,10 +84,15 @@ impl PluginHooks {
         serde_json::from_str::<Value>(&s).ok()
     }
 
-    /// 调插件 `onAction(action, payload)`（仅 trusted）。
+    /// 调插件 `onAction(action, payload)`。
+    ///
+    /// 以前这里是硬闸（safe 模式直接 `None`）；现在改成「信任模式 **或** 用户
+    /// 点过「允许」」—— 用户 m32088 要的就是不必把整机切到信任模式，只在真的
+    /// 要跑插件动作时确认一次。真正危险的能力（exec / 写盘）在宿主层还有第二
+    /// 道闸（`HostCtx::allowed`），这里放行只是"让动作有机会跑起来"。
     pub fn run_action(&self, plugin: &str, action: &str, payload: &Value) -> Option<Value> {
         let p = self.find(plugin)?;
-        if !p.mode.trusted() {
+        if !self.may_run(p) {
             return None;
         }
         let body = json!({ "action": action, "payload": payload }).to_string();
@@ -95,15 +100,25 @@ impl PluginHooks {
         serde_json::from_str::<Value>(&s).ok()
     }
 
-    /// 调插件 `onCommand(command)`（仅 trusted）。
+    /// 调插件 `onCommand(command)`（同 `run_action` 的放行口径）。
     pub fn run_command(&self, plugin: &str, command: &str) -> Option<Value> {
         let p = self.find(plugin)?;
-        if !p.mode.trusted() {
+        if !self.may_run(p) {
             return None;
         }
         let body = json!({ "command": command }).to_string();
         let s = self.sync_call(p, "onCommand", &body)?;
         serde_json::from_str::<Value>(&s).ok()
+    }
+
+    /// 这个插件的动作能不能跑：整机信任模式，或用户对它放过一次。
+    pub fn may_run(&self, p: &LoadedPlugin) -> bool {
+        p.mode.trusted() || crate::hostapi::is_granted(&p.id)
+    }
+
+    /// 某个插件现在算不算「已放行」（界面据此决定弹不弹确认框）。
+    pub fn is_granted(&self, plugin: &str) -> bool {
+        crate::hostapi::is_granted(plugin)
     }
 
     /// 是否有任何插件声明了 UI。

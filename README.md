@@ -429,6 +429,13 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ 插件市场下载/校验/安装三阶段进度条（`.desired_height(8.0)` 圆角条 + 阶段文案），并**复用自动更新那套 GitHub 镜像**：直连 29 MB 的插件包只有 ~12 KB/s，走 `gh-proxy.com` 约 2.5 MB/s（`sha256` 来自已签名的 `index.json`，镜像改字节也改不了哈希）
 - ✅ 自动更新下载/校验进度条（`DlMsg::Progress/Verifying`，256 KB 限流上报 + 未知总长时画不确定态）
 - ✅ **ADL 没开时用 native messaging 拉起，不再弹「此站点正在尝试打开 ADL 下载器」**：`adl-gui.exe` 兼任原生宿主（`com.kralisxc.adl`，4 字节小端长度 + JSON 帧），扩展 `connectNative` 发 `{"cmd":"launch"}`；`adl://` 协议降级为兜底
+- ✅ **暂停是「收线」不是 `abort()`**：`DownloadOptions::cancel` 通知引擎给每条线路发停止信号、等它们退到 chunk 边界、把位图落盘后才返回 `Cancelled`。暂停期间界面显示「正在暂停」，改并发数后点继续从断点接着下（GUI 实测 4→16 连接，成品 sha256 与源文件一致）
+- ✅ 分片几何不再漂：初始建表与续传位图走同一条 `split_pieces` 路径，位图只给「整片被逐字节覆盖」的片置位（宁可少标一片多下一次，也不能多标留下空洞）
+- ✅ **终端 `resume <id>` 原地续传**：走 `queue_fn::resume_task`，同 id 复用、`dir`/`out_name` 不丢（以前会拿 URL 重新 `add_task`，在默认下载目录另下一份，原任务永远停在暂停）
+- ✅ **内置插件全部 Rust 原生**（新 crate `adl-builtin`，只依赖 `adl-core`）：自动并发 / 拦截 HTML 错误页 / 伪装 UA / 完成通知。程序目录的 `plugins\` 只放用户自己装的插件
+- ✅ **单次授权**：插件动作需要 `exec`/`fs` 时弹框确认，允许一次对本次运行有效（重启再问），不必整机切信任模式；插件页在安全模式下也能看到这些按钮和设置项
+- ✅ **m3u8 任务行一个「转 MP4」按钮**：把 playlist URL 交给 ffmpeg 自己拉分片并封装，不用再翻「⋯」菜单；插件设置里有「下载完成后自动转」开关，**默认关**
+- ✅ **界面缩放**：设置页 8 档（跟随系统 / 75%–200%），倍率叠加在系统缩放之上；最小窗口 1000×640（原来 760×520 会把任务页右侧按钮裁掉）
 - ⛔ **剪贴板监听不做**（自动嗅探剪贴板里复制的 URL 太吵；Ctrl+V 粘贴一直在）
 
 设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。

@@ -1,0 +1,9 @@
+[package]
+name = "adl-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+adl-core = { path = "../adl-core" }
+serde_json = { workspace = true }
