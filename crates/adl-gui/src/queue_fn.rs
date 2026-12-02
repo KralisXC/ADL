@@ -728,6 +728,7 @@ fn spawn_auto_actions(
         // 也不能占 tokio worker —— 插件桥自己就是阻塞的同步调用。
         std::thread::spawn(move || {
             let res = hooks.run_action(&plugin, &action, &payload);
+            adl_plugin::hostapi::clear_progress(&plugin);
             let (level, body) = match res {
                 Some(v) => {
                     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);

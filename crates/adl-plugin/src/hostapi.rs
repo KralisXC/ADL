@@ -78,6 +78,56 @@ fn emit_notify(plugin: &str, title: &str, body: &str) -> bool {
     }
 }
 
+/// 外部程序的运行进度出口：`(插件 id, 标题, 0..1 的完成度或负数表示未知, 说明文字)`。
+///
+/// 为什么需要它：`exec` 是同步阻塞的，ffmpeg 转一个 3.8 MB 的片子要几秒、转
+/// 一个 1 GB 的要十几分钟。没有进度的话用户只看到"正在处理"一条消息，既不知道
+/// 是在转还是卡死了，也不知道转了多少（用户 m34152 第 2 条）。
+///
+/// 实现上不碰插件的同步模型：宿主在自己的线程里逐行读子进程输出，把
+/// `-progress` 写出的 `out_time_us=` 换算成比例，直接推给界面。
+pub type ProgressSink = Arc<dyn Fn(&str, &str, f32, &str) + Send + Sync>;
+
+static PROGRESS_SINK: OnceLock<Mutex<Option<ProgressSink>>> = OnceLock::new();
+
+/// 注册外部程序进度出口（传 `None` 取消）。后注册的覆盖先注册的。
+pub fn set_progress_sink(sink: Option<ProgressSink>) {
+    let slot = PROGRESS_SINK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = sink;
+    }
+}
+
+fn emit_progress(plugin: &str, title: &str, frac: f32, detail: &str) {
+    let Some(slot) = PROGRESS_SINK.get() else {
+        return;
+    };
+    let Ok(g) = slot.lock() else {
+        return;
+    };
+    if let Some(f) = g.as_ref() {
+        f(plugin, title, frac, detail);
+    }
+}
+
+/// 「这个插件的任务结束了」：让界面把它的进度条目清掉。
+///
+/// 不靠超时是因为成功的转码会停在 100%，超时前那几秒用户会看到一条
+/// "100% 但什么都不发生"的条；显式清掉才能让它和结果通知同步消失。
+pub fn clear_progress(plugin: &str) {
+    let Some(slot) = PROGRESS_SINK.get() else {
+        return;
+    };
+    let Ok(g) = slot.lock() else {
+        return;
+    };
+    if let Some(f) = g.as_ref() {
+        // 用 `frac = f32::NAN` 当"请删除这一条"的哨兵：真实的进度永远不会是
+        // NaN，调用方（GUI）看到它就 remove 而不是 insert。
+        f(plugin, "", f32::NAN, "");
+    }
+}
+
 /// 运行模式。`safe` 只允许 Observe/Guard 类能力；`trusted` 额外允许网络/文件/设置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -323,7 +373,15 @@ impl HostCtx {
                     .and_then(Value::as_u64)
                     .unwrap_or(120_000)
                     .clamp(1_000, 3_600_000);
-                match run_process(program, &args, cwd, timeout_ms) {
+                // 可选进度：插件传 `progress: { title, totalMs }`。总时长拿不到
+                // 时传 0 也有用 —— 宿主会推"已处理第几秒"，界面画不确定态，
+                // 总比什么都不显示强（HLS 拉流时 ffprobe 常常给不出时长）。
+                let progress = p.get("progress").and_then(|v| {
+                    let title = v.get("title")?.as_str()?.to_string();
+                    let total_ms = v.get("totalMs").and_then(Value::as_u64).unwrap_or(0);
+                    Some((title, total_ms))
+                });
+                match run_process(program, &args, cwd, timeout_ms, &self.plugin_id, progress) {
                     Ok(v) => v.to_string(),
                     Err(e) => json!({ "ok": false, "error": e }).to_string(),
                 }
@@ -449,12 +507,24 @@ fn http_request_blocking(
     })
 }
 
-/// 跑一个外部程序，带超时。
+/// 跑一个外部程序，带超时；可选地把执行进度推给界面。
 ///
 /// 用 `std::process` + 轮询而不是 tokio 的 `Command`：这个函数是在插件的 OS
 /// 线程里被同步调用的（`invoke_sync` 那条路），那里没有 async 运行时可用。
 /// 超时就 `kill` 并等到子进程真的退掉 —— 否则会留下孤儿子进程继续占着文件。
-fn run_process(program: &str, args: &[String], cwd: &str, timeout_ms: u64) -> Result<Value, String> {
+///
+/// `progress` 非空时（`(标注, 总时长毫秒)`），会逐行解析 stdout 里
+/// `out_time_us=<微秒>` 这种 `-progress pipe:1` 的输出，换算成 0..1 推给界面。
+/// ffmpeg 只有在我们主动加了 `-progress pipe:1` 时才这么写（插件侧负责加），
+/// 所以普通程序传 `None`，行为与以前完全一致。
+fn run_process(
+    program: &str,
+    args: &[String],
+    cwd: &str,
+    timeout_ms: u64,
+    plugin: &str,
+    progress: Option<(String, u64)>,
+) -> Result<Value, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -479,12 +549,69 @@ fn run_process(program: &str, args: &[String], cwd: &str, timeout_ms: u64) -> Re
         .map_err(|e| format!("无法启动 {program}: {e}"))?;
 
     // 两个管道都得读，否则子进程写满管道缓冲就卡住了。
+    //
+    // stdout 这一路顺手当进度通道：ffmpeg 加 `-progress pipe:1` 之后会不断
+    // 往 stdout 打 `key=value`，其中 `out_time_us=` 是"已处理到第几微秒"，
+    // 除以总时长就是完成度。读线程边读边推，主线程仍旧只负责等退出，
+    // 两条路互不阻塞（少读一路会把子进程卡死，这是原来的注释就强调过的）。
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
+    let prog_meta = progress.clone();
+    let plugin_id = plugin.to_string();
     let out_h = out_pipe.take().map(|mut p| {
         std::thread::spawn(move || {
             let mut v = Vec::new();
-            let _ = p.read_to_end(&mut v);
+            if prog_meta.is_none() {
+                let _ = p.read_to_end(&mut v);
+                return v;
+            }
+            let (title, total_ms) = prog_meta.unwrap();
+            let mut reader = std::io::BufReader::new(p);
+            let mut line = String::new();
+            let mut last_frac = -1.0f32;
+            let mut last_sec = u64::MAX;
+            loop {
+                line.clear();
+                match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                v.extend_from_slice(line.as_bytes());
+                let t = line.trim();
+                if let Some(us) = t.strip_prefix("out_time_us=") {
+                    let Ok(us) = us.trim().parse::<u64>() else {
+                        continue;
+                    };
+                    if total_ms == 0 {
+                        // 不知道总时长（不少 HLS 流拿不到）：只报"已经处理到
+                        // 第几秒"，界面画不确定态的滚动条。按整秒节流。
+                        let sec = us / 1_000_000;
+                        if sec == last_sec {
+                            continue;
+                        }
+                        last_sec = sec;
+                        emit_progress(
+                            &plugin_id,
+                            &title,
+                            -1.0,
+                            &format!("已处理 {}:{:02}", sec / 60, sec % 60),
+                        );
+                        continue;
+                    }
+                    let total_us = total_ms.saturating_mul(1000).max(1);
+                    let mut frac = (us as f32 / total_us as f32).clamp(0.0, 1.0);
+                    // 只推变化超过 0.5% 的，不然几千行刷爆界面。
+                    if frac - last_frac < 0.005 && frac < 1.0 {
+                        continue;
+                    }
+                    last_frac = frac;
+                    if frac >= 1.0 {
+                        frac = 1.0;
+                    }
+                    emit_progress(&plugin_id, &title, frac, "");
+                }
+            }
             v
         })
     });

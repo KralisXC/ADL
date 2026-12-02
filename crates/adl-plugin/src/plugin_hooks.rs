@@ -66,6 +66,19 @@ impl PluginHooks {
         }
     }
 
+    /// 用户点出来的动作（转码/命令/插件页）专用的同步调用。
+    ///
+    /// 用 `action_timeout_ms` 而不是下载管线的 `timeout_ms`：转一段十分钟的
+    /// 视频要几分钟，拿 5 秒去卡它只会报一个假的「没有返回结果」，让人以为
+    /// 插件挂了（用户 m34428）。
+    fn sync_call_action(&self, p: &LoadedPlugin, hook: &str, payload: &str) -> Option<String> {
+        let budget = p.manifest.limits.action_timeout_ms;
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => tokio::task::block_in_place(|| p.invoke_sync_with(hook, payload, budget)),
+            Err(_) => p.invoke_sync_with(hook, payload, budget),
+        }
+    }
+
     /// 汇总所有插件的 UI 声明（页面/按钮/设置/命令/替换内置页）。
     pub fn ui_snapshot(&self, values: &crate::ui::SettingsValues) -> Value {
         let trusted = self.plugins.iter().any(|p| p.mode.trusted());
@@ -80,7 +93,7 @@ impl PluginHooks {
     pub fn render(&self, plugin: &str, page: &str, ctx: &Value) -> Option<Value> {
         let p = self.find(plugin)?;
         let payload = json!({ "page": page, "ctx": ctx }).to_string();
-        let s = self.sync_call(p, "onUiRender", &payload)?;
+        let s = self.sync_call_action(p, "onUiRender", &payload)?;
         serde_json::from_str::<Value>(&s).ok()
     }
 
@@ -96,7 +109,7 @@ impl PluginHooks {
             return None;
         }
         let body = json!({ "action": action, "payload": payload }).to_string();
-        let s = self.sync_call(p, "onAction", &body)?;
+        let s = self.sync_call_action(p, "onAction", &body)?;
         serde_json::from_str::<Value>(&s).ok()
     }
 
@@ -107,7 +120,7 @@ impl PluginHooks {
             return None;
         }
         let body = json!({ "command": command }).to_string();
-        let s = self.sync_call(p, "onCommand", &body)?;
+        let s = self.sync_call_action(p, "onCommand", &body)?;
         serde_json::from_str::<Value>(&s).ok()
     }
 

@@ -4263,7 +4263,84 @@ GUI 侧：`GrantThen::{Action, TaskAction, Command}` + `GrantAsk{plugin,name,why
 搜索框(220) + 筛选(96) + 排序(104) + 条数 + 全选/反选 + 右侧全部暂停/继续，
 760 宽时右边两个按钮会被裁掉一半（用户 m32072 的截图就是）。
 
-### 13.40 待续
+### 13.40 插件动作：进度条、超时、命名、不重复通知
+
+用户 m34152：「转换我觉得可以加进度条，不然用户不知道转换多少了，还是有没有转换的」。
+用户 m34428：「名字都叫 index.mp4 是不是有点问题？而且中间会出现插件动作没有返回结果…
+这个提醒是否会误会？」。用户 m34590：「这两个信息是不是重复了？可以删一个」。
+
+#### 13.40.1 进度条：三条链路各管一段
+
+1. **插件**：ffmpeg 参数后追加 `-progress pipe:1 -nostats -loglevel error`，
+   `adl.exec` 带 `progress: { title, totalMs }`。`-nostats` 是必须的 —— 不关的话
+   ffmpeg 会同时往 stderr 打一份统计，两边抢带宽反而让 `out_time_us=` 读不及时；
+   `-loglevel error` 是为了不让常规日志把 stdout 淹掉。
+2. **宿主**（`crates/adl-plugin/src/hostapi.rs`）：`run_process` 多两个参数
+   `(plugin, Option<(标注, 总时长毫秒)>)`，stdout 读线程改成 `BufReader::read_line`
+   逐行找 `out_time_us=`，`frac = us / (total_ms * 1000)`，**变化 <0.5% 不推**
+   （7 秒的转码会推出上百次，界面每帧重绘没必要）。拿不到总时长（HLS 的
+   `format=duration` 常常是 `N/A`）就推 `frac = -1.0` + `detail = "已处理 M:SS"`。
+3. **界面**（`crates/adl-gui/src/main.rs`）：`Gui.job_progress:
+   Mutex<BTreeMap<String, (f32, String, Instant)>>`，键 `"{plugin}\u{1}{title}"`，
+   `draw_job_progress` 画在任务页工具条下方，8 秒 TTL 兜底。
+   🔴 **清除用 `f32::NAN` 当哨兵**，不用超时：成功时进度停在 100%，
+   用户会以为"卡在最后一秒"；动作结束就 `clear_progress(plugin)` 一条都不留。
+
+🔴 总时长靠 `ffprobe -show_entries format=duration` 另起一个进程问。
+值得多起一个进程的理由：ffmpeg 的 `-progress` 只给"处理到第几微秒"，不给总长。
+
+#### 13.40.2 超时：动作和管线 hook 不能用同一个预算
+
+`Limits` 新增 `action_timeout_ms`（默认 **30 分钟**），与 `timeout_ms`（默认 3 秒）分开。
+`onAction` / `onCommand` / `onUiRender` 走 `action_timeout_ms`，其余 hook 仍走 `timeout_ms`。
+判定在 `crates/adl-plugin/src/runtime.rs::is_action_hook`。
+
+🔴 为什么必须分：之前 `invoke_sync` 拿 `self.timeout_ms` 去等 `onAction`，而
+media-converter 的 `plugin.toml` 写的是 `timeout_ms = 5000`。转一个 10 秒的 HLS
+要 7.3 秒 → 5 秒时 GUI 侧 `recv_timeout` 先返回 `None` → 界面弹出
+「插件动作没有返回结果」；几秒后插件的 `adl.notify` 又到了，于是"报告失败，
+结果又来了"（用户 m34428 就是这么被误会的）。
+现在只有真卡住（插件线程没了或超过 30 分钟）才报，文案也改成
+「插件没有应答（可能卡住了，或者已经崩溃），这个动作的结果不确定」。
+
+#### 13.40.3 命名：HLS 输出优先用任务名
+
+🔴 根因：HLS 分支原来用 `stemFromUrl(input)`，而 `input` 是 **URL**。
+`https://…/720p-10s/index.m3u8` 的末段就叫 `index` → 输出 `index.mp4`。
+用户下两个不同的 HLS 流，两份都想叫 `index.mp4`（m34428）。
+
+`outputStem(input, shownName)`：**优先 `payload.name`**（任务自己的文件名，
+用户在「新建下载」里填的 `out`），没有才退回 URL 末段。
+`payload.name` 由 `crates/adl-gui/src/queue_fn.rs` 的 `spawn_auto_actions` 和
+`crates/adl-gui/src/main.rs::do_run_task_action` 从 `Task` 带进来。
+
+还有第二种"三个文件"：用户把任务名起成 `loremfile-720p.mp4`，
+下载本体就写出一个 258 B 的同名文件（其实是 m3u8 文本），转换时
+`adl.fs.exists(out)` 为真 → 加时间戳变成 `loremfile-720p-1796176569928.mp4`。
+修法：`convert(kind, input, outDir, shownName, ownPath)` 多收 `payload.path`，
+目标名与 `ownPath` **同一个文件**（`samePath` 归一化大小写与斜杠）时直接覆盖 ——
+那份本来就是几行文本，不是用户的成果。
+
+#### 13.40.4 不重复通知
+
+插件成功时原来既 `adl.notify("媒体转换", …)` 又 `return {ok, message}`，
+宿主拿到结果再推一条「插件名 · 任务名 / 结果」→ 消息中心并排两条一样的（m34590）。
+保留宿主那条（它带插件名和任务名，能定位到是哪次下载），
+**插件侧不再自己 notify**。
+
+#### 13.40.5 不重复转换
+
+`main.js` 里 `const DONE = {}` 记 `输入 -> 输出`。同一次运行内同一输入再转，
+且目标文件还在 → 直接返回「已经转好了，没有重复转换」。
+`auto_convert` 开着时用户又手点「转 MP4」正是这个场景（m34152 的两份 mp4）。
+🔴 刻意**不**用"目标文件在不在"当判据：用户可能想重转上次转坏的；
+只拦"同一次运行内转两遍"，重启 ADL 即清空。
+
+实测（loremfile 10 秒 HLS，`out = loremfile-720p.mp4`）：
+第一次转 → `E:\ADL\probe\hlsdl\loremfile-720p.mp4` 3,997,313 B；
+第二次点 → 消息「已经转好了，没有重复转换：…」，目录里始终只有 1 个 mp4。
+
+### 13.41 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

@@ -120,6 +120,13 @@ pub(crate) struct Gui {
     /// 占用时可能顺延到 17801…，所以界面必须显示**真实端口**而不是配置里
     /// 那个首选值，否则用户按界面上的数字去连会连不上。
     pub(crate) api_port: AtomicU64,
+    /// 插件正在跑的外部程序进度（转码/转封装这类几秒钟到十几分钟的事）。
+    ///
+    /// 键是"插件 id + 标题"，值是 `(0..1, 说明, 最后一次更新时间)`。放在
+    /// `Gui` 上而不是 `App` 里：插件跑在各自的 OS 线程上，那会儿拿不到 `App`，
+    /// 只能往共享状态里塞，界面每帧取走画（用户 m34152 第 2 条：转码要有
+    /// 进度条，不然不知道转了多少、还是卡住了）。
+    pub(crate) job_progress: Mutex<std::collections::BTreeMap<String, (f32, String, Instant)>>,
 }
 
 /// 一条"交给新建下载弹窗预填"的请求。
@@ -586,6 +593,13 @@ const STATUS_FADE: f32 = 0.45;
 /// 比状态条短：toast 盖在内容上，挡久了烦；重要的事都进「消息」页了。
 const TOAST_SECS: f32 = 4.0;
 const TOAST_FADE: f32 = 0.35;
+
+/// 外部程序（转码）进度条目多久没更新就丢掉。
+///
+/// ffmpeg 每处理一小段就写一行 `out_time_us=`，正常转码期间不会超过几秒；
+/// 8 秒没动静基本就是插件线程被杀、ffmpeg 崩了、或者用户直接关了窗口。
+/// 不清理的话那条进度会永远停在最后一次的百分比上，比不显示更糟。
+const JOB_PROGRESS_TTL: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// 托盘图标的固定身份。
 ///
@@ -1238,7 +1252,7 @@ impl App {
                 self.set_status(msg, false);
                 self.reload_plugin_view();
             }
-            None => self.set_status("插件动作没有返回结果，看看消息中心", true),
+            None => self.set_status("插件没有应答，可能还在跑或在后台出错了，看看消息中心", true),
         }
     }
 
@@ -1322,6 +1336,9 @@ impl App {
         self.set_status(format!("已交给插件处理：{name}"), false);
         std::thread::spawn(move || {
             let res = hooks.run_action(&plugin, &action, &payload);
+            // 动作结束（无论成败）都清掉这个插件的进度条：成功时它会停在
+            // 100%，失败时停在半路，两种都不该继续挂在那里当"还在转"。
+            adl_plugin::hostapi::clear_progress(&plugin);
             let (level, title, body) = match res {
                 Some(v) => {
                     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -1340,7 +1357,11 @@ impl App {
                 None => (
                     crate::notice::Level::Warn,
                     format!("{plugin} · {name}"),
-                    "插件动作没有返回结果，看看消息中心".to_string(),
+                    // 走到这里只有两种可能：插件线程已经没了，或者动作真跑过了
+                    // `action_timeout_ms` 还在挂。以前 3 秒预算时它天天误报，
+                    // 用户会以为插件坏了（m34428）。
+                    "插件没有应答（可能卡住了，或者已经崩溃），这个动作的结果不确定。"
+                        .to_string(),
                 ),
             };
             if let Ok(mut q) = gui.pending_notices.lock() {
@@ -2128,6 +2149,98 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// 画插件跑外部程序（转码）的进度条。
+    ///
+    /// 数据来自 `Gui::job_progress`，由 `adl_plugin::hostapi` 的进度出口往里塞：
+    /// 宿主读 ffmpeg `-progress pipe:1` 的 stdout，把 `out_time_us` 换算成比例。
+    /// 键是 `插件id \x01 标题`，所以同一个插件同时转两个文件也能各占一行。
+    ///
+    /// 超时清理：`JOB_PROGRESS_TTL` 内没再更新就丢掉 —— 插件线程被杀、ffmpeg
+    /// 崩掉的时候没人来删，不清理的话进度条会永远停在 63% 骗人。
+    fn draw_job_progress(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        let items: Vec<(String, f32, String)> = {
+            let mut m = self.gui.job_progress.lock().unwrap();
+            m.retain(|_, (_, _, at)| now.duration_since(*at) < JOB_PROGRESS_TTL);
+            m.iter()
+                .map(|(k, (frac, detail, _))| {
+                    // 键里第一段是插件 id，第二段是标题；界面上显示标题就够，
+                    // 除非标题本来就是空的（插件没传）才退回 id。
+                    let (pid, title) = k.split_once('\u{1}').unwrap_or((k.as_str(), ""));
+                    let label = if title.trim().is_empty() {
+                        pid.to_string()
+                    } else {
+                        title.to_string()
+                    };
+                    (label, *frac, detail.clone())
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            return;
+        }
+        let p = pal();
+        ui.add_space(6.0);
+        for (label, frac, detail) in items {
+            egui::Frame::new()
+                .fill(p.accent_soft)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let known = frac >= 0.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&label)
+                                .size(12.5)
+                                .color(ink()),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                // 总时长拿不到（HLS 拉流常见）时不能假装有百分比，
+                                // 只显示"处理中"—— 编一个数字比不显示更糟。
+                                let right = if known {
+                                    format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0)
+                                } else {
+                                    "处理中".to_string()
+                                };
+                                ui.label(egui::RichText::new(right).small().color(muted()));
+                                if !detail.trim().is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(&detail).small().color(muted()),
+                                    );
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(2.0);
+                    if known {
+                        ui.add(
+                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                .desired_width(ui.available_width())
+                                .desired_height(6.0)
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .fill(p.accent),
+                        );
+                    } else {
+                        // 不确定态：一条 6px 高的浅色轨道，不填。egui 的
+                        // ProgressBar 没有 spinner 模式，画个空轨道比画
+                        // 一个永远 0% 的实心条诚实。
+                        ui.add(
+                            egui::ProgressBar::new(0.0)
+                                .desired_width(ui.available_width())
+                                .desired_height(6.0)
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .fill(p.accent),
+                        );
+                    }
+                });
+            ui.add_space(6.0);
+        }
+    }
+
     /// 清掉已经结束一段时间的任务（只清列表，不碰文件）。
     ///
     /// 用户 m25147：「这个 #N 的 id 可以就是下载了东西之后一定时间清理这个
@@ -3002,6 +3115,15 @@ impl App {
                 }
             });
         }
+
+        // 插件正在跑的外部程序（转码）进度条。
+        //
+        // 用户在任务上点了「转 MP4」之后，ffmpeg 可能跑十几分钟，以前界面
+        // 上只有一条"正在处理"的消息，看不出是在转还是卡死了（用户 m34152
+        // 第 2 条）。这里把 `job_progress` 里的条目画成一行：插件名 + 细进度条
+        // + 百分比；超过 `JOB_PROGRESS_TTL` 没更新的自动清掉（插件崩了/被杀的
+        // 时候没人来删，不清理会一直挂在那里骗人）。
+        self.draw_job_progress(ui);
 
         let mut tasks = snapshot(&self.gui);
 
@@ -6991,6 +7113,7 @@ fn main() -> eframe::Result {
         pending_notices: Mutex::new(Vec::new()),
         pending_prefill: Mutex::new(Vec::new()),
         api_port: AtomicU64::new(0),
+        job_progress: Mutex::new(std::collections::BTreeMap::new()),
     });
 
     // 插件线程调 `adl.notify()` 时往 pending_notices 里塞，界面每帧取走。
@@ -7030,6 +7153,30 @@ fn main() -> eframe::Result {
         let cfg_now = gui.cfg.lock().unwrap().clone();
         let rebuilt = build_hooks(&cfg_now);
         *gui.hooks.lock().unwrap() = rebuilt;
+    }
+
+    // 插件跑外部程序（目前只有媒体转换的 ffmpeg）时的进度出口。
+    //
+    // 和上面两个 sink 一样是进程级：插件在自己的 OS 线程里同步 `exec`，
+    // 宿主边读 stdout 边把比例推过来，这里只负责记进 `job_progress`，
+    // 界面每帧取走画在任务页顶部（用户 m34152 第 2 条）。
+    {
+        let g = gui.clone();
+        adl_plugin::hostapi::set_progress_sink(Some(std::sync::Arc::new(
+            move |plugin: &str, title: &str, frac: f32, detail: &str| {
+                let key = format!("{plugin}\u{1}{title}");
+                if let Ok(mut m) = g.job_progress.lock() {
+                    // `f32::NAN` 是"删掉这个插件的条目"的哨兵（见
+                    // `hostapi::clear_progress`）：动作结束时插件线程会调它，
+                    // 免得进度条停在 100% 和结果通知各说各话。
+                    if frac.is_nan() {
+                        m.retain(|k, _| !k.starts_with(&format!("{plugin}\u{1}")));
+                        return;
+                    }
+                    m.insert(key, (frac.clamp(0.0, 1.0), detail.to_string(), Instant::now()));
+                }
+            },
+        )));
     }
 
     // 浏览器接管用的本地 API（与 UI 同进程共享状态）

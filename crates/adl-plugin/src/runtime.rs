@@ -45,11 +45,22 @@ globalThis.adl = {
   },
   // 执行外部程序（需要 manifest 的 `exec = true` 且 trusted 模式）。
   // 返回 {ok, code, timedOut, stdout, stderr} —— 失败也返回 ok:false 而不是抛。
+  //
+  // 传 `progress: { title, totalMs }` 时，宿主会边跑边把完成度推给界面
+  // （ffmpeg 那条路：插件自己加 `-progress pipe:1 -nostats`，宿主从 stdout
+  // 的 `out_time_us=` 换算）。`totalMs` 拿不到就传 0 —— 界面退化成"处理中
+  // + 已处理 M:SS"，仍然比什么都不显示强。
   exec: (opts) => {
     opts = opts || {};
     var payload = { program: String(opts.program || ""), args: (opts.args || []).map(String) };
     if (opts.cwd) payload.cwd = String(opts.cwd);
     if (opts.timeoutMs) payload.timeoutMs = opts.timeoutMs | 0;
+    if (opts.progress) {
+      payload.progress = {
+        title: String(opts.progress.title || ""),
+        totalMs: (opts.progress.totalMs | 0) || 0,
+      };
+    }
     try {
       var r = JSON.parse(__adl_host("exec", JSON.stringify(payload)));
       if (r && r.ok) { r.ok = true; return r; }
@@ -132,6 +143,14 @@ impl LoadedPlugin {
 
     /// 同步调用（等回复，带超时）。超时/线程死掉都返回 `None`（调用方按 pass 处理）。
     pub fn invoke_sync(&self, hook: &str, payload: &str) -> Option<String> {
+        self.invoke_sync_with(hook, payload, self.timeout_ms)
+    }
+
+    /// 同上，但用调用方给的超时。
+    ///
+    /// 用户点出来的动作（转码这类）要跑几分钟，用下载管线的 3 秒预算去卡它
+    /// 只会报一个假的「没有返回结果」（用户 m34428 被这条提示误会过）。
+    pub fn invoke_sync_with(&self, hook: &str, payload: &str, timeout_ms: u64) -> Option<String> {
         let (rtx, rrx) = sync_channel::<String>(1);
         let job = Job::Invoke {
             hook: hook.to_string(),
@@ -141,12 +160,12 @@ impl LoadedPlugin {
         if self.tx.send(job).is_err() {
             return None;
         }
-        match rrx.recv_timeout(Duration::from_millis(self.timeout_ms)) {
+        match rrx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok(s) => Some(s),
             Err(RecvTimeoutError::Timeout) => {
                 eprintln!(
                     "[plugin:{}] hook {hook} 超时（{}ms），按 pass 处理",
-                    self.id, self.timeout_ms
+                    self.id, timeout_ms
                 );
                 None
             }
@@ -206,6 +225,7 @@ pub fn load_plugin(dir: &Path, mode: Mode) -> Result<LoadedPlugin, String> {
     let audit = host.audit.clone();
     let memory_mb = manifest.limits.memory_mb;
     let default_timeout = manifest.limits.timeout_ms;
+    let action_timeout = manifest.limits.action_timeout_ms;
 
     let (tx, rx) = sync_channel::<Job>(64);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -278,9 +298,16 @@ pub fn load_plugin(dir: &Path, mode: Mode) -> Result<LoadedPlugin, String> {
                         payload,
                         reply,
                     }) => {
+                        // 用户点出来的动作给更长的预算（转码可能跑几分钟），
+                        // 下载管线里的 hook 仍然卡着 `timeout_ms` —— 那些慢
+                        // 一秒就是拖慢整条连接。
+                        let budget = if is_action_hook(&hook) {
+                            action_timeout
+                        } else {
+                            default_timeout
+                        };
                         deadline.store(
-                            (start2.elapsed().as_millis() as u64)
-                                .saturating_add(default_timeout),
+                            (start2.elapsed().as_millis() as u64).saturating_add(budget),
                             Ordering::Relaxed,
                         );
                         let out = ctx.with(|ctx| call_invoke(&ctx, &hook, &payload));
@@ -321,8 +348,15 @@ pub fn load_plugin(dir: &Path, mode: Mode) -> Result<LoadedPlugin, String> {
     })
 }
 
-fn call_invoke(ctx: &rquickjs::Ctx<'_>, hook: &str, payload: &str) -> String {
-    let script = format!("__adl_invoke({}, {})", js_lit(hook), js_lit(payload));
+/// 这个 hook 是不是「用户点出来的动作」。
+///
+/// 这三类都是人等着看结果的（转码、插件自定义页面、插件命令），给
+/// `action_timeout_ms` 的预算；其余 hook 在下载链路上，只能用 `timeout_ms`。
+fn is_action_hook(hook: &str) -> bool {
+    matches!(hook, "onAction" | "onCommand" | "onUiRender")
+}
+
+fn call_invoke(ctx: &rquickjs::Ctx<'_>, hook: &str, payload: &str) -> String {    let script = format!("__adl_invoke({}, {})", js_lit(hook), js_lit(payload));
     match ctx.eval::<String, _>(script) {
         Ok(s) => s,
         Err(e) => format!(

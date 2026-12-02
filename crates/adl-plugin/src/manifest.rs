@@ -127,12 +127,24 @@ pub struct Permissions {
 pub struct Limits {
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
+    /// 用户点出来的动作（`onAction` / `onCommand` / `onUiRender`）等多久。
+    ///
+    /// 和 `timeout_ms` 分开：`timeout_ms` 是下载管线里那些 hook 的预算
+    /// （`onResolve` 慢一点就是拖慢整条连接），而动作是用户明确点了一下
+    /// 等着结果的，转码一段十分钟的视频本来就要几分钟 —— 用 5 秒去卡它，
+    /// 只会得到「插件动作没有返回结果」这种把人吓一跳的提示，其实它还在
+    /// 好好跑着（用户 m34428 就是这么被误会的）。
+    #[serde(default = "default_action_timeout")]
+    pub action_timeout_ms: u64,
     #[serde(default = "default_memory")]
     pub memory_mb: usize,
 }
 
 fn default_timeout() -> u64 {
     3000
+}
+fn default_action_timeout() -> u64 {
+    30 * 60 * 1000
 }
 fn default_memory() -> usize {
     32
@@ -216,6 +228,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             timeout_ms: default_timeout(),
+            action_timeout_ms: default_action_timeout(),
             memory_mb: default_memory(),
         }
     }
