@@ -70,9 +70,24 @@ fn jitter_ms() -> u64 {
 /// 只对"临时性"错误重试：连接失败 / 超时 / 429 / 503 / 504 / 连接重置。
 /// 404、401、网页误判、Content-Range 不符等**永久**错误直接返回。
 pub async fn probe(client: &reqwest::Client, url: &str) -> Result<(Probe, ProbeMeta)> {
+    probe_with(client, url, None, &[]).await
+}
+
+/// 带 Referer / 额外请求头的探测。
+///
+/// 为什么需要它：有些站点（B 站的 CDN 就是）**不带 Referer 直接回 403**。
+/// 探测是下载的第一步，探测被拒就等于整个任务在 0 字节处失败 ——
+/// 而 worker 明明带了 Referer（见 `engine.rs` 的 `do_run`），
+/// 用户看到的就是"下载失败：资源不存在（HTTP 403）"（用户 m35334 报的 B 站）。
+pub async fn probe_with(
+    client: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+    extra: &[(String, String)],
+) -> Result<(Probe, ProbeMeta)> {
     let mut attempt: u32 = 0;
     loop {
-        match probe_once(client, url).await {
+        match probe_once(client, url, referer, extra).await {
             Ok(v) => return Ok(v),
             Err(e) => {
                 let capacity = e.is_rate_limited() || e.is_connect_level();
@@ -90,17 +105,28 @@ pub async fn probe(client: &reqwest::Client, url: &str) -> Result<(Probe, ProbeM
     }
 }
 
-async fn probe_once(client: &reqwest::Client, url: &str) -> Result<(Probe, ProbeMeta)> {
-    let resp = client
+async fn probe_once(
+    client: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+    extra: &[(String, String)],
+) -> Result<(Probe, ProbeMeta)> {
+    let mut req = client
         .get(url)
         .header("Range", "bytes=0-0")
         // 探测时不能要压缩：gzip 与 Range 互斥，服务器对 206 回 Content-Encoding: gzip
         // 会让多连接和续传全废且静默（DESIGN.md §7.2）
         .header("Accept-Encoding", "identity")
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(map_reqwest)?;
+        .timeout(Duration::from_secs(30));
+    for (k, v) in extra {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(r) = referer {
+        if !r.is_empty() {
+            req = req.header("Referer", r);
+        }
+    }
+    let resp = req.send().await.map_err(map_reqwest)?;
 
     let status = resp.status().as_u16();
     let mut meta = ProbeMeta {

@@ -405,6 +405,20 @@ async function biliApi(path) {
   return j.data;
 }
 
+/** 这条 CDN 地址现在能不能用（带 Referer 试 2 字节）。 */
+async function biliReachable(url) {
+  try {
+    const r = await fetch(url, {
+      headers: { Referer: BILI_REFERER, Range: "bytes=0-1" },
+      cache: "no-store",
+    });
+    // 206 = 支持 Range（我们要多连接）；200 = 至少能给完整文件，也能下。
+    return r.status === 206 || r.status === 200;
+  } catch (_) {
+    return false;
+  }
+}
+
 /** BV 号 → { url, out, size }。拿不到就抛错，由调用方报告。 */
 async function biliResolve(bvid) {
   const view = await biliApi(`/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
@@ -414,16 +428,30 @@ async function biliResolve(bvid) {
   const part = pages.length > 1 && pages[0].part ? ` ${pages[0].part}` : "";
   const title = safeName(`${view.title}${part}`, bvid);
 
-  const play = await biliApi(
-    `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
-      `&qn=127&fnval=1&fourk=1&platform=pc`
-  );
-  const durl = (play.durl && play.durl[0]) || null;
-  if (!durl || !durl.url) {
-    // 付费/大会员专享、地区限制之类会走到这里。
-    throw new Error("这条视频没有给出可下载的单文件地址（可能需要大会员或受地区限制）");
+  // 🔴 B 站的 CDN 是一组会轮换的子域，**其中一部分根本连不上**
+  // （用户 m35514 那边实测：`b-baaa*.edge.mountaintoys.cn:4483` 有的直接
+  // fetch failed，`cn-gddg-ct-01-10.bilivideo.com` 回 503，而
+  // `cn-gddg-ct-01-12` / `svx61w.edge...` 回 206）。
+  // 同一个视频每次 `playurl` 都会给一个新的 durl，所以这里**循环重取**：
+  // 解出一条就带 Referer 试一下，通不了就再取一次换一台。
+  // 不换的话用户拿到的是一个 403/超时的地址，ADL 那边探测就失败。
+  let lastErr = "";
+  for (let i = 0; i < 8; i++) {
+    const play = await biliApi(
+      `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
+        `&qn=127&fnval=1&fourk=1&platform=pc`
+    );
+    const durl = (play.durl && play.durl[0]) || null;
+    if (!durl || !durl.url) {
+      // 付费/大会员专享、地区限制之类，换多少个 CDN 都没用，直接报。
+      throw new Error("这条视频没有给出可下载的单文件地址（可能需要大会员或受地区限制）");
+    }
+    if (await biliReachable(durl.url)) {
+      return { url: durl.url, out: `${title}.mp4`, size: durl.size || 0 };
+    }
+    lastErr = "CDN 节点都连不上（已试 " + (i + 1) + " 个）";
   }
-  return { url: durl.url, out: `${title}.mp4`, size: durl.size || 0 };
+  throw new Error(lastErr || "拿不到能用的视频地址");
 }
 
 //

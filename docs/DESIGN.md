@@ -4575,7 +4575,91 @@ URL 扩展名（切 `?`/`#` 后 `rsplit_once('.')` 小写）过滤。转码插�
 实测：`.mkv` 任务的「⋯」有「无损转 MP4」「提取音轨（m4a）」；`.exe` 任务的「⋯」
 只有 打开文件所在位置 / 查看详情… / 复制下载地址 / 删除任务…。
 
-### 13.43 待续
+### 13.43 探测也要带请求头（B 站 403 的真根因）
+
+#### 13.43.1 现象与误判
+
+用户 m35334 要「B 站视频下载」，浏览器侧已经把 `durl[0].url` 解出来了，
+交给 ADL 却**在 0 字节处失败**：`资源不存在（HTTP 403）`，`total = 0`。
+
+第一反应是"URL 签名过期"或"CDN 拒绝非浏览器 UA"，都不是。真正的原因是：
+**同一条 URL，worker 带 Referer 能下，探测不带就 403。**
+
+#### 13.43.2 为什么只有探测被拒
+
+`crates/adl-core/src/engine.rs` 的 `do_run` 里一直有
+
+```rust
+if let Some(r) = &ctx.referer {
+    if !r.is_empty() { req = req.header("Referer", r.as_str()); }
+}
+```
+
+而 `crates/adl-core/src/probe.rs` 的 `probe_once` 只发 `Range: bytes=0-0` +
+`Accept-Encoding: identity`，**一个自定义头都不带**。探测是下载的第一步，
+它在 403 处就返回了，worker 根本没机会启动 —— 所以看到的是"整个任务失败"
+而不是"下到一半 403"。
+
+B 站 CDN 的防盗链判据就是 Referer：实测同一条地址 `HEAD`/`GET` 不带 Referer
+都是 403，带上 `https://www.bilibili.com/` 都是 206。
+
+#### 13.43.3 修法
+
+`probe.rs` 新增
+
+```rust
+pub async fn probe_with(
+    client: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+    extra: &[(String, String)],
+) -> Result<(Probe, ProbeMeta)>
+```
+
+`probe(client, url)` 保留为不带头的薄封装（内部转调 `probe_with(.., None, &[])`），
+`probe_once` 相应加两个参数：先按 `extra` 逐个塞头，再塞 `Referer`。
+`engine.rs` 的探测调用改成
+
+```rust
+probe::probe_with(&client, &url, opts.referer.as_deref(), &opts.headers).await?
+```
+
+这样探测和 worker 用的是**同一套请求头**，不会再出现"窗口说获取不到、点开始
+却又能下"的自相矛盾。
+
+#### 13.43.4 「新建下载」窗的预探测同理
+
+`crates/adl-gui/src/addwin.rs::spawn_probe` 原来只有 `(gui, url)` 两个参数，
+同样不带 Referer —— B 站视频弹出来会显示"获取文件信息失败"。改成
+
+```rust
+pub fn spawn_probe(gui: &Arc<Gui>, url: String, referer: String, cookies: String)
+    -> Receiver<ProbeOut>
+```
+
+Cookie 走 `extra`（`("Cookie", ...)`）而不是拼成一行塞给 reqwest —— 和
+`DownloadOptions.headers` 的处理方式对齐。
+
+另外 `needs_probe()` 的判据从"地址变没变"改成 `probe_key()`：
+`url \u{1} referer \u{1} cookies`。只比地址不够 —— 用户把 Referer 补上以后
+地址没变，但能拿到的结果完全不同，不重探就永远停在 403。
+
+#### 13.43.5 实测
+
+- 同一 B 站 URL 带 `referer`：`failed 资源不存在（HTTP 403）` → `downloading`
+  → `completed 51973319/51973319`，落盘 `bili-test.mp4` 51,973,319 B，
+  与 `durl[0].size` 逐字节一致。
+- 预探测（`confirm` 模式弹出的「新建下载」窗口）：文件名 `137649199_da2-1-192.mp4`、
+  徽章 `49.6 MB`、「服务器支持分段，会用多连接下载。」全部正确显示。
+
+#### 13.43.6 复用教训
+
+**凡是"探测"和"真下载"走两个函数的地方，都要检查两边的请求头是否一致。**
+这次的代价很直接：功能在扩展侧已经做完、URL 也解对了，却卡在一个 403 上，
+而且错误信息（`资源不存在`）指向的是"链接错了"，与真实原因（缺 Referer）
+完全不相干。
+
+### 13.44 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

@@ -51,6 +51,15 @@ ADL 管"怎么接管"。
 3. 扩展每 500ms 轮询一次 `/bridge`，最多 12 秒，通了就投递
 4. 宿主连不上（旧版本、未注册）才退回 `chrome.tabs.create({url:"adl://open"})`
 
+## 版本
+
+- **0.3.9** —— B 站视频会把 `playurl` 解出的 CDN 地址先带 Referer 试 2 字节，
+  连不上就重新取一次换台节点。B 站的 CDN 是一组会轮换的子域，其中一部分
+  根本连不上（实测有 `fetch failed`、有 503），不换源的话用户拿到的是一个
+  403/超时的地址，ADL 那边探测就失败。
+- **0.3.8** —— B 站视频、历史页筛选、拉起时不再弹「另存为」。
+- **0.3.6** —— 页面上的媒体悬浮按钮（`content.js`），大图/大视频右上角浮出「↓ ADL」。
+
 原生宿主注册在 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.kralisxc.adl`，
 清单文件在程序目录的 `data\native-host\` 下，ADL 每次启动自己写一遍。
 如果桌面端把「允许浏览器拉起」关掉，扩展不会试这几步。

@@ -454,6 +454,7 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ **「打开文件所在位置」不再闪 cmd 窗口**（`CREATE_NO_WINDOW`）
 - ✅ **任务行「⋯」菜单有 hover 底色**（原来 `frame(false)` 让鼠标位置看不出来）
 - ✅ **插件动作按扩展名过滤**（`UiAction.ext`）：转码那两个按钮只对音视频任务显示，`.exe` 任务的详情页不再摆一排点不动的按钮
+- ✅ **探测阶段也带 Referer / Cookie**（`probe_with`）：「新建下载」的预探测和真正的下载 worker 用同一套请求头 —— 之前探测不带 Referer，B 站那种防盗链站点会在第一步就 403，窗口上显示"获取不到文件信息"，点开始却又能下
 - ⛔ **剪贴板监听不做**（自动嗅探剪贴板里复制的 URL 太吵；Ctrl+V 粘贴一直在）
 
 设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。

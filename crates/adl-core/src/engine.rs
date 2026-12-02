@@ -415,7 +415,13 @@ pub async fn download(
             )
         }
         None => {
-            let (probe, meta) = probe::probe(&client, &url).await?;
+            let (probe, meta) = probe::probe_with(
+                &client,
+                &url,
+                opts.referer.as_deref(),
+                &opts.headers,
+            )
+            .await?;
             let total = match probe.total() {
                 Some(t) => t,
                 None => {

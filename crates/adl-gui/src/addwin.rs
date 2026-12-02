@@ -155,8 +155,21 @@ impl AddWin {
         let u = self.url.trim();
         !u.is_empty()
             && !self.probing
-            && u != self.probed_url
+            && self.probe_key() != self.probed_url
             && (u.starts_with("http://") || u.starts_with("https://"))
+    }
+
+    /// 决定"要不要重新探测"的钥匙：地址 + Referer + Cookie。
+    ///
+    /// 只比地址不够 —— 用户先把 Referer 补上、再回来点"重新探测"时，
+    /// 地址没变但能拿到的结果完全不同（B 站不带 Referer 就是 403）。
+    fn probe_key(&self) -> String {
+        format!(
+            "{}\u{1}{}\u{1}{}",
+            self.url.trim(),
+            self.referer.trim(),
+            self.cookies.trim()
+        )
     }
 }
 
@@ -184,17 +197,32 @@ pub enum WinAction {
 ///
 /// 为什么用 `gui.rt`：探测是异步的，主 UI 线程不能 await；而 tokio runtime
 /// 已经在 `Gui` 里建好了。结果通过 mpsc 回传，窗口每帧 `try_recv` 一下。
-pub fn spawn_probe(gui: &Arc<Gui>, url: String) -> Receiver<ProbeOut> {
+///
+/// 🔴 必须把 `referer` / `cookies` 一起带过去：不少站点（B 站 CDN 就是）
+/// 不带 Referer 直接回 403，探测失败就等于「文件信息获取不到」——
+/// 而真正下载的时候 worker 是带的。预探测和真下载必须用同一套请求头，
+/// 否则窗口上显示"获取文件信息失败"，点开始却又能下，自相矛盾。
+pub fn spawn_probe(
+    gui: &Arc<Gui>,
+    url: String,
+    referer: String,
+    cookies: String,
+) -> Receiver<ProbeOut> {
     let (tx, rx) = std::sync::mpsc::channel();
     let cfg = gui.cfg.lock().unwrap().clone();
     gui.rt.spawn(async move {
-        let out = probe_once(&cfg, &url).await;
+        let out = probe_once(&cfg, &url, &referer, &cookies).await;
         let _ = tx.send(out);
     });
     rx
 }
 
-async fn probe_once(cfg: &adl_app::config::Config, url: &str) -> ProbeOut {
+async fn probe_once(
+    cfg: &adl_app::config::Config,
+    url: &str,
+    referer: &str,
+    cookies: &str,
+) -> ProbeOut {
     let ua = if cfg.user_agent.trim().is_empty() {
         adl_core::http::DEFAULT_UA
     } else {
@@ -214,7 +242,13 @@ async fn probe_once(cfg: &adl_app::config::Config, url: &str) -> ProbeOut {
             }
         }
     };
-    match adl_core::probe::probe(&client, url).await {
+    // Cookie 与 Referer 走 header 传，不塞成 `Cookie:` 字符串 —— 引擎那边
+    // `DownloadOptions.headers` 也是这么处理的，两条路径的行为要一致。
+    let mut extra: Vec<(String, String)> = Vec::new();
+    if !cookies.trim().is_empty() {
+        extra.push(("Cookie".to_string(), cookies.trim().to_string()));
+    }
+    match adl_core::probe::probe_with(&client, url, Some(referer), &extra).await {
         Ok((p, meta)) => {
             // 文件名优先级：Content-Disposition > URL 末段。
             // 和引擎 `resolve_out_name` 的候选顺序保持一致，否则窗口上显示的
@@ -373,7 +407,7 @@ pub fn draw(
     if let Some(rx) = &w.probe_rx {
         match rx.try_recv() {
             Ok(out) => {
-                w.probed_url = w.url.trim().to_string();
+                w.probed_url = w.probe_key();
                 w.probe = out;
                 w.probing = false;
                 w.probe_rx = None;
@@ -412,7 +446,12 @@ pub fn draw(
             ranges: false,
             error: None,
         };
-        w.probe_rx = Some(spawn_probe(gui, w.url.trim().to_string()));
+        w.probe_rx = Some(spawn_probe(
+            gui,
+            w.url.trim().to_string(),
+            w.referer.trim().to_string(),
+            w.cookies.trim().to_string(),
+        ));
         ctx.request_repaint();
     }
     if w.probing {
