@@ -64,6 +64,31 @@ ADL 管"怎么接管"。
 - 小于 120px 的元素不吸附（图标、占位图、追踪像素太多了）
 - 按钮装在 `attachShadow({mode:"closed"})` 里，不带任何页面样式进去，也不会被页面样式污染
 
+### B 站视频
+
+B 站的播放器是 MSE，`<video src>` 是 `blob:` 地址 —— 页面上根本拿不到真链接，
+所以悬停吸附那套对它没用。这里走官方接口：
+
+1. `content.js` 发现当前页是 `bilibili.com` 的视频页，从路径里取 BV 号
+   （只认 `location.pathname` 的 `/video/BV…`，不看播放器容器 —— B 站改版勤，
+   容器 id/class 一直在变，URL 形状最稳）
+2. 点「ADL」按钮时发一条 `adl-bili` 给 background
+3. background 调 `api.bilibili.com`：`/x/web-interface/view` 拿 `cid`，
+   `/x/player/playurl?fnval=1` 拿**单文件 mp4**（不是 dash，所以不需要合并音视频）
+4. 把 `durl[0].url` + `Referer: https://www.bilibili.com/` 交给 ADL 下载
+
+三个必须知道的点：
+
+- **接口必须在 background 里调**，不能在 `content.js` 里。`api.bilibili.com`
+  不返回 CORS 头，内容脚本的 `fetch` 会被页面拦掉；background 有
+  `host_permissions`，不受这条限制
+- **CDN 必须带 `Referer: https://www.bilibili.com/`**，不带直接 403。
+  浏览器 `fetch` 改不了 `Referer`（forbidden header），所以只能由 ADL 去发
+- **地址带 `deadline=` 签名会过期**，拿到就得立刻交给 ADL，不能缓存
+
+`fnval=1` 给的是 `quality=64`（720P）那一档；想要更高画质得用 dash（`fnval=4048`），
+那会把音视频拆成两条流，需要 ffmpeg 合并 —— 现在没做。
+
 
 ## 权限说明（上架要写）
 

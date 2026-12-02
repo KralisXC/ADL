@@ -448,6 +448,12 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ **切回安全模式会收回已放行的插件**（`revoke_all`）：需要 exec/fs 的开关立刻变灰点不动
 - ✅ **批量转 MP4**：任务列表多选后一次授权、逐条转完（只对已完成的 HLS 任务生效，按钮上会写「M/N 条」说明有几个不可转）
 - ✅ **Windows 默认渲染后端改成 wgpu/DX12**：本机 Intel 核显的 OpenGL 驱动（`ig11icd64.dll`，`0xc0000005`）会把整个进程带崩，表现为"程序未响应"。glow 保留为 `ADL_RENDERER=glow` 回退口子
+- ✅ **历史页支持搜索与分类**（全部 / 已完成 / 失败 / 已取消，可与「搜索文件名 / 地址」叠加，筛出时显示条数）
+- ✅ **浏览器拉起 ADL 时不再弹 Windows「另存为」**：扩展改成"先投递给 ADL、投递成功才取消浏览器的下载"，那条下载全程是 paused 的，失败就静默 resume，不会再走 `chrome.downloads.download` 重下
+- ✅ **B 站视频**：B 站播放器是 MSE（`<video src>` 是 `blob:`），走官方接口 `/x/web-interface/view` + `/x/player/playurl?fnval=1` 取单文件 mp4，带 `Referer: https://www.bilibili.com/` 交给 ADL 多线程下载（只到 720P，更高画质要 dash + ffmpeg 合并）
+- ✅ **「打开文件所在位置」不再闪 cmd 窗口**（`CREATE_NO_WINDOW`）
+- ✅ **任务行「⋯」菜单有 hover 底色**（原来 `frame(false)` 让鼠标位置看不出来）
+- ✅ **插件动作按扩展名过滤**（`UiAction.ext`）：转码那两个按钮只对音视频任务显示，`.exe` 任务的详情页不再摆一排点不动的按钮
 - ⛔ **剪贴板监听不做**（自动嗅探剪贴板里复制的 URL 太吵；Ctrl+V 粘贴一直在）
 
 设计文档见 [docs/DESIGN.md](docs/DESIGN.md)。

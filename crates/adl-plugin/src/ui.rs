@@ -146,6 +146,10 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
                 // 下完自动执行的扩展名（目前用于 HLS：`.m3u8` 下完直接转 MP4）。
                 // 自动执行**必须**在信任模式下（或用户放行过），否则等于背着用户跑程序。
                 "auto_ext": a.auto_ext,
+                // 只对这些扩展名的任务显示按钮（空 = 全都显示）。界面拿它
+                // 过滤「⋯」菜单和详情页动作 —— 转码动作摆在一个 .exe 任务上
+                // 毫无意义，只会让用户以为点错了（m35514）。
+                "ext": a.ext,
                 // 界面据此决定：点了之后是先弹确认框，还是直接跑。
                 "needs_trusted": !trusted && !granted,
             }));

@@ -353,6 +353,15 @@ struct App {
     task_filter: String,
     /// 任务列表排序：status（默认，进行中在上）/ added / name / size / progress。
     task_sort: String,
+    /// 下载历史页的搜索词（用户 m35334：「历史下载可以添加一个分类和搜索」）。
+    ///
+    /// 和任务列表的 `task_search` 分开存：两个页面筛的东西不一样，
+    /// 共用一个字符串会变成"在任务页搜了个词，切到历史页莫名其妙只剩几条"。
+    hist_search: String,
+    /// 下载历史页的分类筛选：all / completed / failed / cancelled。
+    ///
+    /// 只分这四类：历史记录里没有"下载中/排队中"这种活状态，它只有结局。
+    hist_filter: String,
     /// 任务列表里被勾选的任务 id（多选管理，用户 m25107：「没有任务列表的多选管理」）。
     ///
     /// 存 id 而不是行下标：列表会随搜索/筛选/排序重排，下标每一帧都可能变，
@@ -826,6 +835,8 @@ impl App {
             task_search: String::new(),
             task_filter: cfg.task_filter.clone(),
             task_sort: cfg.task_sort.clone(),
+            hist_search: String::new(),
+            hist_filter: "all".to_string(),
             selected: BTreeSet::new(),
             bulk_ask: None,
             bulk_convert: None,
@@ -1435,6 +1446,22 @@ fn muted() -> egui::Color32 {
 }
 fn ink() -> egui::Color32 {
     pal().ink
+}
+
+/// 弹出菜单里的一项：平时无框，鼠标扫过时浮出浅底。
+///
+/// 之前这些项都写成 `Button::new(..).frame(false)`，`frame(false)` 是把
+/// **整块**框连同 hover 底色一起关掉，于是菜单打开后完全看不出鼠标停在哪
+/// 一项上（用户 m35514：「点更多操作的三个点的时候没法看到鼠标选中了哪一个」）。
+///
+/// `frame(true).frame_when_inactive(false)` 才是想要的那个组合：非活动态不
+/// 画框，一旦 hover / 按下就用主题的 `widgets.hovered.weak_bg_fill` 铺底色。
+fn menu_item(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(
+        egui::Button::new(text)
+            .frame(true)
+            .frame_when_inactive(false),
+    )
 }
 
 /// 设置卡的小节标题：`dirty == true` 时用强调色，提示"这张卡里改过东西"。
@@ -2984,7 +3011,7 @@ impl App {
                     // 在详情页也放一份 —— 转码这类动作最自然的入口就是"我看着
                     // 这个文件，现在把它转成 MP4"。用户 m30744 要的 m3u8 直转
                     // 就是走这条路：插件拿任务 URL 交给 ffmpeg 自己拉分片。
-                    for (plugin, action, label) in task_actions_for(&self.plugin_snapshot) {
+                    for (plugin, action, label) in task_actions_for(&self.plugin_snapshot, &t.url) {
                         if ui.button(label.as_str()).clicked() {
                             self.run_task_action(&plugin, &action, t.id);
                         }
@@ -3468,7 +3495,12 @@ impl App {
         let mut detail_id: Option<u64> = None;
         let mut copy_url: Option<String> = None;
         // 插件声明的「作用于单个任务」的动作，以及这一帧用户点了哪一个。
-        let task_actions: Vec<(String, String, String)> = task_actions_for(&self.plugin_snapshot);
+        // 每个任务一份（插件可以按扩展名限定哪些动作有意义，见 `task_actions_for`），
+        // 所以按行预计算成和 `tasks` 同长的表，行内只做下标。
+        let task_actions: Vec<Vec<(String, String, String)>> = tasks
+            .iter()
+            .map(|t| task_actions_for(&self.plugin_snapshot, &t.url))
+            .collect();
         let mut task_action: Option<(String, String, u64)> = None;
 
         // 行数可能上千（重装系统后补历史时就是），整表渲染会让每帧都画全部行。
@@ -3610,48 +3642,38 @@ impl App {
                         if ui
                             .add_enabled(
                                 has_path,
-                                egui::Button::new("打开文件所在位置").frame(false),
+                                egui::Button::new("打开文件所在位置")
+                                    .frame(true)
+                                    .frame_when_inactive(false),
                             )
                             .clicked()
                         {
                             open_dir_id = Some(t.id);
                             ui.close();
                         }
-                        if ui
-                            .add(egui::Button::new("查看详情…").frame(false))
-                            .clicked()
-                        {
+                        if menu_item(ui, "查看详情…").clicked() {
                             detail_id = Some(t.id);
                             ui.close();
                         }
-                        if ui
-                            .add(egui::Button::new("复制下载地址").frame(false))
-                            .clicked()
-                        {
+                        if menu_item(ui, "复制下载地址").clicked() {
                             copy_url = Some(t.url.clone());
                             ui.close();
                         }
                         // 插件声明的、作用于单个任务的动作（`place = "task"`）。
                         // 放在这里而不是工具栏：转码这类动作天然要指定"哪一个文件"。
-                        for (plugin, action, label) in task_actions.iter() {
-                            if ui
-                                .add(egui::Button::new(label.as_str()).frame(false))
-                                .clicked()
-                            {
+                        for (plugin, action, label) in task_actions[i].iter() {
+                            if menu_item(ui, label.as_str()).clicked() {
                                 task_action = Some((plugin.clone(), action.clone(), t.id));
                                 ui.close();
                             }
                         }
                         ui.separator();
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("删除任务…")
-                                        .color(egui::Color32::from_rgb(0xB0, 0x30, 0x30)),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
+                        if menu_item(
+                            ui,
+                            egui::RichText::new("删除任务…")
+                                .color(egui::Color32::from_rgb(0xB0, 0x30, 0x30)),
+                        )
+                        .clicked()
                         {
                             remove_id = Some(t.id);
                             ui.close();
@@ -4349,15 +4371,42 @@ impl App {
         ui.add_space(2.0);
         let hist = adl_app::history::History::load();
         // 最近优先（`recent` 已按 id 降序排过）。
-        let rows: Vec<adl_app::history::TaskRecord> =
+        let all: Vec<adl_app::history::TaskRecord> =
             hist.recent(usize::MAX).into_iter().cloned().collect();
-        let total = rows.len();
-        let ok = rows.iter().filter(|r| r.status == "completed").count();
-        let bytes: u64 = rows
+        let total = all.len();
+        let ok = all.iter().filter(|r| r.status == "completed").count();
+        let bytes: u64 = all
             .iter()
             .filter(|r| r.status == "completed")
             .map(|r| r.total)
             .sum();
+
+        // ── 分类 + 搜索（用户 m35334）─────────────────────────
+        //
+        // 先过滤再统计下面的行数：顶栏那个"共 N 条"说的是**全部**历史，
+        // 表格里的行数说的是"筛完剩几条"，两者含义不同，所以下面另给一个
+        // "筛出 X 条"。混在一起会让人以为历史被删了。
+        let needle = self.hist_search.trim().to_lowercase();
+        let rows: Vec<adl_app::history::TaskRecord> = all
+            .iter()
+            .filter(|r| match self.hist_filter.as_str() {
+                "completed" => r.status == "completed",
+                "failed" => r.status == "failed",
+                // 历史里除了 completed / failed 就只有取消，用排除法而不
+                // 是 `== "cancelled"`：早期版本可能写过别的字符串。
+                "cancelled" => r.status != "completed" && r.status != "failed",
+                _ => true,
+            })
+            .filter(|r| {
+                if needle.is_empty() {
+                    return true;
+                }
+                r.url.to_lowercase().contains(&needle)
+                    || r.path.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        let shown = rows.len();
 
         let mut back = false;
         let mut clear = false;
@@ -4414,6 +4463,51 @@ impl App {
                 ui,
                 "还没有历史记录。下载完一个文件之后，这里会出现它用了多久、多大。",
             );
+            return;
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut self.hist_search)
+                    .hint_text("搜索文件名 / 地址")
+                    .desired_width(220.0),
+            );
+            egui::ComboBox::from_id_salt("adl_hist_filter")
+                .width(96.0)
+                .selected_text(match self.hist_filter.as_str() {
+                    "completed" => "已完成",
+                    "failed" => "失败",
+                    "cancelled" => "已取消",
+                    _ => "全部",
+                })
+                .show_ui(ui, |ui| {
+                    for (v, label) in [
+                        ("all", "全部"),
+                        ("completed", "已完成"),
+                        ("failed", "失败"),
+                        ("cancelled", "已取消"),
+                    ] {
+                        if ui.selectable_label(self.hist_filter == v, label).clicked() {
+                            self.hist_filter = v.to_string();
+                        }
+                    }
+                });
+            // 筛了才显示"筛出几条"：没筛的时候这个数字和上面的"共 N 条"
+            // 永远一样，多写一个只是噪音。
+            if shown != total {
+                ui.label(
+                    egui::RichText::new(format!("筛出 {shown} 条"))
+                        .small()
+                        .color(muted()),
+                );
+            }
+        });
+
+        if shown == 0 {
+            ui.add_space(10.0);
+            adl_ui::widgets::empty_state(ui, "没有符合条件的记录。换个词或者把分类切回「全部」。");
             return;
         }
 
@@ -6558,13 +6652,25 @@ fn install_cjk_font(ctx: &egui::Context) {
 /// 顶栏都用这一份 —— 详情页是用户"看着这个文件"的地方，转码/转 MP4 这类
 /// 动作从这里点最自然（用户 m30744 要的 m3u8 直转就走这条路：插件拿任务的
 /// URL 交给 ffmpeg 自己拉分片，ADL 不碰分片）。
-fn task_actions_for(snapshot: &serde_json::Value) -> Vec<(String, String, String)> {
+fn task_actions_for(snapshot: &serde_json::Value, url: &str) -> Vec<(String, String, String)> {
+    let ext = url_ext(url);
     snapshot
         .get("actions")
         .and_then(|x| x.as_array())
         .map(|arr| {
             arr.iter()
                 .filter(|a| a.get("place").and_then(|x| x.as_str()) == Some("task"))
+                // 插件可以声明"这个动作只对这些扩展名有意义"（`[[ui.actions]] ext`）。
+                // 转码动作摆在一个 .exe / .zip 任务上只会让人以为点错了（m35514）。
+                // 没声明 `ext` 的照旧全都显示，向后兼容老插件。
+                .filter(|a| {
+                    let want: Vec<&str> = a
+                        .get("ext")
+                        .and_then(|x| x.as_array())
+                        .map(|v| v.iter().filter_map(|e| e.as_str()).collect())
+                        .unwrap_or_default();
+                    want.is_empty() || want.iter().any(|w| w.eq_ignore_ascii_case(&ext))
+                })
                 .filter_map(|a| {
                     Some((
                         a.get("plugin")?.as_str()?.to_string(),
@@ -6574,6 +6680,14 @@ fn task_actions_for(snapshot: &serde_json::Value) -> Vec<(String, String, String
                 })
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+/// 从 URL 取小写扩展名（去掉 query / fragment）。`http://x/a.M3U8?t=1` → `m3u8`。
+fn url_ext(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    path.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default()
 }
 

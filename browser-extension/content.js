@@ -94,6 +94,22 @@
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      // B 站走另一条路：不把 blob: 交给 ADL，而是请 background 去问官方接口
+      // 要那个合好的单文件 mp4（background 有 host_permissions，能绕开 CORS；
+      // 内容脚本直接 fetch api.bilibili.com 会被拦）。
+      const bv = biliBvid();
+      if (bv) {
+        try {
+          chrome.runtime.sendMessage(
+            { type: "adl-bili", bvid: bv, referer: location.href },
+            () => {
+              if (chrome.runtime.lastError) return;
+            }
+          );
+        } catch (_) {}
+        hide();
+        return;
+      }
       const url = mediaUrl(target);
       if (url) {
         try {
@@ -109,6 +125,26 @@
     });
     root.appendChild(btn);
     (document.body || document.documentElement).appendChild(host);
+  }
+
+  // ── B 站：播放器是 MSE，`<video>` 上是 blob:，拿不到真地址 ──
+  //
+  // 用户 m35334：「b站的视频下载可以开始了」。B 站把音视频切成 dash 分片喂给
+  // MSE，`mediaUrl()` 对 blob: 一律返回 null，所以默认逻辑在 B 站上根本不显示
+  // 按钮。这里单独认一次 B 站视频页：只要地址里能抠出 BV 号，就让按钮照常出现，
+  // 点下去交给 background 去问官方接口要一个**单文件** mp4 地址
+  // （`playurl?fnval=1` 给的是合好的整段，不是 dash，不需要我们再合并音轨）。
+  //
+  // 注意判据只看 `location`，不看 DOM —— B 站改版很勤，播放器容器的
+  // class/id 一直在变，视频页 URL 的形状反而稳。
+  function biliBvid() {
+    try {
+      if (!/(^|\.)bilibili\.com$/i.test(location.hostname)) return null;
+      const m = location.pathname.match(/\/video\/(BV[0-9A-Za-z]+)/);
+      return m ? m[1] : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   // ── 从一个元素身上拿到可下载的地址 ──
@@ -162,7 +198,11 @@
       ? e.target.closest("video, img")
       : null;
     if (!el || el === target) return;
-    if (!bigEnough(el) || !mediaUrl(el)) {
+    // B 站的 <video> 是 MSE 播放器（blob:），`mediaUrl` 必然返回 null，
+    // 但这条视频页确实能下 —— 所以对 "B 站视频页里的 video" 放宽一档，
+    // 尺寸够就出按钮，真正的地址由 background 去接口取。
+    const isBiliVideo = el.tagName === "VIDEO" && Boolean(biliBvid());
+    if (!bigEnough(el) || (!isBiliVideo && !mediaUrl(el))) {
       if (target) hide();
       return;
     }

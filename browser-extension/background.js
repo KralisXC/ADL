@@ -361,7 +361,71 @@ async function deliver(url, extra = {}) {
   return false;
 }
 
-// ── 下载拦截 ──
+// ── B 站视频（用户 m35334：「b站的视频下载可以开始了」）──
+//
+// B 站播放器是 MSE：`<video>` 上是 `blob:`，内容脚本拿不到真地址。所以这里
+// 走官方接口自己问一个**能直接下载的单文件地址**：
+//
+//   1. `/x/web-interface/view?bvid=…` 拿 `cid`（一个 BV 号可能有多 P）
+//   2. `/x/player/playurl?…&fnval=1` 拿 `durl[0]` —— `fnval=1` 时 B 站给的是
+//      已经合好的整段 mp4（`fnval=4048` 那种 dash 是分轨的，得我们自己合并，
+//      ADL 只会下一个 URL，合不了）。
+//
+// 🔴 两个接口都不能在内容脚本里调：响应没有 `Access-Control-Allow-Origin`，
+// 页面上下文的 fetch 会被 CORS 挡掉。service worker 有 `host_permissions`，
+// 不受页面同源限制，这条路才走得通。
+//
+// 🔴 拿到的是**带签名和过期时间**的 CDN 地址（`deadline=` 参数），所以要马上
+// 交给 ADL，不能缓存起来下次再用。
+//
+// 🔴 那个 CDN 必须带 `Referer: https://www.bilibili.com/`，实测不带直接 403。
+// 浏览器 fetch 改不了 Referer（forbidden header），但 ADL 是 reqwest 发的，
+// 我们把 referer 塞进 payload 由它加上去 —— 这也是必须走 ADL 的原因之一。
+const BILI_REFERER = "https://www.bilibili.com/";
+
+/** 文件名里去掉 Windows 不认的字符，顺带压掉首尾空白。 */
+function safeName(s, fallback) {
+  const t = String(s || "")
+    .replace(/[\\/:*?"<>|\r\n\t]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return t || fallback;
+}
+
+/** 调 B 站接口（带登录 Cookie，登着才能拿到高码率）。 */
+async function biliApi(path) {
+  const r = await fetch(`https://api.bilibili.com${path}`, {
+    credentials: "include",
+    headers: { Accept: "application/json" },
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const j = await r.json();
+  if (j.code !== 0) throw new Error(j.message || `code ${j.code}`);
+  return j.data;
+}
+
+/** BV 号 → { url, out, size }。拿不到就抛错，由调用方报告。 */
+async function biliResolve(bvid) {
+  const view = await biliApi(`/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
+  const pages = Array.isArray(view.pages) ? view.pages : [];
+  const cid = (pages[0] && pages[0].cid) || view.cid;
+  if (!cid) throw new Error("这期视频没有可下载的播放流");
+  const part = pages.length > 1 && pages[0].part ? ` ${pages[0].part}` : "";
+  const title = safeName(`${view.title}${part}`, bvid);
+
+  const play = await biliApi(
+    `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
+      `&qn=127&fnval=1&fourk=1&platform=pc`
+  );
+  const durl = (play.durl && play.durl[0]) || null;
+  if (!durl || !durl.url) {
+    // 付费/大会员专享、地区限制之类会走到这里。
+    throw new Error("这条视频没有给出可下载的单文件地址（可能需要大会员或受地区限制）");
+  }
+  return { url: durl.url, out: `${title}.mp4`, size: durl.size || 0 };
+}
+
 //
 // 🔴 只接管"用户此刻主动发起"的下载。
 //
@@ -496,51 +560,45 @@ chrome.downloads.onCreated.addListener(async (item) => {
     }
   } catch (_) {}
 
-  // 到这里决定接管：不再 resume，直接掐掉（cancel 成功才不再还回去）。
+  // 到这里决定接管。**先投递，成功了才 cancel**（用户 m35334 报的 bug）。
   //
-  // 🔴 先把浏览器自己这条下载掐掉，**再去**投递（用户 m28163）。
+  // 🔴 早先是"先 cancel 再投递"，投递失败就 `erase` + 重新 `download()` 一次
+  // 还回浏览器。这个兜底在开着「每次询问保存位置」的 Edge 上有灾难性后果：
+  // 我们 cancel 掉的那条把浏览器的下载弹窗关掉了，紧接着那次重新 download
+  // 又弹出 Windows 的「另存为」对话框；ADL 还没起来时用户看到的就是
+  // "浏览器弹窗被强关 → Windows 保存框跳出来 → 卡半天软件才出来"。
   //
-  // 投递是网络往返：要问 /bridge、要换 token、ADL 没开时 launchAdl 还要轮询
-  // 最多 12 秒。小文件在这个窗口里早就下完了 —— 用户看到的现象就是
-  // "浏览器下载完成了，我们的下载器才弹出来"，等于两份一起下。
-  // 因为它此刻已经是 paused，这里不会再有字节流出，纯粹是清理状态。
-  let cancelled = false;
-  try {
-    await chrome.downloads.cancel(item.id);
-    cancelled = true;
-  } catch (e) {
-    console.warn("[ADL] 取消浏览器下载失败", e);
-  }
-  if (!cancelled) {
-    // 掐不掉（几乎不会发生）→ 还回浏览器，别让它卡在暂停态。
-    await release();
-    return;
-  }
-  held = false;
-
+  // 现在这条下载从头到尾都是 paused（`held === true`），字节一个都没流出去，
+  // 所以投递花多久都不影响正确性；投递成功后我们再 cancel，失败就 resume
+  // 还回浏览器 —— **resume 不会弹任何对话框**，用户只会看到下载自己继续了。
   const ok = await deliver(item.url, {
     size: item.fileSize,
     referer: item.referrer,
     out: baseName(item.filename) || undefined,
   });
 
-  try {
-    if (ok) {
-      await chrome.downloads.erase({ id: item.id });
-    } else {
-      // 交不出去（ADL 没开、被规则拦下等）→ 还回浏览器，别让用户点了没东西。
-      //
-      // 🔴 交接管时我们把浏览器的下载界面整个藏了（applyUiOptions），
-      // 这条要还给浏览器，就得先把界面放出来 —— 否则用户点了下载，
-      // 浏览器在后台默默下完，屏幕上什么都没有，比"弹个下载面板"更糟。
+  if (!ok) {
+    // 交不出去（ADL 没开、被规则拦下等）→ 原样还回浏览器继续下。
+    // 交接管时我们把下载界面藏了（applyUiOptions），这条要还给用户看，
+    // 就得先把界面放出来，否则浏览器在后台默默下完、屏幕上什么都没有。
+    try {
       await applyUiOptions(false);
-      await chrome.downloads.erase({ id: item.id });
-      await chrome.downloads.download({ url: item.url, conflictAction: "overwrite" });
-      // 收回去不在这里做：MV3 的 SW 随时可能被回收，setTimeout 不可靠。
-      // 下一次 SW 醒来（`applyUiOptions(on)`）或用户再点一次开关时会重新对齐。
-    }
+    } catch (_) {}
+    await release();
+    return;
+  }
+
+  // 交给 ADL 了，现在掐掉浏览器这条并清掉它的记录。
+  try {
+    await chrome.downloads.cancel(item.id);
   } catch (e) {
-    console.warn("[ADL] 收尾失败", e);
+    console.warn("[ADL] 取消浏览器下载失败（ADL 已经开始下了，这条留着也无害）", e);
+  }
+  held = false;
+  try {
+    await chrome.downloads.erase({ id: item.id });
+  } catch (e) {
+    console.warn("[ADL] 清理浏览器下载记录失败", e);
   }
 });
 
@@ -678,6 +736,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "adl-deliver") {
       const ok = await deliver(msg.url, { referer: msg.referer, out: baseName(msg.url) });
       sendResponse({ ok });
+      return;
+    }
+    // 内容脚本在 B 站视频页点了「↓ ADL」。
+    //
+    // 内容脚本只能看到 `blob:`，真地址得这边去问官方接口（见 biliResolve 上面
+    // 那段注释：接口没有 CORS 头，只有 SW 能调；CDN 又必须带 Referer，浏览器
+    // fetch 改不了，所以 Referer 塞给 ADL 由它加上去）。
+    if (msg.type === "adl-bili") {
+      try {
+        const res = await biliResolve(msg.bvid);
+        const ok = await deliver(res.url, {
+          referer: BILI_REFERER,
+          out: res.out,
+          size: res.size,
+          headers: { Referer: BILI_REFERER },
+        });
+        if (!ok) await reportFailure(BILI_REFERER, "没能把 B 站视频交给 ADL");
+        sendResponse({ ok });
+      } catch (e) {
+        await reportFailure(BILI_REFERER, `B 站视频：${e && e.message ? e.message : e}`);
+        sendResponse({ ok: false, error: String(e) });
+      }
       return;
     }
     if (msg.type === "downloadCurrent") {

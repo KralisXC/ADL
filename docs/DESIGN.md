@@ -4460,7 +4460,122 @@ Windows 默认 `eframe::Renderer::Wgpu` + 未显式指定时 `WGPU_BACKEND=dx12`
 实测：`ADL_RENDERER=wgpu` 连跑 30 秒、再三轮八页全导航压测，`Responding=True`、
 内存稳定 73 MB；改默认后启动日志 `[gui] 渲染后端: Wgpu`，用户确认「现在正常，没卡」。
 
-### 13.42 待续
+### 13.42 历史页筛选、浏览器拉起不再弹「另存为」、B 站视频、三处界面修补
+
+#### 13.42.1 历史页的搜索与分类
+
+`page_history` 原来一把梭全渲染。现在两个控件，都照抄任务页的写法：
+搜索 `TextEdit::singleline(&mut self.hist_search).desired_width(220.0)`，
+分类 `ComboBox::from_id_salt("adl_hist_filter").width(96.0)` 四档
+`全部 / 已完成 / 失败 / 已取消`。
+
+- 筛选与搜索是**叠加**的（先分类后关键字），关键字同时比 `url` 与 `path` 的小写形式。
+- `cancelled` 这一档用**排除法**判（`status != "completed" && status != "failed"`），
+  因为台账里根本没写过这个状态 —— `queue_fn` 里 `Err(AdlError::Cancelled)` 是
+  **不记台账**的（见 §13.41.1，暂停后继续会再来一条，热力图会数两遍）。
+  真出现其他状态时也不会被漏掉。
+- 只在 `shown != total` 时显示「筛出 N 条」，避免正常状态下多一行噪音。
+- 两个字段 `hist_search` / `hist_filter` 与任务页的 `task_search` / `task_filter`
+  分开存：两页的过滤是各自的事，共用一个字段会让"在历史页搜了 hls，回任务页
+  列表也只剩 hls"。
+
+#### 13.42.2 浏览器拉起时不再弹 Windows「另存为」
+
+用户报的链路：退出 ADL → 在浏览器里点下载 → 浏览器的下载弹窗被强制关掉 →
+**弹出 Windows 的"另存为"对话框** → 卡一会儿 ADL 才出来。
+
+根因在 `background.js` 的 `onCreated` 收尾原来写法是「先 cancel、后 deliver，
+失败了再 `downloads.download` 重下」：
+
+1. `cancel` 把那条下载连同它的「另存为」对话框一起关掉；
+2. `deliver` 要等 ADL 起来（native host 3 秒超时 + 最多 12 秒轮询 `/bridge`）；
+3. 真的没投递成功时走兜底 `chrome.downloads.download({url, conflictAction})`
+   —— 在开了「每次询问保存位置」的 Edge 上，**这一步就是那个"另存为"框**。
+
+改法：**先投递，投递成功才 cancel**。
+
+```js
+const ok = await deliver(item.url, { ... });
+if (!ok) { await applyUiOptions(false); await release(); return; }
+try { await chrome.downloads.cancel(item.id); } catch (e) { ... }
+held = false;
+try { await chrome.downloads.erase({ id: item.id }); } catch (e) { ... }
+```
+
+理由是这条下载全程 `paused`（`held === true`），字节一个都没流出去，投递花多久
+都不影响正确性；失败时 `resume()` 是静默的，**不会弹任何对话框** —— 用户只会看到
+下载自己继续。
+
+冷启动实测：`Start-Process` 到 `GET /bridge` 首次 200 只要 **668 ms**。所以"卡很久"
+不是我们启动慢，是上面那条链 + 浏览器自己的对话框。（另：宿主 `spawn_main()`
+用 `current_exe()` 不带任何参数 —— Chromium 调宿主时只追加扩展 origin，
+**浏览器不会给宿主传参**，所以没法靠加 `--from-browser` 让主程序区分。）
+
+#### 13.42.3 B 站视频：走官方接口拿单文件 mp4
+
+B 站播放器是 MSE，`<video src>` 是 `blob:` 地址，悬停吸附那套完全拿不到真链接。
+
+- `content.js` 的 `biliBvid()` 只认 `location.pathname` 里的 `/video/BV…`
+  （不看播放器容器 —— 容器 id/class 一直变，URL 形状最稳）；据此放宽
+  `onOver` 的判据：`VIDEO` 且 `biliBvid()` 非空时就显示按钮，不看 `mediaUrl`
+  （它对 `blob:` 必返 null）。
+- 点按钮发 `adl-bili` 给 background，由 `biliResolve(bvid)` 调官方接口：
+  `/x/web-interface/view` 拿 `cid` 与 `title`，`/x/player/playurl?...&fnval=1`
+  拿 **`durl[0]`（单文件 mp4）**。`fnval=1` 是关键 —— `fnval=16`/`4048` 给 dash，
+  音视频拆两路要 ffmpeg 合并，而 ADL 只会下一个 URL。
+
+三条实测得到、写进注释的硬约束：
+
+1. **接口必须在 background 里调**。`api.bilibili.com` 响应**没有** `Access-Control-Allow-Origin`，
+   内容脚本 `fetch` 会被页面 CORS 拦掉；background 有 `host_permissions: ["<all_urls>"]`，不受限。
+2. **CDN 必须带 `Referer: https://www.bilibili.com/`**。实测：不带 → `403 Forbidden`
+   （第二次 `503`）；带 → `206` + `Content-Range: bytes 0-1023/51973319`。
+   浏览器 `fetch` 改不了 `Referer`（forbidden header），只能由 ADL 的 reqwest 发。
+3. **地址带 `deadline=` 签名会过期**，拿到立刻投递，不能缓存。
+
+实测数据：`BV1GJ411x7h7` → `cid=137649199`、`length=213000`、`durl.size=51973319`、
+`quality=64`。同时确认 CDN 支持 Range，所以多线程分片直接可用。
+
+#### 13.42.4 「打开文件所在位置」不再闪 cmd 窗口
+
+`platform::open_path` 走的是 `cmd /C start "" <dir>`。crate 加了
+`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` 只让**我们自己**
+不带控制台，子进程 `cmd.exe` 照样会新建一个黑框。修法：
+
+```rust
+use std::os::windows::process::CommandExt;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+std::process::Command::new("cmd")
+    .args(["/C", "start", "", &dir.display().to_string()])
+    .creation_flags(CREATE_NO_WINDOW)
+    .spawn()?;
+```
+
+同一处理已在 `native_host::spawn_main()` 与插件 `exec` 里用过。
+
+#### 13.42.5 任务行「⋯」菜单要能看到 hover
+
+菜单项原来全是 `egui::Button::new(..).frame(false)` —— 去掉按钮框后就**没有任何
+hover 反馈**，鼠标在哪一项上看不出来。新增自由函数 `menu_item(ui, label, danger)`：
+`egui::Button::new(RichText::new(label).color(ink/danger)).frame(true).frame_when_inactive(false)`
+—— 平时无底色，hover/按下时由 egui 画主题的按钮底色，`danger` 只改文字色。
+
+#### 13.42.6 插件动作按扩展名过滤（`UiAction.ext`）
+
+转码插件声明了两条 `place = "task"` 的动作，它们对 `.exe`/`.zip` 这种任务毫无意义，
+详情页里摆一排点不动的按钮只会让人怀疑点错了。
+
+`manifest::UiAction` 新增 `#[serde(default)] pub ext: Vec<String>`。与 `auto_ext`
+是两个方向：`auto_ext` 说"下完自动跑"，`ext` 说"按钮给谁看"。空 = 全都显示。
+
+`fn task_actions_for(snapshot, url)` 多收一个 `url`，在 `place == "task"` 之后再按
+URL 扩展名（切 `?`/`#` 后 `rsplit_once('.')` 小写）过滤。转码插件两条动作都加了
+`ext = ["mp4","mkv","webm","mov","avi","flv","ts","m4v","mp3","m4a","flac","wav","ogg","aac","m3u8"]`。
+
+实测：`.mkv` 任务的「⋯」有「无损转 MP4」「提取音轨（m4a）」；`.exe` 任务的「⋯」
+只有 打开文件所在位置 / 查看详情… / 复制下载地址 / 删除任务…。
+
+### 13.43 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

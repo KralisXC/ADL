@@ -352,14 +352,22 @@ pub fn open_in_browser(url: &str) {
 ///
 /// 目录不存在时先建出来：用户第一次点这个按钮时 `plugins/` 往往还没建，
 /// 直接 `start` 一个不存在的路径会静默失败，看起来像按钮没反应。
+///
+/// 🔴 `cmd /C start` 会开一个控制台窗口（用户 m35514 报「打开文件位置会出现
+/// cmd 窗口」）。`windows_subsystem = "windows"` 只是让**我们自己**不带控制台，
+/// 子进程 `cmd.exe` 照样会新建一个。必须给 `Command` 加
+/// `CREATE_NO_WINDOW`（0x0800_0000）才彻底不闪。
 pub fn open_path(dir: &std::path::Path) -> std::io::Result<()> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("cmd")
             .args(["/C", "start", "", &dir.display().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
     }
     #[cfg(target_os = "macos")]

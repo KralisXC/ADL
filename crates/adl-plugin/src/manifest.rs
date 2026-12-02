@@ -193,6 +193,14 @@ pub struct UiAction {
     /// （用户 m31709）。按扩展名声明是纯数据，插件依旧不注入任何代码。
     #[serde(default)]
     pub auto_ext: Vec<String>,
+    /// 只对这些扩展名的任务显示这个动作（空 = 全都显示）。
+    ///
+    /// 和 `auto_ext` 是两个方向：`auto_ext` 说"下完自动跑"，这里说"按钮给谁看"。
+    /// 之所以要分开是因为转码插件同时声明了两条动作（转 MP4 / 提取音轨），
+    /// 它们对 `.exe`、`.zip` 这种任务毫无意义 —— 详情页里摆一排点不动的按钮
+    /// 只会让人怀疑是不是点错了（用户 m35514）。
+    #[serde(default)]
+    pub ext: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

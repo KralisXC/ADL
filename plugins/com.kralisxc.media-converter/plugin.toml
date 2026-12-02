@@ -6,12 +6,12 @@ api_version = 1
 entry = "main.js"
 kind = "quickjs"
 
-# 这些能力都只在 trusted 模式下真正放行：
+# 这些能力都只在 trusted 模式下（或用户点动作时放行过）真正放开：
 #   exec     —— 调 ffmpeg
 #   fs_read  —— 探输出文件是否重名
 #   fs_write —— 写转换结果
-# safe 模式下按钮根本不显示（ui.collect 只在 trusted 时输出 actions），
-# 所以不会出现"点得动但干不了"的尴尬。
+# safe 模式下按钮照常显示，点的时候界面弹一次确认框，允许之后本进程内不再问
+# （用户 m32088 / m32176 第 4 条）。
 [permissions]
 exec = true
 notify = true
@@ -23,6 +23,9 @@ fs_write = ["*"]
 
 [limits]
 timeout_ms = 5000
+# 用户点出来的动作（onAction）单独给分钟级预算：转一段长视频本来就要几分钟，
+# 拿下载管线的 5 秒去卡它只会误报「插件动作没有返回结果」（用户 m34428）。
+action_timeout_ms = 3600000
 memory_mb = 64
 
 # 动作入口也要在 [[hooks]] 里声明，否则 active_hooks 里没有它，
@@ -33,6 +36,9 @@ priority = 60
 
 # place = "task" → 出现在任务行的「⋯」菜单和任务详情页顶栏，作用于这一个任务的产物。
 #
+# ext = [...] → 只对这些扩展名的任务显示按钮。转码动作摆在一个 .exe / .zip
+# 任务上毫无意义，只会让用户以为自己点错了（用户 m35514）。
+#
 # auto_ext = ["m3u8"] → 这个扩展名的下载**一完成就自动执行**，不用用户点。
 # HLS 必须这样：`.m3u8` 落到本地只有几百字节的播放清单，用户要的是能直接播的
 # 视频；清单里的分片地址只有服务器还认的时候能拉，等用户发现"打不开"再去点
@@ -42,11 +48,20 @@ id = "to-mp4"
 label = "无损转 MP4"
 place = "task"
 auto_ext = ["m3u8"]
+ext = [
+    "m3u8", "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v", "mpg", "mpeg",
+    "wmv", "3gp", "ogv",
+    "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma",
+]
 
 [[ui.actions]]
 id = "extract-audio"
 label = "提取音轨（m4a）"
 place = "task"
+ext = [
+    "m3u8", "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v", "mpg", "mpeg",
+    "wmv", "3gp", "ogv",
+]
 
 # 「自动转换」开关（用户 m32163 / m32176 第 3 条）。
 #
