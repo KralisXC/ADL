@@ -4340,7 +4340,127 @@ media-converter 的 `plugin.toml` 写的是 `timeout_ms = 5000`。转一个 10 �
 第一次转 → `E:\ADL\probe\hlsdl\loremfile-720p.mp4` 3,997,313 B；
 第二次点 → 消息「已经转好了，没有重复转换：…」，目录里始终只有 1 个 mp4。
 
-### 13.41 待续
+### 13.41 台账、历史页、消息分组、批量转换、回退安全模式、渲染后端
+
+这一节是用户 m34668 一次提的八条（B 站视频提取被 m34641 明确延后）。
+
+#### 13.41.1 热力图不亮 / 累计下载删任务就归零：GUI 从来没写过 `history.json`
+
+`crates/adl-app/src/history.rs` 的 `History`/`TaskRecord` 一直是**只有 CLI 在写**
+（`crates/adl-app/src/main.rs` 下载完 `History::add`）。GUI 侧的 `queue_fn::launch_task`
+收尾只改 `Task` 的内存状态，从来没往 `history.json` 里记一笔，于是：
+
+- `page_home` 的热力图 `History::load()` 永远是空的 → 一格都不亮；
+- 「累计下载」卡是 `snapshot()` 里现存 `completed` 任务的 `total` 求和 →
+  用户在任务列表里删一条，累计数就少一截。
+
+修法（`crates/adl-gui/src/queue_fn.rs`）：
+
+- `launch_task` 里 `gui.rt.spawn` 之前取 `let started_unix = adl_app::history::now_unix();`
+  （**不能在收尾时取**，那是完成时刻，热力图按"启动日期"归档）；
+- 收尾 `match &res` 三个分支各调 `record_history(...)`：`Ok(r)` → `"completed"`；
+  `Err(AdlError::Cancelled)` → **不记**（用户暂停后点继续会再走一次 `download()`，
+  记两次会让热力图把同一次下载数成两笔）；`Err(e)` → `"failed"` + `(aria2_code, 文案)`。
+- 🔴 `AdlError::aria2_code()` 返回 `u16`，`TaskRecord::error_code` 是 `Option<i32>`，
+  要 `as i32`。
+
+`page_home` 的累计数改成读台账：
+`History::load().tasks.iter().filter(|t| t.status == "completed").map(|t| t.total).sum()`，
+并加一行「共 N 条历史记录，删掉任务列表也不会少。」+「查看下载历史」按钮进新页。
+
+#### 13.41.2 新增「下载历史」页（`Tab::History`）
+
+`page_history`：顶部一张卡（`‹ 主页` / `共 N 条 · 成功 M 条 · 累计 X` /「清空历史」），
+下面 `virtual_table` 五列 `状态 / 文件 / 大小 / 用时 / 时间`。
+
+- 文件名用 `truncated_link`，点一下：有 `path` 就 `platform::open_path(dir)`
+  （**文件可能早被用户删了，这很正常，不打扰他**）；没有 `path` 就复制 URL。
+- 「时间」用 `history::format_ago`（N 秒前/分钟前/小时前/天前）。
+- 「用时」用新加的 `format_elapsed(ms)`：`0` → `—`，`<1s` → `<1 秒`，
+  其余 `N 秒` / `M:SS` / `H:MM`。
+  🔴 第一版直接 `(ms + 500) / 1000`，实机两条记录全是 12ms/195ms → 整列显示「0 秒」，
+  看着像没记。补了 `—` 与 `<1 秒` 两档才像话。
+
+#### 13.41.3 启动落在主页
+
+`initial_tab` 的兜底分支从 `_ => Tab::Tasks` 改成 `_ => Tab::Home`。
+`ADL_TAB` 环境变量仍优先（`home/tasks/plugins/notices/terminal/settings/browser/plugin:<id>:<page>`），
+自动化测试照旧能直接落在任意页。
+
+#### 13.41.4 消息：滑到就当作已读 + 按时间分组
+
+- `notice.rs` 新增 `mark_read_at(id) -> bool`、`bucket(unix) -> usize`（0=1天内 / 1=7天内 /
+  2=30天内 / 3=很久以前）、`bucket_label(idx)`。
+- `page_notices` 用**矩形与滚动视口相交**判"看过了"：先把 `ui.max_rect()`（滚动区自身的
+  矩形）存下来，画每条卡片后 `if !n.read && viewport.intersects(rect) { seen.push(id) }`，
+  循环结束再统一 `mark_read_at` + `save()`。
+  🔴 不能写在循环里边走边改 `self.notices`（`items` 是 `cloned()` 出来的快照，
+  而且 `mark_all_read` 那种写操作会让这一帧的列表跳位）。
+  🔴 也不用 `clicked()`：用户要的是"点过去看到哪一条就哪一条已读"（m34668），
+  滚动过去同样算看到。
+- 分组标题按 `bucket` 变化插入一次（「1 天内 / 7 天内 / 30 天内 / 很久以前」），
+  比每条都写"3 小时前"更好扫。
+
+#### 13.41.5 切回安全模式：把已放行的插件收回去
+
+`hostapi` 新增 `revoke_all()`（遍历 `GRANTS` 每个 slot `store(false)`）。
+`set_settings` 里 `mode` 从 trusted 变 safe 时调它 —— 只改 `cfg.mode` 不够：
+`allowed()` 是 `mode.trusted() || granted`，而 `granted` 是进程级的，
+用户点过一次「允许」之后就一直有效，切回安全模式那些要 exec/fs 的开关照样能用。
+反方向（safe → trusted）不用做任何事，`mode` 一变就全通了。
+
+实测（用户 m35280 手动确认）：信任模式下「本地媒体转换 设置」的勾选框可点；
+切回安全模式 + 保存后，同一个勾选框**变灰点不动**，并显示提示
+「（要信任模式，或先在任务上点一次它的动作并允许）」。
+
+#### 13.41.6 插件设置卡片右侧溢出
+
+`plugins.rs::page_plugin_settings` 原来是 `label_cell(210.0) + cell(280.0) + hint(...)`
+横排，`210 + 12 + 280 = 502` 再加提示文字，超过卡片可用宽度就顶出右边界（用户 m34668
+的截图）。改成 `LABEL_W = 160.0`、控件宽 `(available_width - 4).max(120)`、
+`ComboBox` `(available_width - 6).clamp(120, 320)`、`TextEdit` 用 `available_width - 6`，
+并且把「（要信任模式…）」和 `note` 都挪到**下一行**（`add_space(LABEL_W + GAP)` 后再 `hint`）。
+
+#### 13.41.7 批量转换
+
+任务页多选工具条在「继续所选」后加一个按钮：只统计选中里 `status == "completed" &&
+is_hls_url(url)` 的，文案 `批量转 MP4（N 条）`；有部分不可转时显示 `转 MP4（M/N 条）`，
+`on_hover_text` 说明为什么少了。
+
+点击后不直接连开 N 个，而是 `bulk_convert = Some(ids)` + `pump_bulk_convert()`：
+- 第一条走 `run_task_action`（会正常弹一次授权框）；
+- 授权通过后 `GrantThen::TaskAction` 分支里跑完第一条再 `pump_bulk_convert()` 取下一条。
+
+🔴 不能在点按钮那一刻就 `for id in ids { self.run_task_action(...) }`：
+`run_task_action` 在没放行时会把 `grant_ask` 覆盖成最后一条，用户只看到一次弹框、
+但只有最后那条真的执行了。串行泵可以保证"一次授权、逐条跑完"，
+且进度条（`job_progress`）也只有一条在动，不会互相覆盖标题。
+
+实测：两条 HLS 任务（`hls-a.mp4` / `hls-b.mp4`）批量转完各 3,997,313 B，
+`ffprobe` 都是 `duration=10.026667`，目录里各只有一份，通知也只有两条。
+
+#### 13.41.8 渲染后端默认改成 wgpu/DX12（🔴 崩溃是 Intel OpenGL 驱动）
+
+用户 m35151「程序未响应」。事件日志 `Application` Id 1000 给的是：
+
+```
+Faulting module name: ig11icd64.dll, version: 31.0.101.2125
+Exception code: 0xc0000005   Fault offset: 0xb963a0
+Faulting application: adl-gui.exe 0.2.2.0
+```
+
+`ig11icd64.dll` 是 Intel 核显的 **OpenGL** 驱动（ICD）。30 天内的同类崩溃：
+`11/27 18:35` 同模块同 offset 一次、`11/21` 十三次 `igvk64.dll`（Vulkan 后端试验期）、
+`11/29 03:36` 一次是我们自己的代码（0.1.0）。
+
+所以不是我们的代码崩，是 glow(OpenGL) 后端把进程带下去了。改动：
+Windows 默认 `eframe::Renderer::Wgpu` + 未显式指定时 `WGPU_BACKEND=dx12`；
+`ADL_RENDERER=glow` 作为显式回退口子保留（旧显卡/Linux 上更稳）；非 Windows 仍默认 glow。
+
+实测：`ADL_RENDERER=wgpu` 连跑 30 秒、再三轮八页全导航压测，`Responding=True`、
+内存稳定 73 MB；改默认后启动日志 `[gui] 渲染后端: Wgpu`，用户确认「现在正常，没卡」。
+
+### 13.42 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。
@@ -4368,8 +4488,8 @@ media-converter 的 `plugin.toml` 写的是 `timeout_ms = 5000`。转一个 10 �
 - 淡入覆盖三个 overlay（添加下载 / 关闭询问 / 消息 toast）、状态条和换页。换页走 §13.12
   的通道，但**只有透明度、没有位移**（位移会闪）；`Terminal | Tasks | Notices` 三页
   主动不参与淡入。
-- 消息中心只有"全部已读 / 清空"两个批量动作，没有单条已读、没有按级别过滤。
-  条数上限 200 已经够用，真要翻旧账再补。
+- 消息中心现在支持"滑到即已读"与按时间分组（见 §13.41.4），但仍**没有按级别过滤**，
+  也没有单条删除。条数上限 200 已经够用，真要翻旧账再补。
 - 插件卸载已经做了（标记 + 下次启动删目录，见 §13.13），但**没有"移到回收站"这个选项**：
   现在是直接 `remove_dir_all`。真要稳妥，得先定回收站方案（Windows 是 `SHFileOperation`
   或 `IFileOperation`，跨平台没统一 API）。

@@ -118,6 +118,20 @@ impl Store {
         }
     }
 
+    /// 把某一条标成已读，返回是否真的改了（没改就省一次写盘）。
+    ///
+    /// 消息页现在"看到哪条哪条就自动已读"（用户 m34668），滚过去就算看过
+    /// —— 一条条点"已读"没人会这么用。
+    pub fn mark_read_at(&mut self, id: u64) -> bool {
+        if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
+            if !n.read {
+                n.read = true;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
     }
@@ -137,5 +151,36 @@ pub fn ago(unix: u64) -> String {
         format!("{} 小时前", d / 3600)
     } else {
         format!("{} 天前", d / 86_400)
+    }
+}
+
+/// 时间分组的桶号（消息页用它插"1 天内 / 7 天内 / …"的分隔标题）。
+///
+/// 返回 0..=3，按时间**从近到远**排；列表本身是倒序（最新在上），所以
+/// 直接比较两个相邻条目的桶号不相等时插一个标题即可，不需要先分组排序。
+/// 分隔按"距今多久"切而不是按自然日切：用户在消息页关心的是"这是不是
+/// 今天的事"，而不是"这是星期几"。
+pub fn bucket(unix: u64) -> usize {
+    let now = adl_app::history::now_unix();
+    let d = now.saturating_sub(unix);
+    const DAY: u64 = 86_400;
+    if d < DAY {
+        0
+    } else if d < 7 * DAY {
+        1
+    } else if d < 30 * DAY {
+        2
+    } else {
+        3
+    }
+}
+
+/// 分组标题文案，下标与 [`bucket`] 对齐。
+pub fn bucket_label(idx: usize) -> &'static str {
+    match idx {
+        0 => "1 天内",
+        1 => "7 天内",
+        2 => "30 天内",
+        _ => "很久以前",
     }
 }

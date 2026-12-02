@@ -954,10 +954,21 @@ impl App {
                 let editable = s.get("editable").and_then(|x| x.as_bool()).unwrap_or(false);
                 let note = s.get("note").and_then(|x| x.as_str()).map(|v| v.to_string());
 
+                // 一行一项：左标签固定窄列，右边控件吃掉剩余宽度。
+                //
+                // 🔴 原来是 `label_cell(210) + cell(280) + 行内 hint`，三者
+                // 在 `ui.horizontal` 里**不折行**，210+12+280 再加上"要信任
+                // 模式…"那句提示就超出卡片可用宽度，卡片右侧被顶出容器
+                // （用户 m34668 报的"卡片超出了右边，没对齐"）。
+                // 现在：标签 160、控件用 `available_width()`，提示文字另起
+                // 一行 —— 内容再长也只是往下长，不会横向顶出去。
+                const LABEL_W: f32 = 160.0;
+                const GAP: f32 = 12.0;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    adl_ui::widgets::label_cell(ui, 210.0, &label);
-                    adl_ui::widgets::cell(ui, 280.0, |ui| match kind.as_str() {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    adl_ui::widgets::label_cell(ui, LABEL_W, &label);
+                    let ctrl_w = (ui.available_width() - 4.0).max(120.0);
+                    adl_ui::widgets::cell(ui, ctrl_w, |ui| match kind.as_str() {
                         "boolean" => {
                             let mut b = value == "true";
                             let r = ui.add_enabled_ui(editable, |ui| {
@@ -981,7 +992,7 @@ impl App {
                             let mut cur = value.clone();
                             ui.add_enabled_ui(editable, |ui| {
                                 egui::ComboBox::from_id_salt(format!("page.{plugin}.{key}"))
-                                    .width(260.0)
+                                    .width((ui.available_width() - 6.0).clamp(120.0, 320.0))
                                     .selected_text(cur.clone())
                                     .show_ui(ui, |ui| {
                                         for o in &opts {
@@ -1001,7 +1012,8 @@ impl App {
                             if ui
                                 .add_enabled(
                                     editable,
-                                    egui::TextEdit::singleline(buf).desired_width(260.0),
+                                    egui::TextEdit::singleline(buf)
+                                        .desired_width(ui.available_width() - 6.0),
                                 )
                                 .changed()
                             {
@@ -1009,13 +1021,16 @@ impl App {
                             }
                         }
                     });
-                    if !editable {
-                        adl_ui::widgets::hint(ui, "（要信任模式，或先在任务上点一次它的动作并允许）");
-                    }
                 });
+                if !editable {
+                    ui.horizontal(|ui| {
+                        ui.add_space(LABEL_W + GAP);
+                        adl_ui::widgets::hint(ui, "（要信任模式，或先在任务上点一次它的动作并允许）");
+                    });
+                }
                 if let Some(n) = note {
                     ui.horizontal(|ui| {
-                        adl_ui::widgets::label_cell(ui, 210.0, "");
+                        ui.add_space(LABEL_W + GAP);
                         adl_ui::widgets::hint(ui, &n);
                     });
                 }

@@ -207,6 +207,11 @@ enum Tab {
     /// 页面显示"任务已删除"而不是崩。
     TaskDetail(u64),
     Settings,
+    /// 下载历史：`history.json` 的完整台账（任务列表会被自动清理，这里不会）。
+    ///
+    /// 从主页「累计下载」卡片点进来（m34668）—— 那个数字就是这张表的求和，
+    /// 点进来的地方和数字出处必须是同一个东西，否则用户会怀疑数字是编的。
+    History,
     /// 浏览器接管：扩展端的全部配置都在这里调，浏览器里只留一个开关。
     ///
     /// 用户 m24075：「浏览器上只有开启关闭，其他的我想能在我们的软件里调」。
@@ -355,6 +360,13 @@ struct App {
     selected: BTreeSet<u64>,
     /// 批量删除的确认（`Some(..)` = 正在问"要移除这几条吗"）。
     bulk_ask: Option<BulkAsk>,
+    /// 批量转换剩下的任务 id（用户 m34668「怎么做多选转换呢？就是批量转换」）。
+    ///
+    /// 第一次点「批量转 MP4」时把整批 id 放这儿，`pump_bulk_convert` 只派
+    /// 第一条（它会触发一次授权弹窗），用户在弹窗里点「允许并继续」之后
+    /// 再由回调把剩下的跑完。放成 `App` 字段是因为授权弹窗跨帧，局部变量
+    /// 活不到用户点按钮那一刻。
+    bulk_convert: Option<Vec<u64>>,
     /// 上次自动清理"已完成任务"的时刻。
     ///
     /// 用户 m25147：「这个 #N 的 id 可以就是下载了东西之后一定时间清理这个 id
@@ -383,9 +395,15 @@ struct App {
     market_url: String,
 
     // ── 软件自动更新（走 GitHub Releases）──
-    // 只在用户点「检查更新」时发一次请求，不常驻轮询：下载器没必要隔一小时
-    // 打一次 GitHub。`update_rx` 拿到结果后必须置 None（同 market_rx）。
+    // 启动时查一次，之后每 24 小时再查一次（用户 m34668 让我定时机）。
+    // 不常驻轮询：下载器没必要隔几分钟打一次 GitHub。`update_rx` 拿到结果
+    // 后必须置 None（同 market_rx），否则会每帧重试。
     update_rx: Option<std::sync::mpsc::Receiver<Result<update::ReleaseInfo, String>>>,
+    /// 下一次**自动**检查更新的时刻。
+    ///
+    /// 用"下一次"而不是"上次"：成功之后是 24 小时后，失败之后是 1 小时后
+    /// （断网、GitHub 抖动不该让用户等一整天，但也不能失败就每帧重试）。
+    update_next: Option<std::time::Instant>,
     /// 已经查到的最新版本信息（`None` = 还没查过）。
     update_info: Option<update::ReleaseInfo>,
     /// 检查更新的结果说明（错误或"已是最新"）。
@@ -601,6 +619,22 @@ const TOAST_FADE: f32 = 0.35;
 /// 不清理的话那条进度会永远停在最后一次的百分比上，比不显示更糟。
 const JOB_PROGRESS_TTL: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// 自动检查更新的间隔（用户 m34668 让我定）。
+///
+/// 定 24 小时的理由：
+/// - 启动时查一次已经覆盖了绝大多数场景（用户一天到晚不会重启十几次）；
+/// - 下载器常驻几天不关时，一天查一次足够 —— 新版本也不差这几个小时，
+///   而这个程序没有后台服务，多查只是白打 GitHub 的 API；
+/// - 失败之后单独缩短到 [`UPDATE_RETRY`]，见 `fn logic` 里的分派。
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// 检查更新**失败**之后多久再试。
+///
+/// 不能也等 24 小时：刚开机那一下经常是网络还没通（Wi-Fi 尚在认证、
+/// 代理还没起来），失败一次就一整天不查，用户会觉得"自动更新坏了"。
+/// 也不能立刻重试：GitHub 限流的响应本来就带 60 秒冷却，1 小时是折中。
+const UPDATE_RETRY: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// 托盘图标的固定身份。
 ///
 /// Windows 用 GUID（而不是 exe 路径 + 进程序号）来记住这个图标在任务栏上的
@@ -704,7 +738,10 @@ impl App {
                 let g = it.next().unwrap_or("").to_string();
                 Tab::Plugin(p, g)
             }
-            _ => Tab::Tasks,
+            // 默认落在主页：用户打开下载器第一件事是看"现在在干什么"，
+            // 而主页有统计卡 + 热力图，任务列表反而要再点一下才看得到
+            // （用户 m34668：打开软件自动到主页）。
+            _ => Tab::Home,
         };
 
         // 启动时查一次更新（设置里可关）。这里先起，免得在 `Self { .. }`
@@ -791,6 +828,7 @@ impl App {
             task_sort: cfg.task_sort.clone(),
             selected: BTreeSet::new(),
             bulk_ask: None,
+            bulk_convert: None,
             last_cleanup: Instant::now(),
             market_rx: None,
             market_entries: Vec::new(),
@@ -804,6 +842,12 @@ impl App {
                 cfg.market_url.clone()
             },
             update_rx: boot_update,
+            // 启动那次已经把 24 小时计时起点用了：无论成功失败都从现在重算。
+            update_next: if cfg.check_update {
+                Some(Instant::now() + UPDATE_EVERY)
+            } else {
+                None
+            },
             update_info: None,
             update_note: None,
             update_dl_rx: None,
@@ -1791,10 +1835,14 @@ impl eframe::App for App {
                         Some((format!("已是最新（{}）", update::CURRENT_VERSION), false))
                     };
                     self.update_info = Some(info);
+                    // 查成功了一次，下一次在 24 小时后。
+                    self.update_next = Some(Instant::now() + UPDATE_EVERY);
                 }
                 Ok(Err(e)) => {
                     self.update_rx = None;
                     self.update_note = Some((e, true));
+                    // 失败只等 1 小时（开机时网络常常还没就绪）。
+                    self.update_next = Some(Instant::now() + UPDATE_RETRY);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -1802,6 +1850,25 @@ impl eframe::App for App {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_rx = None;
                     self.update_note = Some(("检查更新的连接断了".to_string(), true));
+                    self.update_next = Some(Instant::now() + UPDATE_RETRY);
+                }
+            }
+        }
+        // 定时的那一路：到点就发一次，只在没有正在进行的检查时发。
+        //
+        // 半分钟的可容忍偏差是为了让 `request_repaint_after` 不必精确到毫秒
+        // —— `logic` 本来就被托盘的 250 ms 心跳驱动着，多等半分钟没人察觉。
+        if self.update_rx.is_none() {
+            if let Some(at) = self.update_next {
+                if Instant::now() >= at {
+                    if self.gui.cfg.lock().unwrap().check_update {
+                        self.update_rx = Some(update::start_check(&self.gui, String::new()));
+                    } else {
+                        // 用户中途把开关关了：不要再排下一次。
+                        self.update_next = None;
+                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(30));
                 }
             }
         }
@@ -2035,6 +2102,7 @@ impl eframe::App for App {
                             ui.set_width(ui.available_width());
                             match self.tab.clone() {
                                 Tab::Home => self.page_home(ui),
+                                Tab::History => self.page_history(ui),
                                 Tab::Plugins => self.page_plugins(ui),
                                 Tab::Settings => self.page_settings(ui),
                                 Tab::Browser => self.page_browser(ui),
@@ -2544,6 +2612,7 @@ impl App {
         match &self.tab {
             Tab::Home => "主页".to_string(),
             Tab::Tasks => "任务列表".to_string(),
+            Tab::History => "下载历史".to_string(),
             Tab::Plugins => "插件".to_string(),
             Tab::Notices => "消息".to_string(),
             Tab::Terminal => "终端".to_string(),
@@ -3266,6 +3335,42 @@ impl App {
                     }
                     self.set_status(format!("已把 {n} 条任务放回队列"), false);
                 }
+                // 批量转 MP4（用户 m34668）。
+                //
+                // 只统计"能转"的：已完成、且 URL 是 HLS 播放清单。别的任务
+                // 即使勾上也别混进来 —— 用户勾了十条，其中三条不是 m3u8，
+                // 弹一句"其中 3 条不是 m3u8 流，已跳过"比什么都不说好。
+                let hls_ids: Vec<u64> = {
+                    let tasks = self.gui.tasks.lock().unwrap();
+                    self.selected
+                        .iter()
+                        .filter_map(|id| {
+                            tasks
+                                .iter()
+                                .find(|t| t.id == *id)
+                                .filter(|t| t.status == "completed" && is_hls_url(&t.url))
+                                .map(|t| t.id)
+                        })
+                        .collect()
+                };
+                if !hls_ids.is_empty() {
+                    let label = if hls_ids.len() == selected_n {
+                        format!("批量转 MP4（{} 条）", hls_ids.len())
+                    } else {
+                        format!("转 MP4（{}/{} 条）", hls_ids.len(), selected_n)
+                    };
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(
+                            "把选中的 HLS 播放清单逐个交给媒体转换插件，\
+                             一次授权之后这批就不再问",
+                        )
+                        .clicked()
+                    {
+                        self.bulk_convert = Some(hls_ids);
+                        self.pump_bulk_convert();
+                    }
+                }
                 if ui.small_button("删除所选…").clicked() {
                     self.bulk_ask = Some(BulkAsk {
                         ids: self.selected.iter().copied().collect(),
@@ -3833,10 +3938,48 @@ impl App {
         match ask.then {
             GrantThen::Action { action } => self.do_run_action(&ask.plugin, &action),
             GrantThen::TaskAction { action, task_id } => {
-                self.do_run_task_action(&ask.plugin, &action, task_id)
+                self.do_run_task_action(&ask.plugin, &action, task_id);
+                // 批量转换：刚才那条只是"第一个"，放行之后把剩下的补上。
+                //
+                // 之所以不在点按钮那一刻就把 N 条都派出去：`run_task_action`
+                // 遇到未放行会把**每条**都塞成 `grant_ask`，后一条覆盖前一条，
+                // 用户点一次「允许」只会跑掉最后一条。现在一次弹框、一次放行，
+                // 头一条由 `GrantThen::TaskAction` 跑，其余走这里。
+                self.pump_bulk_convert();
             }
             GrantThen::Command { command } => self.do_run_command(&ask.plugin, &command),
         }
+    }
+
+    /// 把 `bulk_convert` 里的任务逐个交给插件；已经放行过就不必再弹框。
+    ///
+    /// 队列放在 `App` 上而不是闭包里：授权弹窗是**跨帧**的（用户可能盯着
+    /// 那句话看几秒），局部变量活不到那时候。
+    fn pump_bulk_convert(&mut self) {
+        let Some(mut ids) = self.bulk_convert.take() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let first = ids.remove(0);
+        if self.needs_grant(HLS_PLUGIN) {
+            // 还没放行：只派第一条（它会弹一次框），剩下的存回去，
+            // 等 `show_grant_modal` 里的回调再接着走。
+            self.bulk_convert = Some(ids);
+            self.run_task_action(HLS_PLUGIN, HLS_ACTION, first);
+            return;
+        }
+        // 已放行（信任模式，或用户刚点过「允许」）：整批直接跑，
+        // 不再为每条重新问一遍 `needs_grant`。
+        self.do_run_task_action(HLS_PLUGIN, HLS_ACTION, first);
+        for id in &ids {
+            self.do_run_task_action(HLS_PLUGIN, HLS_ACTION, *id);
+        }
+        self.set_status(
+            format!("已把 {} 条 HLS 任务交给媒体转换插件", ids.len() + 1),
+            false,
+        );
     }
 
     /// 新建下载：**每个下载一个独立小窗**（原生窗口、置顶、可拖动）。
@@ -4055,7 +4198,19 @@ impl App {
         let total = tasks.len();
         let done = tasks.iter().filter(|t| t.status == "completed").count();
         let failed = tasks.iter().filter(|t| t.status == "failed").count();
-        let bytes: u64 = tasks.iter().filter(|t| t.status == "completed").map(|t| t.total).sum();
+        // 累计下载看**历史台账**，不看当前任务表。
+        //
+        // 原来是从 `tasks` 里筛 completed 求和，用户一删任务那个数字就掉下来
+        // —— 这跟"累计"两个字自相矛盾（m34668）。历史文件是长期档案，
+        // 任务表只是"现在手上有什么"。
+        let hist = adl_app::history::History::load();
+        let bytes: u64 = hist
+            .tasks
+            .iter()
+            .filter(|t| t.status == "completed")
+            .map(|t| t.total)
+            .sum();
+        let hist_count = hist.tasks.len();
 
         // 四张统计卡：宽度必须"刚好填满一行"。
         //
@@ -4083,6 +4238,20 @@ impl App {
                     adl_ui::widgets::stat_card(ui, &val, label, tone);
                 });
             }
+        });
+        // 累计下载那张卡下面给一个入口（m34668）：数字是历史台账求和，
+        // 点进去就该能看到这笔账的每一行。
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(112.0, 24.0), egui::Sense::hover());
+            if adl_ui::widgets::small_button(ui, r, "查看下载历史", false) {
+                self.tab = Tab::History;
+            }
+            ui.add_space(8.0);
+            adl_ui::widgets::hint(
+                ui,
+                &format!("共 {hist_count} 条历史记录，删掉任务列表也不会少。"),
+            );
         });
 
         ui.add_space(16.0);
@@ -4169,6 +4338,166 @@ impl App {
                 &format!("{label}每天启动的下载数量，颜色越深越多（数据来自下载历史）。"),
             );
         });
+    }
+
+    /// 下载历史：`history.json` 的完整台账。
+    ///
+    /// 和任务列表的分工：任务列表是"现在手上有什么"，会被自动清理、也会被
+    /// 用户手动删；这里是"这辈子下过什么"，只增不改（用户 m34668：
+    /// 任务列表删了，这里还能看到每个任务下载的消耗）。
+    fn page_history(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        let hist = adl_app::history::History::load();
+        // 最近优先（`recent` 已按 id 降序排过）。
+        let rows: Vec<adl_app::history::TaskRecord> =
+            hist.recent(usize::MAX).into_iter().cloned().collect();
+        let total = rows.len();
+        let ok = rows.iter().filter(|r| r.status == "completed").count();
+        let bytes: u64 = rows
+            .iter()
+            .filter(|r| r.status == "completed")
+            .map(|r| r.total)
+            .sum();
+
+        let mut back = false;
+        let mut clear = false;
+        adl_ui::widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(72.0, 24.0), egui::Sense::hover());
+                if adl_ui::widgets::small_button(ui, r, "‹ 主页", false) {
+                    back = true;
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "共 {total} 条 · 成功 {ok} 条 · 累计 {}",
+                        format_bytes(bytes)
+                    ))
+                    .size(13.0)
+                    .color(ink()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(total > 0, egui::Button::new("清空历史"))
+                        .clicked()
+                    {
+                        clear = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            adl_ui::widgets::hint(
+                ui,
+                "每个走完流程的下载都在这里留一条（暂停后继续的不重复记）。\
+                 任务列表被自动清理或手动删除之后，这里仍然保留。",
+            );
+        });
+        if back {
+            self.tab = Tab::Home;
+        }
+        if clear {
+            let mut h = adl_app::history::History::load();
+            h.tasks.clear();
+            h.save();
+            self.notify(
+                notice::Level::Info,
+                "已清空下载历史",
+                "热力图和累计下载会一起归零。",
+            );
+
+            return;
+        }
+
+        if total == 0 {
+            ui.add_space(10.0);
+            adl_ui::widgets::empty_state(
+                ui,
+                "还没有历史记录。下载完一个文件之后，这里会出现它用了多久、多大。",
+            );
+            return;
+        }
+
+        ui.add_space(10.0);
+        // 列宽：状态 / 文件 / 大小 / 用时 / 时间。
+        let cols = [
+            adl_ui::table::Column::new("状态", 72.0),
+            adl_ui::table::Column::remainder("文件"),
+            adl_ui::table::Column::new("大小", 90.0),
+            adl_ui::table::Column::new("用时", 82.0),
+            adl_ui::table::Column::new("时间", 110.0),
+        ];
+        let mut open_dir: Option<String> = None;
+        let mut copy_url: Option<String> = None;
+        adl_ui::table::virtual_table(ui, &cols, rows.len(), |ui, i, w| {
+            let r = &rows[i];
+            let (txt, color) = if r.status == "completed" {
+                ("已完成", teal())
+            } else if r.status == "failed" {
+                ("失败", egui::Color32::from_rgb(0xB0, 0x30, 0x30))
+            } else {
+                ("已取消", muted())
+            };
+            adl_ui::widgets::cell(ui, w[0], |ui| {
+                ui.label(egui::RichText::new(txt).size(12.0).color(color));
+            });
+            // 文件名整格可点：点开就是文件所在目录（历史记录里没有活的
+            // 任务 id，进不了详情页，所以这是最自然的落点）。
+            let name = if r.path.is_empty() {
+                display_name_of_url(&r.url)
+            } else {
+                std::path::Path::new(&r.path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| r.path.clone())
+            };
+            let full = if r.path.is_empty() { r.url.clone() } else { r.path.clone() };
+            adl_ui::widgets::cell(ui, w[1], |ui| {
+                let resp = adl_ui::table::truncated_link(ui, &name, &full);
+                if resp.clicked() {
+                    if !r.path.is_empty() {
+                        open_dir = Some(r.path.clone());
+                    } else {
+                        copy_url = Some(r.url.clone());
+                    }
+                }
+            });
+            adl_ui::widgets::cell(ui, w[2], |ui| {
+                ui.label(
+                    egui::RichText::new(if r.total == 0 {
+                        "—".to_string()
+                    } else {
+                        format_bytes(r.total)
+                    })
+                    .size(12.0)
+                    .color(muted()),
+                );
+            });
+            adl_ui::widgets::cell(ui, w[3], |ui| {
+                ui.label(
+                    egui::RichText::new(format_elapsed(r.elapsed_ms))
+                        .size(12.0)
+                        .color(muted()),
+                );
+            });
+            adl_ui::widgets::cell(ui, w[4], |ui| {
+                ui.label(
+                    egui::RichText::new(adl_app::history::format_ago(r.started_unix))
+                        .size(12.0)
+                        .color(muted()),
+                );
+            });
+        });
+        if let Some(p) = open_dir {
+            if let Some(dir) = std::path::Path::new(&p).parent() {
+                // 打开失败（目录被删了）不必打扰用户：这条记录本来就只是
+                // "以前下过"，文件没了很正常。
+                let _ = crate::platform::open_path(dir);
+            }
+        }
+        if let Some(u) = copy_url {
+            ui.ctx().copy_text(u);
+            self.set_status("这条记录已经没有本地文件了，已把下载地址复制到剪贴板", false);
+        }
     }
 
     fn page_settings(&mut self, ui: &mut egui::Ui) {
@@ -5247,11 +5576,40 @@ impl App {
         // 外层页面级 ScrollArea 对 Tab::Notices 已经关掉了，否则
         // 表头那张卡会跟着消息一起滚走。
         let items: Vec<notice::Notice> = self.notices.items.iter().rev().cloned().collect();
+        // 进页面时把已经滚到可视区的条目自动标成已读（用户 m34668：
+        // "点过去看到哪一条那一条就自动已读了"）。
+        //
+        // 这里用「画出来之后整条矩形有没有落在视口里」判断，而不是用
+        // `Response::clicked()`：用户根本不会去点一条通知 —— 它的正文是
+        // 多行的，点一下弹个"已读"反而别扭。滚过去就算看过，这才是消息
+        // 中心的常识行为（微信/邮件都是这样）。
+        //
+        // 收集到 `seen` 里，出滚动区再统一落盘：一帧里可能同时露出来好几条，
+        // 每条都 `save()` 就是一帧写十几次盘。
+        let mut seen: Vec<u64> = Vec::new();
+        let mut last_bucket: Option<usize> = None;
+        let viewport = ui.max_rect();
         egui::ScrollArea::vertical()
             .id_salt("adl_notices_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
         for n in &items {
+            // 时间分隔（m34668）：列表是倒序的，桶号一变就插一个标题。
+            let b = notice::bucket(n.at);
+            if last_bucket != Some(b) {
+                if last_bucket.is_some() {
+                    ui.add_space(4.0);
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(notice::bucket_label(b))
+                        .size(12.0)
+                        .strong()
+                        .color(muted()),
+                );
+                ui.add_space(2.0);
+                last_bucket = Some(b);
+            }
             // 用 alert 组件的样式（底色块 + 左侧色条）而不是白卡 + 圆点：
             // 一屏十几条时，底色比一个小圆点更快区分"完成/注意/失败"。
             let (bar, bg) = match n.level {
@@ -5304,9 +5662,23 @@ impl App {
                 egui::CornerRadius::same(2),
                 if n.read { fade_color(bar, 0.45) } else { bar },
             );
+            // 整条进了视口就记下来（`intersects` 而不是 `contains`：
+            // 半截露在底边的那条也算看见了）。
+            if !n.read && viewport.intersects(r) {
+                seen.push(n.id);
+            }
             ui.add_space(8.0);
         }
             });
+        if !seen.is_empty() {
+            let mut changed = false;
+            for id in seen {
+                changed |= self.notices.mark_read_at(id);
+            }
+            if changed {
+                self.notices.save();
+            }
+        }
     }
 
     /// 右下角 toast：4 秒后淡出。
@@ -6454,6 +6826,29 @@ fn format_speed(bps: u64) -> String {
     }
 }
 
+/// 下载历史里的「用时」。
+///
+/// 和任务行里那个实时耗时不同：那个是秒表，永远在动；这里是**已经结束**的
+/// 一次下载花了多久，所以只保留两个有意义的量级 —— 不到一分钟说秒，
+/// 超过一分钟说"分:秒"，超过一小时说"时:分"。历史列表一行只有 82 px，
+/// 写 "0:00:07" 会挤掉后面的东西。
+fn format_elapsed(ms: u64) -> String {
+    if ms == 0 {
+        return "—".to_string();
+    }
+    if ms < 1000 {
+        return "<1 秒".to_string();
+    }
+    let secs = (ms + 500) / 1000;
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 /// 单位字符串 → 每个单位多少字节；`auto` 返回 0（表示让 `format_speed` 自己挑）。
 fn unit_scale_of(unit: &str) -> u32 {
     match unit {
@@ -6728,7 +7123,21 @@ fn set_settings(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
         cfg.proxy = p.to_string();
     }
     if let Some(m) = args.get("mode").and_then(|x| x.as_str()) {
-        cfg.mode = if m.eq_ignore_ascii_case("trusted") { "trusted".into() } else { "safe".into() };
+        let want_trusted = m.eq_ignore_ascii_case("trusted");
+        // 从信任模式退回安全模式 = 把之前「允许并继续」放行的插件全部收回。
+        //
+        // 只改 `cfg.mode` 是假的：`HostCtx.allowed()` 是
+        // `mode.trusted() || granted`，而 `granted` 是进程级的，用户点过
+        // 一次「允许」之后就一直有效。不收回的话，切回安全模式后那些
+        // 需要 exec/fs 的按钮和开关照样能用（用户 m34668 明确要求
+        // "自动关闭且无法使用"）。
+        //
+        // 反过来（安全 → 信任）不用做任何事：`mode` 一变，所有插件立刻
+        // 通过 `allowed()`，放行的那点状态就无所谓了。
+        if !want_trusted {
+            adl_plugin::hostapi::revoke_all();
+        }
+        cfg.mode = if want_trusted { "trusted".into() } else { "safe".into() };
     }
     if let Some(h) = args.get("http1").and_then(|x| x.as_bool()) {
         cfg.http1 = h;
@@ -7225,13 +7634,30 @@ fn main() -> eframe::Result {
         platform::spawn_wakeup_listener(move || w.store(true, Ordering::SeqCst));
     }
 
-    // 渲染后端选择：默认 glow(OpenGL)；ADL_RENDERER=wgpu 走 wgpu(Vulkan/DX12/Metal)；
-    // ADL_RENDERER=vulkan 等价于 wgpu 且强制 WGPU_BACKEND=vulkan。
+    // 渲染后端选择：Windows 默认 wgpu(DX12)，其它平台和 `ADL_RENDERER=glow`
+    // 走 glow(OpenGL)；`ADL_RENDERER=vulkan` 等价于 wgpu 且强制 WGPU_BACKEND=vulkan。
+    //
+    // 🔴 为什么 Windows 不再默认 glow：本机 Intel 核显的 OpenGL 驱动
+    // (`ig11icd64.dll` 31.0.101.2125) 会以 `c0000005` 访问违例随机崩掉整个进程
+    // —— 事件日志里 11/27 和 12/02 各一次，表现就是窗口卡住、"程序未响应"，
+    // 然后进程消失（用户 m35151）。同一台机器换 wgpu + DX12 后连续导航压测
+    // 稳定，内存也不涨。glow 留作显式回退口子（某些旧显卡/Linux 上更稳）。
     let renderer = match std::env::var("ADL_RENDERER")
         .unwrap_or_default()
         .to_ascii_lowercase()
         .as_str()
     {
+        "" => {
+            if cfg!(windows) {
+                if std::env::var_os("WGPU_BACKEND").is_none() {
+                    std::env::set_var("WGPU_BACKEND", "dx12");
+                }
+                eframe::Renderer::Wgpu
+            } else {
+                eframe::Renderer::Glow
+            }
+        }
+        "glow" => eframe::Renderer::Glow,
         "wgpu" => {
             // 实测：本机 wgpu 自动选后端会优先拿到 Vulkan，而 Intel Vulkan 驱动在
             // 远程/无独显会话下 swapchain 会在数秒内静默崩溃；DX12 稳定。所以

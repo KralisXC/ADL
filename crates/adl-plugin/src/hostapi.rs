@@ -40,6 +40,26 @@ pub fn revoke(plugin_id: &str) {
     grant_slot(plugin_id).store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 收回**所有**放行。
+///
+/// 用户把模式从「信任模式」切回「安全模式」时调它（用户 m34668：
+/// "信任模式变成安全模式的时候，那些需要信任模式的开关自动关闭且无法使用"）。
+/// 光把 `cfg.mode` 改掉不够 —— 之前点过「允许并继续」的插件在 `GRANTS` 里
+/// 还留着 `true`，于是转码按钮照样能点、自动转换开关照样能拨，跟安全模式
+/// 自相矛盾。用户切回安全模式的意思就是"把刚才那些临时授权都收回去"。
+pub fn revoke_all() {
+    let Some(map) = GRANTS.get() else {
+        return;
+    };
+    let g = match map.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    for slot in g.values() {
+        slot.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// 有没有放过行。界面上要据此显示「已允许」而不是再弹一次。
 pub fn is_granted(plugin_id: &str) -> bool {
     grant_slot(plugin_id).load(std::sync::atomic::Ordering::Relaxed)

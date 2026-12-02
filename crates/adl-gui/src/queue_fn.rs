@@ -153,6 +153,9 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
     opts.cancel = Some(cancel.clone());
 
     let gui2 = gui.clone();
+    // 历史记录的时间戳要在**真正开跑**这一刻取：排队几小时之后才轮到的任务，
+    // 主页热力图应该算在它真正下的那一天，而不是用户点「新建下载」的那天。
+    let started_unix = adl_app::history::now_unix();
     let handle = gui.rt.spawn(async move {
         let gui3 = gui2.clone();
         let start = Instant::now();
@@ -254,6 +257,51 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
             }
         }
 
+        // 落一条历史记录。
+        //
+        // 🔴 以前只有 CLI（`adl`）写 `history.json`，GUI 从来没写过 —— 于是
+        // 主页那张热力图永远是空的，而「累计下载」只能把**当前任务表**里
+        // 状态为 completed 的 total 加起来，用户一删任务那个数字就掉下来
+        // （用户 m34668 同时报了这两件事，其实是同一个根因）。
+        //
+        // 暂停（`Cancelled`）不记：那不是一次完成的下载，用户点「继续」
+        // 之后还会再来一次，记了会让热力图把同一份文件数两遍。
+        match &res {
+            Ok(r) => {
+                record_history(
+                    &url,
+                    r.path.to_string_lossy().to_string(),
+                    r.total,
+                    "completed",
+                    None,
+                    started_unix,
+                    start.elapsed().as_millis() as u64,
+                    Some(r.sha256.clone()),
+                );
+            }
+            Err(adl_core::AdlError::Cancelled) => {}
+            Err(e) => {
+                let path = {
+                    let tasks = gui2.tasks.lock().unwrap();
+                    tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.path.clone())
+                        .unwrap_or_default()
+                };
+                record_history(
+                    &url,
+                    path,
+                    0,
+                    "failed",
+                    Some((e.aria2_code() as i32, e.to_string())),
+                    started_unix,
+                    start.elapsed().as_millis() as u64,
+                    None,
+                );
+            }
+        }
+
         // 一条跑完 = 空出一个位置：拉下一条排队的，再把状态存下来。
         save_tasks(&gui2);
         pump_queue(&gui2);
@@ -267,6 +315,38 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
             t.stopping = false;
         }
     }
+}
+
+/// 往 `history.json` 落一条记录。
+///
+/// 这个文件是**长期档案**，跟 `tasks.json`（当前任务表，会被自动清理）分开：
+/// 用户删了任务列表，主页的「累计下载」和历史页仍然记得下过什么（m34668）。
+///
+/// 每次都 `load()` 再 `save()`：写入频率只有"一条任务结束一次"，重新读一遍
+/// 几十 KB 的 JSON 比维护一份常驻内存副本省心得多（CLI 也可能在同时写）。
+fn record_history(
+    url: &str,
+    path: String,
+    total: u64,
+    status: &str,
+    err: Option<(i32, String)>,
+    started_unix: u64,
+    elapsed_ms: u64,
+    sha256: Option<String>,
+) {
+    let mut h = adl_app::history::History::load();
+    h.add(adl_app::history::TaskRecord {
+        id: 0,
+        url: url.to_string(),
+        path,
+        total,
+        status: status.to_string(),
+        error_code: err.as_ref().map(|(c, _)| *c),
+        error: err.map(|(_, m)| m),
+        started_unix,
+        elapsed_ms,
+        sha256,
+    });
 }
 
 /// 新建一条任务。超出并发上限的进队列，返回里 `queued=true`。
