@@ -365,6 +365,89 @@ async function deliver(url, extra = {}) {
   return false;
 }
 
+/**
+ * 让 service worker 在长任务期间别被回收。
+ *
+ * 🔴 MV3 的 SW 空闲 30 秒就会被 Edge 杀掉。`sendResponse()` 一返回，那条消息
+ * 就不再算"活跃"，而 B 站的解析要问十来轮接口和 CDN 节点（实测能到 20 秒
+ * 以上）—— 一旦被杀，`biliResolve()` 的 promise 连同后面那句
+ * `fillPlaceholder()` 一起消失，占位窗就永远停在"正在解析视频地址"。
+ * 调一个极轻的扩展 API 就能把空闲计时器按回去。
+ *
+ * 返回停止函数；调用方务必在 `finally` 里停掉，不然插件会一直有个定时器。
+ */
+let aliveTimer = 0;
+let aliveUsers = 0;
+function keepAlive(ms = 20000) {
+  // 🔴 只保留**一个**定时器（引用计数）：早先每点一次下载就多一个 interval，
+  // 连点几次之后十来个定时器一起打 `getPlatformInfo`，越点越慢（用户 m38338）。
+  aliveUsers += 1;
+  if (!aliveTimer) {
+    aliveTimer = setInterval(() => {
+      try {
+        chrome.runtime.getPlatformInfo(() => void chrome.runtime.lastError);
+      } catch (_) {}
+    }, ms);
+  }
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    aliveUsers = Math.max(0, aliveUsers - 1);
+    if (aliveUsers === 0 && aliveTimer) {
+      clearInterval(aliveTimer);
+      aliveTimer = 0;
+    }
+  };
+}
+
+/**
+ * 先把「新建下载」窗摆出来，地址随后补进去（用户 m38046：「为啥点下载视频
+ * 按钮要等这么久才能弹窗出来呢？不能先弹窗再等下载吗？」）。
+ *
+ * 慢的从来不是投递，是**解析**：B 站要先问 `playurl`、再挨个试 CDN 节点，
+ * 实测常要 6~10 轮才凑齐能用的视频轨和音频轨，好几秒钟里屏幕上什么都不动，
+ * 用户以为点丢了就又点几下。所以先把空窗（`defer`）交出去，解析完再用同
+ * 一个 `key` 把真地址填回去 —— 桌面端按 key 认窗，不会开出第二个。
+ *
+ * 返回 true = 占位窗已经出来了，后面必须调 `fillPlaceholder()` 收尾
+ * （成功填地址，失败填一句话），否则窗口会一直转圈。
+ */
+async function openPlaceholder(key, extra = {}) {
+  if (!key) return false;
+  let hit = await getBridge();
+  if (!hit) {
+    const { lastPort } = await chrome.storage.local.get({ lastPort: 0 });
+    const policy = await probeBridge(lastPort || DISCOVER_PORT);
+    if (policy && policy.cfg.allow_launch === false) return false;
+    hit = await launchAdl();
+    if (!hit) return false;
+  }
+  // 没开「先弹确认」就没有窗可占，那种模式本来就该直接下。
+  if ((hit.cfg || {}).confirm_first === false) return false;
+  const payload = { url: "", key, defer: true, confirm: true };
+  if (extra.referer) payload.referer = extra.referer;
+  if (extra.out) payload.out = extra.out;
+  try {
+    payload.user_agent = navigator.userAgent;
+  } catch (_) {}
+  const r = await api("/add", { method: "POST", body: payload });
+  return !!(r.ok && r.json && r.json.ok);
+}
+
+/** 占位窗的收尾：`fields.url` 有值 = 解析成功；只有 `note` = 解析失败。 */
+async function fillPlaceholder(key, fields = {}) {
+  const payload = { key, confirm: true, url: fields.url || "" };
+  if (fields.out) payload.out = fields.out;
+  if (fields.referer) payload.referer = fields.referer;
+  if (fields.audio) payload.audio = fields.audio;
+  if (fields.note) payload.note = fields.note;
+  try {
+    payload.user_agent = navigator.userAgent;
+  } catch (_) {}
+  return api("/add", { method: "POST", body: payload });
+}
+
 // ── B 站视频（用户 m35334：「b站的视频下载可以开始了」）──
 //
 // B 站播放器是 MSE：`<video>` 上是 `blob:`，内容脚本拿不到真地址。所以这里
@@ -409,17 +492,23 @@ async function biliApi(path) {
   return j.data;
 }
 
-/** 这条 CDN 地址现在能不能用（带 Referer 试 2 字节）。 */
+/**
+ * 这条 CDN 地址现在能不能用（带 Referer 试 2 字节），返回 HTTP 状态码，0 = 连不上。
+ *
+ * 🔴 **不能只判"通不通"，要看状态码**：B 站一部分节点会忽略 `Range` 直接回
+ * 200（整包）。ADL 的分片下载硬要求 206，拿到 200 会直接报「服务器忽略了
+ * Range 请求」把整个任务判失败（实测：`cn-gddg-ct-01-12.bilivideo.com` 就
+ * 是这样）。所以视频轨必须 206；音频轨由 ffmpeg 整段拉，200 也能用。
+ */
 async function biliReachable(url) {
   try {
     const r = await fetch(url, {
       headers: { Referer: BILI_REFERER, Range: "bytes=0-1" },
       cache: "no-store",
     });
-    // 206 = 支持 Range（我们要多连接）；200 = 至少能给完整文件，也能下。
-    return r.status === 206 || r.status === 200;
+    return r.status;
   } catch (_) {
-    return false;
+    return 0;
   }
 }
 
@@ -436,7 +525,15 @@ async function biliReachable(url) {
  * Referer，别去搅它。
  */
 const CDN_RULE_ID = 1;
+/**
+ * 规则挂好了没有。挂一次就够：`updateDynamicRules` 是"先删 id=1 再加 id=1"，
+ * 并发跑两个就是自己跟自己抢（后到的删掉先到刚加上的，中间那一下请求没有
+ * 规则 → CDN 403）。用户连点几次下载时这里会撞得很惨（用户 m38338 实测
+ * 越点越慢），所以成功一次就不再重挂。
+ */
+let refererRuleReady = false;
 async function ensureRefererRule() {
+  if (refererRuleReady) return;
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds: [CDN_RULE_ID],
@@ -458,6 +555,7 @@ async function ensureRefererRule() {
         },
       ],
     });
+    refererRuleReady = true;
   } catch (e) {
     console.warn("[ADL] 注册 Referer 规则失败（缺 declarativeNetRequest 权限？）", e);
   }
@@ -509,7 +607,7 @@ function pickDash(list) {
 }
 
 /** BV 号 → { url, audio, out, size, quality }。拿不到就抛错，由调用方报告。 */
-async function biliResolve(bvid) {
+async function biliResolveOnce(bvid) {
   // 先把改 Referer 的规则挂上：下面 `biliReachable()` 是 cors 模式的 fetch，
   // 没有这条规则 B 站 CDN 见不到 Referer，一律 403。
   await ensureRefererRule();
@@ -554,11 +652,13 @@ async function biliResolve(bvid) {
     }
     if (!bestV) {
       const v = pickDash(dash.video);
-      if (v && (await biliReachable(v.url))) bestV = v;
+      // 视频轨必须 206（ADL 分片下载要 Range），200 的节点要到也用不了。
+      if (v && (await biliReachable(v.url)) === 206) bestV = v;
     }
     if (!bestA) {
       const a = pickDash(dash.audio);
-      if (a && (await biliReachable(a.url))) bestA = a;
+      // 音频轨交给 ffmpeg 整段拉，200 也行。
+      if (a && (await biliReachable(a.url)) > 0) bestA = a;
     }
     if (bestV && bestA) break;
     lastErr = `CDN 节点都连不上（已试 ${i + 1} 个）`;
@@ -577,6 +677,27 @@ async function biliResolve(bvid) {
     size: 0,
     quality: q,
   };
+}
+
+/**
+ * 同一个视频同一时间只解析一趟。
+ *
+ * 以前每次点击都从头开一轮「问 playurl + 试 CDN 节点」，连点三次就是三趟
+ * 各自独立地跑十来轮，共用一个 SW、互相抢 socket 和 DNR 规则 —— 用户看到
+ * 的就是越点越慢（用户 m38338）。这里把同一 bvid 的并发请求并到同一个
+ * promise 上：第二、三次点击直接等第一趟的结果。
+ */
+const biliInflight = new Map();
+function biliResolve(bvid) {
+  const key = String(bvid || "");
+  const running = biliInflight.get(key);
+  if (running) return running;
+  const p = biliResolveOnce(bvid).finally(() => {
+    // 只清自己那一格：晚到的 finally 不能把后来者的 promise 抹掉。
+    if (biliInflight.get(key) === p) biliInflight.delete(key);
+  });
+  biliInflight.set(key, p);
+  return p;
 }
 
 //
@@ -897,8 +1018,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     // 那段注释：接口没有 CORS 头，只有 SW 能调；CDN 又必须带 Referer，浏览器
     // fetch 改不了，所以 Referer 塞给 ADL 由它加上去）。
     if (msg.type === "adl-bili") {
+      // 先把空窗摆出来，再去解析（用户 m38046：「不能先弹窗再等下载吗？」、
+      // m38118：「把全部都改成先弹窗、后解析」）。
+      //
+      // key 用 bvid：同一期视频连点几下只会落到同一个窗里。
+      //
+      // 🔴 这里必须 `await openPlaceholder()` 之后再 `sendResponse()`：占位窗
+      // 是一次本机 `/add`（几十毫秒），而解析要问十来轮接口和 CDN 节点。把
+      // 回话放在占位之后，按钮的「已提交」和窗口出现几乎同时；放在解析之后
+      // 就退回到用户抱怨的那个"点了半天没动静"。
+      const key = `bili:${msg.bvid}`;
+      const held = await openPlaceholder(key, { referer: BILI_REFERER });
+      sendResponse({ ok: true, pending: held });
+      const stopAlive = keepAlive();
       try {
         const res = await biliResolve(msg.bvid);
+        // 占位窗已开 → 填地址；没开（比如本来就不是 confirm 模式）→ 走普通投递。
+        const filled = await fillPlaceholder(key, {
+          url: res.url,
+          out: res.out,
+          referer: BILI_REFERER,
+          audio: res.audio,
+        });
+        if (filled.ok && filled.json && filled.json.ok) return;
         const ok = await deliver(res.url, {
           referer: BILI_REFERER,
           out: res.out,
@@ -907,10 +1049,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           audio: res.audio,
         });
         if (!ok) await reportFailure(BILI_REFERER, "没能把 B 站视频交给 ADL");
-        sendResponse({ ok });
       } catch (e) {
-        await reportFailure(BILI_REFERER, `B 站视频：${e && e.message ? e.message : e}`);
-        sendResponse({ ok: false, error: String(e) });
+        // 解析失败：占位窗要说清楚为什么没下文，别让它一直转圈。
+        const why = e && e.message ? e.message : String(e);
+        await fillPlaceholder(key, { note: `没解析出可下载的地址：${why}` });
+        await reportFailure(BILI_REFERER, `B 站视频：${why}`);
+      } finally {
+        stopAlive();
       }
       return;
     }

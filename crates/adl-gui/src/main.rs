@@ -143,6 +143,18 @@ pub(crate) struct Prefill {
     pub(crate) cookies: String,
     /// 配套音频轨（B 站 dash 才有，其它站点为空串）。
     pub(crate) audio: String,
+    /// 同一个下载请求的稳定标识（B 站是 `bili:<bvid>`，其它站点为空串）。
+    ///
+    /// 有了它才能"先弹窗、后解析"：扩展先发一包 `defer` 占位请求让窗口
+    /// 立刻出来，解析完再发一包同 key 的把真地址填回**同一个**窗口
+    /// （用户 m38046：「为啥点下载视频按钮要等这么久才能弹窗出来呢？
+    /// 不能先弹窗再等下载吗？」）。
+    pub(crate) key: String,
+    /// 只占位、地址随后再来：窗口先出来，但还不能点「开始下载」。
+    pub(crate) defer: bool,
+    /// 解析失败时给用户看的一句话（占位窗要能说清楚为什么没下文，
+    /// 否则它会永远转着圈等一个不会来的地址）。
+    pub(crate) note: String,
 }
 
 #[derive(Clone)]
@@ -249,6 +261,16 @@ struct App {
     add_wins: Vec<addwin::AddWin>,
     /// 给新窗口分 id（窗口身份、ViewportId 都用它）。
     add_seq: u64,
+    /// 被用户关掉的那些「先弹窗、后解析」请求的 key → 关掉的时刻。
+    ///
+    /// B 站那套解析要十秒上下，用户早把窗关掉了它才回来填地址。要是这里不
+    /// 留个记号，那包迟到的东西就找不到窗、于是**又开一个新窗** —— 点下载、
+    /// 取消、再点、再取消，屏幕上会攒出一串没人要的窗，一个窗一个真 OS
+    /// viewport，越点越慢直到卡死（用户 m38338）。
+    ///
+    /// 同一个 key 再来**占位**包（用户确实又点了一次）就把记号清掉 ——
+    /// 那是新的意图，不该被上一次的取消挡住。
+    add_cancelled: std::collections::HashMap<String, Instant>,
     // 设置表单
     s_dir: String,
     s_conn: u64,
@@ -586,6 +608,13 @@ const FADE_SECS: f32 = 0.14;
 /// 让用户看清弹出来的是哪个文件，又不至于挡住他后面继续点下载。
 const TOP_HOLD: std::time::Duration = std::time::Duration::from_millis(600);
 
+/// 关掉的「先弹窗、后解析」请求，记号留多久。
+///
+/// 留着的唯一目的是挡住那包**迟到的地址**：B 站解析十秒上下，用户关窗之后
+/// 它照样会回来。两分钟足够覆盖最慢的一轮取流，又不至于把用户的"我确实
+/// 又点了一次同一个视频"永远挡在门外（同一个 key 再来占位包会清掉记号）。
+const CANCEL_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Edge 扩展商店的详情页（用户 m26072 定的主渠道：让用户从商店装）。
 ///
 /// 用 "扩展详情页" 而不是搜索结果页：搜索结果会随商店排序变化，
@@ -775,6 +804,7 @@ impl App {
                 Vec::new()
             },
             add_seq: if add_open { 1 } else { 0 },
+            add_cancelled: std::collections::HashMap::new(),
             s_dir: cfg.dir.clone(),
             s_conn: cfg.connections as u64,
             s_limit: cfg.limit,
@@ -1680,6 +1710,9 @@ impl eframe::App for App {
         if self.last_cleanup.elapsed() >= Duration::from_secs(60) {
             self.last_cleanup = Instant::now();
             self.run_cleanup();
+            // 取消记号也顺手过一遍期。不靠"关窗那一刻顺便清"是因为
+            // 用户可能开了窗就再也没关（程序挂到明天），那些记号会一直攒。
+            self.add_cancelled.retain(|_, t| t.elapsed() < CANCEL_TTL);
         }
     }
 
@@ -2178,15 +2211,48 @@ impl eframe::App for App {
             std::mem::take(&mut *q)
         };
         for p in prefills {
-            // 同一个地址反复点（浏览器里连点几下、或者上一次的窗还开着）不该
-            // 堆出好几个一模一样的窗 —— 只把已经开着的那一个提到前面来，
-            // 并把浏览器这次带过来的 UA / Referer / Cookie 覆盖上去（这些
-            // 字段比上次的更新，例如换了账号就是新 Cookie）。
-            if let Some(old) = self
-                .add_wins
-                .iter_mut()
-                .find(|w| !w.url.trim().is_empty() && w.url.trim() == p.url.trim())
-            {
+            // 迟到的地址：这个 key 的窗已经被用户关掉了，不能再把它变出来。
+            //
+            // 「先弹窗、后解析」把一单拆成两包：占位包（地址空）先摆窗，十秒
+            // 后地址包回来填空。用户中途点了取消，窗没了，地址包照样会到 ——
+            // 不挡的话它就当"没见过这个 key"，于是又开一个新窗（用户 m38338
+            // 的「点下载→取消」循环：窗越来越多、越点越慢，最后卡死）。
+            //
+            // 只有 `defer` 且地址为空的包才算"用户又点了一次"，那时把记号
+            // 清掉，让新窗正常出来。
+            if !p.key.trim().is_empty() {
+                let k = p.key.trim().to_string();
+                let stale = self
+                    .add_cancelled
+                    .get(&k)
+                    .map(|t| t.elapsed() < CANCEL_TTL)
+                    .unwrap_or(false);
+                if stale {
+                    if p.defer && p.url.trim().is_empty() {
+                        self.add_cancelled.remove(&k);
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            // 同一个下载请求不该堆出好几个一模一样的窗 —— 只把已经开着的那
+            // 一个提到前面来，并把浏览器这次带过来的 UA / Referer / Cookie
+            // 覆盖上去（这些字段比上次的更新，例如换了账号就是新 Cookie）。
+            //
+            // 先按 `key` 找，再按地址找。`key` 是给「先弹窗、后解析」用的：
+            // B 站第一包进来时地址还是空的（正在问接口和 CDN），这一包只
+            // 负责把窗摆出来；第二包带着同样的 key 和真地址，必须落到**同
+            // 一个**窗里，而不是再开一个（用户 m38046）。
+            let dup = if !p.key.trim().is_empty() {
+                self.add_wins
+                    .iter_mut()
+                    .find(|w| w.key.trim() == p.key.trim())
+            } else {
+                self.add_wins
+                    .iter_mut()
+                    .find(|w| !w.url.trim().is_empty() && w.url.trim() == p.url.trim())
+            };
+            if let Some(old) = dup {
                 if !p.out.trim().is_empty() {
                     old.out = p.out.clone();
                 }
@@ -2201,6 +2267,20 @@ impl eframe::App for App {
                 }
                 if !p.audio.trim().is_empty() {
                     old.audio = p.audio.clone();
+                }
+                if !p.url.trim().is_empty() {
+                    old.url = p.url.clone();
+                }
+                if !p.note.trim().is_empty() {
+                    old.note = p.note.clone();
+                    // 解析失败也算"等完了"：别让它继续转圈。
+                    old.resolving = false;
+                }
+                // 解析结束（第二包到了）：占位态解除，可以开始下载了。
+                if old.resolving && p.defer && old.url.trim().is_empty() {
+                    old.resolving = true;
+                } else if !old.url.trim().is_empty() {
+                    old.resolving = false;
                 }
                 // 重新探测一次：上次可能是失败态，现在服务器换了也说不定。
                 old.probed_url.clear();
@@ -4186,6 +4266,15 @@ impl App {
             ctx.request_repaint();
         }
         if !closed.is_empty() {
+            // 关掉的窗如果有 key，留一个记号：它的"地址包"可能还在路上。
+            for w in self.add_wins.iter().filter(|w| closed.contains(&w.id)) {
+                if !w.key.trim().is_empty() {
+                    self.add_cancelled
+                        .insert(w.key.trim().to_string(), Instant::now());
+                }
+            }
+            self.add_cancelled
+                .retain(|_, t| t.elapsed() < CANCEL_TTL);
             self.add_wins.retain(|w| !closed.contains(&w.id));
             ctx.request_repaint();
         }
