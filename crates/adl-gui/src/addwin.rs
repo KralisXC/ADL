@@ -229,12 +229,6 @@ pub enum WinAction {
     /// 单独立一个动作而不是自己在这里改 `App.tab`：`draw` 是自由函数，
     /// 只借得到 `&mut AddWin`，跳页面要碰 `App`（和其它动作一样由主循环执行）。
     OpenMarket,
-    /// 用户点了黄条上的「去插件页放行」。
-    ///
-    /// 和 `OpenMarket` 分开：插件已经装了、只是安全模式下没放行，这时候把
-    /// 人送去市场等于让他装第二遍。送去「已安装」那一页，他点一下插件卡片
-    /// 就能看到该做什么。
-    OpenPlugins,
 }
 
 /// 在子线程里探测 URL（拿文件名 + 大小）。
@@ -590,6 +584,9 @@ pub fn draw(
         path.ends_with(".m3u8") || !w.audio.trim().is_empty()
     };
     if wants_converter {
+        // 只看"能不能干活"，而 `converter_ready()` 现在等同于"装没装"
+        // （放没放行不再影响判断，见 `build_hooks` 里的注释）。所以这条黄条
+        // 只在**压根没装转换插件**时出现 —— 装了的人不该再看到它。
         let ready = gui
             .hooks
             .lock()
@@ -597,21 +594,15 @@ pub fn draw(
             .unwrap_or(false);
         if !ready {
             bar_shown = true;
-            let installed = gui
-                .hooks
-                .lock()
-                .map(|h| h.converter_installed())
-                .unwrap_or(false);
-            // 正文只放"为什么打不开"，下一步动作交给按钮文案去说
-            // （「去插件市场…」/「去插件页…」）。两句压成一行，黄条高度
-            // 才是确定的 36px，`BAR_EXTRA_H` 也才对得上 —— 多一行就会把
-            // 底部的「开始下载」挤出窗口。
+            // 正文只放"为什么打不开"，下一步动作交给按钮文案去说。
+            // 两句压成一行，黄条高度才是确定的 36px，`BAR_EXTRA_H` 也才对得上
+            // —— 多一行就会把底部的「开始下载」挤出窗口。
             let why = if w.audio.trim().is_empty() {
                 "这是播放列表，不是视频文件本身，直接打不开。"
             } else {
                 "这是分开的视频轨，下下来没有声音。"
             };
-            let btn = if installed { "去插件页…" } else { "去插件市场…" };
+            let btn = "去插件市场…";
             let bg = pal.warn_bg;
             egui::Frame::new()
                 .fill(bg)
@@ -656,11 +647,7 @@ pub fn draw(
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(btn).clicked() {
-                                action = Some(if installed {
-                                    WinAction::OpenPlugins
-                                } else {
-                                    WinAction::OpenMarket
-                                });
+                                action = Some(WinAction::OpenMarket);
                             }
                         });
                     });

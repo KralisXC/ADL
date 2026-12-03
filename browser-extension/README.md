@@ -104,20 +104,29 @@ B 站的播放器是 MSE，`<video src>` 是 `blob:` 地址 —— 页面上根�
    容器 id/class 一直在变，URL 形状最稳）
 2. 点「ADL」按钮时发一条 `adl-bili` 给 background
 3. background 调 `api.bilibili.com`：`/x/web-interface/view` 拿 `cid`，
-   `/x/player/playurl?fnval=1` 拿**单文件 mp4**（不是 dash，所以不需要合并音视频）
-4. 把 `durl[0].url` + `Referer: https://www.bilibili.com/` 交给 ADL 下载
+   `/x/player/playurl?qn=127&fnval=4048&fourk=1&platform=pc` 拿 **dash 分轨**
+   （视频一条、音频一条，画质取当前账号允许的最高档）
+4. 先弹窗、后解析：点按钮时立刻让 ADL 开一个空窗（`defer` 占位包），
+   解析完再用 `key`（`bili:<bvid>`）把地址填进去，用户不用干等十几秒
+5. 把视频轨 `url` + 音频轨 `audio` + `Referer` 交给 ADL：视频轨由 ADL 分片下载，
+   音频轨由「媒体转换」插件用 ffmpeg 直接拉下来，最后 `-c copy` 合并成 mp4
 
-三个必须知道的点：
+四个必须知道的点：
 
 - **接口必须在 background 里调**，不能在 `content.js` 里。`api.bilibili.com`
   不返回 CORS 头，内容脚本的 `fetch` 会被页面拦掉；background 有
   `host_permissions`，不受这条限制
 - **CDN 必须带 `Referer: https://www.bilibili.com/`**，不带直接 403。
-  浏览器 `fetch` 改不了 `Referer`（forbidden header），所以只能由 ADL 去发
-- **地址带 `deadline=` 签名会过期**，拿到就得立刻交给 ADL，不能缓存
+  浏览器 `fetch` 改不了 `Referer`（forbidden header），所以走
+  `declarativeNetRequest` 动态规则给 `bilivideo.com` / `bilivideo.cn` /
+  `mountaintoys.cn` 的 `xmlhttprequest` 补上
+- **视频轨必须支持 Range（206）**。CDN 有的节点忽略 `Range` 直接回 200，
+  那种节点下到 4 MiB 就会报「服务器忽略了 Range 请求」，所以探测时视频轨
+  只认 206（音频轨 ffmpeg 整段拉，200 也行）
+- **地址带 `deadline=` 签名会过期**，拿到就得立刻交给 ADL，不能缓存；
+  CDN 子域还会轮换，所以最多换 10 轮节点，视频/音频各自取第一个可用的
 
-`fnval=1` 给的是 `quality=64`（720P）那一档；想要更高画质得用 dash（`fnval=4048`），
-那会把音视频拆成两条流，需要 ffmpeg 合并 —— 现在没做。
+画质取决于账号：未登录只到 480P/360P，登录后才给 1080P/1080P+。
 
 
 ## 权限说明（上架要写）
@@ -131,6 +140,7 @@ B 站的播放器是 MSE，`<video src>` 是 `blob:` 地址 —— 页面上根�
 | `contextMenus` | 右键「用 ADL 下载这个链接」 |
 | `tabs` | `adl://` 拉起 ADL、读当前页地址 |
 | `nativeMessaging` | ADL 没开时直接把它拉起来（不用弹「此站点正在尝试打开…」确认框） |
+| `declarativeNetRequest` | B 站 CDN 要求 `Referer`，而 `fetch` 改不了这个禁止头，只能靠动态规则补 |
 
 `host_permissions` 里 `<all_urls>` 是为了在新标签页/任何站点上都能右键投递；
 真正会发出去的请求只有两个：`127.0.0.1` 上的 `/bridge` 和 `/add`。

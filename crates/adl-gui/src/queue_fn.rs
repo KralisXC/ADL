@@ -762,11 +762,14 @@ fn spawn_auto_actions(
                 continue;
             }
         }
-        // 🔴 自动执行只在两种情况放行（用户 m32176 第 3 条）：
+        // 🔴 自动执行只在两种情况直接放行（用户 m32176 第 3 条）：
         //   ① 整机信任模式；② 用户这次开机后对这个插件点过「允许」。
-        // 两个都不是就**悄悄跳过**，连"要你授权"的弹窗都不弹 —— 弹窗出现在
-        // 用户没看着屏幕的时候（下载刚完成）等于是在替他点「允许」。
-        // 想让它自动转，就在插件页把「自动转换」打开（那边会先要一次授权）。
+        // 两个都不是就**问一句**（用户 m38685：装了转换插件、下完 B 站视频，
+        // 应该弹一次确认框问要不要让它跑，而不是什么都不发生）。
+        //
+        // 早先这里是静默 `continue` —— 理由是"弹窗出现在用户没看屏幕的时候
+        // 等于替他点允许"。但实际后果更糟：文件安安静静地没有声音，用户以为
+        // 转好了。问一句只是一次点击，跳过是无声的失败。
         //
         // 🔴 判据用 `needs_trusted` 而不是自己再算一遍：这个字段是
         // `ui.collect` 算好的 `!trusted && !granted`，动作条目里**没有**
@@ -778,6 +781,42 @@ fn spawn_auto_actions(
             .and_then(|x| x.as_bool())
             .unwrap_or(true);
         if needs_grant && !adl_plugin::hostapi::is_granted(plugin) {
+            let pname = snapshot
+                .get("all")
+                .and_then(|x| x.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|p| p.get("id").and_then(|x| x.as_str()) == Some(plugin))
+                })
+                .and_then(|p| p.get("name").and_then(|x| x.as_str()))
+                .unwrap_or(plugin)
+                .to_string();
+            let why = snapshot
+                .get("all")
+                .and_then(|x| x.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|p| p.get("id").and_then(|x| x.as_str()) == Some(plugin))
+                })
+                .and_then(|p| p.get("risk_explain").and_then(|x| x.as_str()))
+                .unwrap_or("它要跑外部程序来转换这个文件")
+                .to_string();
+            if let Ok(mut q) = gui.pending_grant.lock() {
+                // 同一个任务 + 同一个插件只问一次（自动动作和手动点之间可能
+                // 撞车，重复弹框比不弹更烦）。
+                if !q.iter().any(|r| r.task_id == id && r.plugin == plugin) {
+                    // `risk_explain` 自己已经带了句号，这里先削掉再接下一句，
+                    // 否则界面上会出现「…这台机器。。下载已经完成…」。
+                    let head = why.trim_end_matches(|c: char| c == '。' || c == '.');
+                    q.push(crate::GrantReq {
+                        plugin: plugin.to_string(),
+                        name: pname,
+                        why: format!("{head}。下载已经完成了，要现在让它处理这个文件吗？"),
+                        action: action.to_string(),
+                        task_id: id,
+                    });
+                }
+            }
             continue;
         }
         let label = a

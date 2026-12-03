@@ -117,6 +117,13 @@ pub(crate) struct Gui {
     /// 不知道下载没有多点了好几下，可以弹出一个新建下载，然后获取的
     /// 数据直接填上去」。
     pub(crate) pending_prefill: Mutex<Vec<Prefill>>,
+    /// 自动动作（下载完成后插件自己跑的那种）等着用户放行的请求。
+    ///
+    /// 早先这种情况是**静默跳过**（怕在用户没看屏幕的时候替他点「允许」）。
+    /// 但用户 m38685 说得很清楚：装了转换插件、下完 B 站视频，应该**弹一次
+    /// 确认框问要不要让它跑**，而不是什么都不发生、文件静静地没有声音。
+    /// 跳过和"问一句"的区别只是多一次点击，代价远小于"以为转好了"。
+    pub(crate) pending_grant: Mutex<Vec<GrantReq>>,
     /// 本地接口实际监听的端口（0 = 还没起来 / 起失败了）。
     ///
     /// 端口是自动选的（用户 m26072：「本地接口的话就自动吧」），17800 被
@@ -529,6 +536,7 @@ enum GrantThen {
 /// 进程内的放行表，之后同一进程里不再弹（用户 m32176 第 4 条：「应用一直
 /// 开着就弹一次…重新开启软件就要重新弹窗」）。整机信任模式下压根不会出现。
 struct GrantAsk {
+    /// 插件 id（放行表按它记）
     plugin: String,
     /// 显示给人看的插件名（不是 id）
     name: String,
@@ -536,6 +544,18 @@ struct GrantAsk {
     why: String,
     /// 确认之后接的动作
     then: GrantThen,
+}
+
+/// 自动动作等放行的请求（后台线程 → 界面线程）。
+///
+/// 下载完成回调跑在 tokio worker 上，拿不到 `App`，所以只能把"想让用户点
+/// 一次允许"这件事塞进队列，由 `fn ui` 每帧取走再弹框（用户 m38685）。
+pub(crate) struct GrantReq {
+    pub(crate) plugin: String,
+    pub(crate) name: String,
+    pub(crate) why: String,
+    pub(crate) action: String,
+    pub(crate) task_id: u64,
 }
 
 /// 起一个线程去弹系统的「选择文件夹」对话框，立刻返回收结果的 channel。
@@ -2199,6 +2219,35 @@ impl eframe::App for App {
         };
         for (level, title, body) in incoming {
             self.notify(level, title, body);
+        }
+
+        // 自动动作想跑、但插件还没放行：在这里问一句（用户 m38685）。
+        //
+        // 下载完成回调在 tokio worker 上，拿不到 `App`，只能把请求塞进
+        // `pending_grant`。放到这里而不是下载线程里弹，是因为弹框必须由
+        // 界面线程发起（也要跨帧活着）。
+        let grants: Vec<GrantReq> = {
+            let mut q = self.gui.pending_grant.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for g in grants {
+            if self.grant_ask.is_some() {
+                // 已经有一个确认框挂着（用户可能正在读），这一条放回队列，
+                // 下一帧再说 —— 覆盖掉前一个等于让用户点了他没看见的事。
+                if let Ok(mut q) = self.gui.pending_grant.lock() {
+                    q.push(g);
+                }
+                break;
+            }
+            self.grant_ask = Some(GrantAsk {
+                plugin: g.plugin,
+                name: g.name,
+                why: g.why,
+                then: GrantThen::TaskAction {
+                    action: g.action,
+                    task_id: g.task_id,
+                },
+            });
         }
 
         // 浏览器接管送来的"先弹确认"请求：每条开一个独立小窗。
@@ -4130,7 +4179,6 @@ impl App {
         let mut started: Vec<u64> = Vec::new();
         let mut closed: Vec<u64> = Vec::new();
         let mut open_market = false;
-        let mut open_plugins = false;
 
         for w in self.add_wins.iter_mut() {
             let vid = egui::ViewportId::from_hash_of(("adl_add_win", w.id));
@@ -4234,7 +4282,6 @@ impl App {
                 // 窗口**不**关：用户可能只是想去看看市场、装完回来接着下。
                 // 跳页本身在主循环里做（这里拿不到 `&mut self`）。
                 Some(addwin::WinAction::OpenMarket) => open_market = true,
-                Some(addwin::WinAction::OpenPlugins) => open_plugins = true,
                 None => {}
             }
         }
@@ -4256,13 +4303,6 @@ impl App {
                 self.market_note = None;
                 self.market_rx = Some(market::start_fetch(&self.gui, self.market_url.clone()));
             }
-            ctx.request_repaint();
-        }
-        if open_plugins {
-            // 已经装了就送去「已安装」，别让人去市场重装一遍。
-            self.tab = Tab::Plugins;
-            self.plugins_tab = PluginsTab::Installed;
-            self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
             ctx.request_repaint();
         }
         if !closed.is_empty() {
@@ -7245,11 +7285,16 @@ fn build_hooks(cfg: &Config) -> Arc<hooks_all::GuiHooks> {
     //
     // 还要再问一句"它现在能不能干活"：安全模式下它只被加载、没被放行，
     // 动作照样跑不了，对用户来说和没装是一回事。
-    let converter_present = plugins.contains(HLS_PLUGIN)
-        && (cfg.mode_trusted() || plugins.is_granted(HLS_PLUGIN));
-    // 装了没放行也要区分出来：动作跑不了是同一回事，但用户该做的事不同
-    // （去市场 vs 点「允许」）。
+    // 「转换插件在不在」只看**装没装**，不看放没放行（用户 m38685）。
+    //
+    // 早先这里是 `contains && (trusted || granted)`：安全模式下装好了、只是
+    // 还没点过允许，就当成"不在"——于是「新建下载」窗照样弹「还差一步」，
+    // 用户明明已经装好了转换器（m38623/m38685 连着问了两次）。
+    //
+    // 允许那一步本来就该在**真要转的时候**问（`run_action` 会弹确认框），
+    // 不该拦在下载之前。守卫因此只在"压根没装"时说话。
     let converter_installed = plugins.contains(HLS_PLUGIN);
+    let converter_present = converter_installed;
 
     let builtin = adl_builtin::BuiltinHooks::from_flags(
         cfg.plugin_enabled_or("com.adl.auto-concurrency", true),
@@ -7801,6 +7846,7 @@ fn main() -> eframe::Result {
         hooks: Mutex::new(build_hooks(&cfg)),
         pending_notices: Mutex::new(Vec::new()),
         pending_prefill: Mutex::new(Vec::new()),
+        pending_grant: Mutex::new(Vec::new()),
         api_port: AtomicU64::new(0),
         job_progress: Mutex::new(std::collections::BTreeMap::new()),
     });
