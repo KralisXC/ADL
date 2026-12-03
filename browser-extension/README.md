@@ -53,6 +53,12 @@ ADL 管"怎么接管"。
 
 ## 版本
 
+- **0.4.4** —— 图片 / 视频的悬浮按钮不再"点了没反应还一直闪"：鼠标移到自己那颗
+  按钮上时，事件会被 shadow DOM retarget 到宿主，`closest("video, img")` 于是拿到
+  null，旧代码当成"离开媒体"去 hide，结果是按钮刚出现就把自己赶走、鼠标回到图片
+  又冒出来。现在先用 `composedPath().includes(host)` 把自己摘出去。另外按钮改成
+  三态（空闲 / 已发送 / 已提交），点一下立刻变色，不再看不出点没点上；控制条里那
+  颗图标放大到 18×18 并让箭头画满 viewBox，与原生图标视觉重量一致。
 - **0.4.3** —— B 站改走 dash 分轨（`fnval=4048`）：视频轨交给 ADL 下载，音频地址随
   任务带给 ADL，下完由媒体转换插件用 ffmpeg 合并。为此加了
   `declarativeNetRequest` 权限 —— **扩展里 `fetch` 设不了 `Referer`**（forbidden
