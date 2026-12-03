@@ -53,6 +53,16 @@ ADL 管"怎么接管"。
 
 ## 版本
 
+- **0.4.3** —— B 站改走 dash 分轨（`fnval=4048`）：视频轨交给 ADL 下载，音频地址随
+  任务带给 ADL，下完由媒体转换插件用 ffmpeg 合并。为此加了
+  `declarativeNetRequest` 权限 —— **扩展里 `fetch` 设不了 `Referer`**（forbidden
+  header），只能用 `modifyHeaders` 给 `bilivideo.com` / `bilivideo.cn` /
+  `mountaintoys.cn` 的 XHR 请求补上，否则探活全 403、报「CDN 节点都连不上」。
+  另外视频轨和音频轨的可用 CDN 集合几乎不重叠，改成各自独立找第一个可达节点。
+- **0.4.1** —— B 站播放器里插进控制条：按钮挪到 `.bpx-player-control-bottom-right`
+  里画中画按钮之前，度量照抄原生按钮（36×22、单色 SVG、透明底），不再浮在视频
+  右上角盖住画面；宿主必须是 `display:inline-flex`，否则会在 `display:block` 的
+  容器里撑满整行 901px。全屏 / SPA 换视频后重新挂载。
 - **0.3.9** —— B 站视频会把 `playurl` 解出的 CDN 地址先带 Referer 试 2 字节，
   连不上就重新取一次换台节点。B 站的 CDN 是一组会轮换的子域，其中一部分
   根本连不上（实测有 `fetch failed`、有 503），不换源的话用户拿到的是一个

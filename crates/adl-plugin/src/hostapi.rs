@@ -339,6 +339,23 @@ impl HostCtx {
                 // yt-dlp 之类）时必须有这条 —— 插件不知道自己被装在哪。
                 self.ok_data(json!({ "dir": self.plugin_dir }))
             }
+            "fs.remove" => {
+                // 删掉中间文件（B 站 dash 合并后要把分开的音轨临时文件清掉）。
+                // 只允许删 manifest 声明过 `fs_write` 的路径 —— 能写的地方才能删。
+                if !self.allowed() {
+                    return self.deny(op, "safe 模式不允许删除文件");
+                }
+                let path = p.get("path").and_then(Value::as_str).unwrap_or("");
+                if !self.path_allowed(path, &self.declared.fs_write) {
+                    return self.deny(op, "路径不在 manifest 声明的 fs_write 白名单内");
+                }
+                match std::fs::remove_file(path) {
+                    Ok(()) => self.ok(),
+                    // 已经不在了也算成功：调这个函数的目的就是"别留垃圾"。
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.ok(),
+                    Err(e) => json!({ "ok": false, "error": format!("删除失败: {e}") }).to_string(),
+                }
+            }
             "fs.exists" => {
                 // 只问"在不在"，不读内容，所以 fs_read 白名单够用，不需要 trusted
                 // 之外的新权限。仍要求 trusted：路径本身也是信息。
@@ -369,6 +386,29 @@ impl HostCtx {
                 match std::fs::write(path, &bytes) {
                     Ok(()) => self.ok_data(json!({ "bytes": bytes.len() })),
                     Err(e) => json!({ "ok": false, "error": format!("写入失败: {e}") }).to_string(),
+                }
+            }
+            "fs.rename" => {
+                // 改名/移动。媒体插件合并 dash 音轨时要用：ffmpeg **不允许**
+                // 输出文件与某个输入同名（`Output ... same as Input #0`，
+                // 退出码 -22），只能先写到 `<name>.tmp.mp4` 再改名盖掉原来
+                // 那个无声的视频。两个路径都必须在 `fs_write` 白名单里。
+                if !self.allowed() {
+                    return self.deny(op, "safe 模式不允许移动文件");
+                }
+                let from = p.get("from").and_then(Value::as_str).unwrap_or("");
+                let to = p.get("to").and_then(Value::as_str).unwrap_or("");
+                if !self.path_allowed(from, &self.declared.fs_write)
+                    || !self.path_allowed(to, &self.declared.fs_write)
+                {
+                    return self.deny(op, "路径不在 manifest 声明的 fs_write 白名单内");
+                }
+                // Windows 的 `rename` 不覆盖已存在的目标，先删掉它 —— 这里要的
+                // 语义就是"盖掉"，删不掉的错误留给 rename 自己报。
+                let _ = std::fs::remove_file(to);
+                match std::fs::rename(from, to) {
+                    Ok(()) => self.ok(),
+                    Err(e) => json!({ "ok": false, "error": format!("移动失败: {e}") }).to_string(),
                 }
             }
             "exec" => {

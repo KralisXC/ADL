@@ -351,6 +351,10 @@ async function deliver(url, extra = {}) {
   if (extra.referer) payload.referer = extra.referer;
   if (extra.out) payload.out = extra.out;
   if (extra.headers) payload.headers = extra.headers;
+  // B 站 dash：视频和音频是两条独立的流，ADL 只下一个 URL，
+  // 所以把音频那条一起带过去，下完由媒体转换插件用 ffmpeg 合成
+  // （`-c copy`，不重编码）。其它站点不会有这个字段。
+  if (extra.audio) payload.audio = extra.audio;
   try {
     payload.user_agent = navigator.userAgent;
   } catch (_) {}
@@ -419,8 +423,96 @@ async function biliReachable(url) {
   }
 }
 
-/** BV 号 → { url, out, size }。拿不到就抛错，由调用方报告。 */
+/**
+ * 给 B 站 CDN 的请求补上 Referer。
+ *
+ * 🔴 `fetch(url, {headers:{Referer}})` 里的 Referer 是**禁止头**，浏览器会
+ * 悄悄丢掉、只发扩展自己的来源，B 站 CDN 一律回 403 —— 表现就是
+ * 「CDN 节点都连不上（已试 10 个）」（用户 m36974 撞上的正是这个）。
+ * 扩展要改 Referer 只有 `declarativeNetRequest` 一条路（`referrer` 选项同理
+ * 会被换成扩展来源，且它要求与请求 URL 同源）。
+ *
+ * 只在 `xmlhttprequest` 上改，不碰 `media`：页面自己的播放器本来就带对了
+ * Referer，别去搅它。
+ */
+const CDN_RULE_ID = 1;
+async function ensureRefererRule() {
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: [CDN_RULE_ID],
+      addRules: [
+        {
+          id: CDN_RULE_ID,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [
+              { header: "referer", operation: "set", value: BILI_REFERER },
+              { header: "origin", operation: "set", value: "https://www.bilibili.com" },
+            ],
+          },
+          condition: {
+            requestDomains: ["bilivideo.com", "bilivideo.cn", "mountaintoys.cn"],
+            resourceTypes: ["xmlhttprequest"],
+          },
+        },
+      ],
+    });
+  } catch (e) {
+    console.warn("[ADL] 注册 Referer 规则失败（缺 declarativeNetRequest 权限？）", e);
+  }
+}
+
+/**
+ * 从 dash 数组里挑最好的一条。
+ *
+ * B 站把 `dash.video` / `dash.audio` 摊成一个**扁平数组**，同一画质会有
+ * 2~3 份不同编码（`avc1.*` / `hev1.*` / `av01.*`）。挑法：
+ *
+ *   1. `id` 降序 —— 这个数字就是画质序号，越大越清晰
+ *      （实测 `120`=4K、`112`=1080P+、`80`=1080P、`64`=720P、`32`=480P、`16`=360P）。
+ *   2. 同画质优先 H.264（`avc1`）：兼容性最好，Windows 自带能播；
+ *      `hev1`/`hvc1` 次之，`av01`（AV1）最后 —— 老机器软解不动。
+ *   3. 再按 `bandwidth` 降序。
+ *
+ * 未登录时 `dash.video` 里只有 480P/360P，登录了才会有 720P 以上 ——
+ * 用户 m36047 的「能拿到最高就拿最高，拿不到就降级」就是靠这个自然达成的，
+ * 不需要我们猜。
+ */
+function pickDash(list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const rank = (c) => {
+    const s = String(c || "").toLowerCase();
+    if (s.indexOf("avc1") === 0) return 0;
+    if (s.indexOf("hev1") === 0 || s.indexOf("hvc1") === 0) return 1;
+    if (s.indexOf("av01") === 0) return 2;
+    return 3;
+  };
+  const sorted = list.slice().sort((a, b) => {
+    if ((b.id | 0) !== (a.id | 0)) return (b.id | 0) - (a.id | 0);
+    const d = rank(a.codecs) - rank(b.codecs);
+    if (d !== 0) return d;
+    return (b.bandwidth | 0) - (a.bandwidth | 0);
+  });
+  const x = sorted[0];
+  // `baseUrl`（新版）与 `base_url`（老版）都出现过，取到哪个用哪个。
+  const url = x.baseUrl || x.base_url;
+  if (!url) return null;
+  return {
+    url,
+    id: x.id | 0,
+    codecs: x.codecs || "",
+    width: x.width | 0,
+    height: x.height | 0,
+    bandwidth: x.bandwidth | 0,
+  };
+}
+
+/** BV 号 → { url, audio, out, size, quality }。拿不到就抛错，由调用方报告。 */
 async function biliResolve(bvid) {
+  // 先把改 Referer 的规则挂上：下面 `biliReachable()` 是 cors 模式的 fetch，
+  // 没有这条规则 B 站 CDN 见不到 Referer，一律 403。
+  await ensureRefererRule();
   const view = await biliApi(`/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
   const pages = Array.isArray(view.pages) ? view.pages : [];
   const cid = (pages[0] && pages[0].cid) || view.cid;
@@ -428,30 +520,63 @@ async function biliResolve(bvid) {
   const part = pages.length > 1 && pages[0].part ? ` ${pages[0].part}` : "";
   const title = safeName(`${view.title}${part}`, bvid);
 
+  // 🔴 为什么不再用 `fnval=1`（单文件 mp4）：
+  // 那条路 B 站只给到 **720P**（未登录 480P），而且音视频已经压在一起、
+  // 想换画质只能重下整条。用户 m36009 要 1080P，只能走 `fnval=4048` 的
+  // dash：视频、音频是两条独立流，ADL 下视频、媒体转换插件用 ffmpeg
+  // 把音频接上去（`-c copy`，不重编码，几秒钟的事）。
+  //
   // 🔴 B 站的 CDN 是一组会轮换的子域，**其中一部分根本连不上**
   // （用户 m35514 那边实测：`b-baaa*.edge.mountaintoys.cn:4483` 有的直接
   // fetch failed，`cn-gddg-ct-01-10.bilivideo.com` 回 503，而
   // `cn-gddg-ct-01-12` / `svx61w.edge...` 回 206）。
-  // 同一个视频每次 `playurl` 都会给一个新的 durl，所以这里**循环重取**：
-  // 解出一条就带 Referer 试一下，通不了就再取一次换一台。
-  // 不换的话用户拿到的是一个 403/超时的地址，ADL 那边探测就失败。
+  // 同一个视频每次 `playurl` 都会给一组新地址，所以这里**循环重取**。
+  //
+  // 🔴 视频和音频要**各自独立地**找第一个能用的节点，不能要求"同一次
+  // playurl 里两路都通"。实测（用户 m36009 的机器，12 次尝试）：
+  // 视频经常落在 `b-baaa*.edge.mountaintoys.cn` 这组上（时通时不通），
+  // 而音频经常落在 `x5zu89j.*` / `svxm5w.*` 上（基本都通）—— 两边可用
+  // 集合几乎不重叠，硬要求同一轮两路都通就是永远配不上对。
+  // 反正合并是 ffmpeg 自己的事，两条流来自不同 CDN 完全没关系。
   let lastErr = "";
-  for (let i = 0; i < 8; i++) {
+  let bestV = null;
+  let bestA = null;
+  for (let i = 0; i < 10; i++) {
+    if (bestV && bestA) break;
     const play = await biliApi(
       `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
-        `&qn=127&fnval=1&fourk=1&platform=pc`
+        `&qn=127&fnval=4048&fourk=1&platform=pc`
     );
-    const durl = (play.durl && play.durl[0]) || null;
-    if (!durl || !durl.url) {
+    const dash = play.dash || {};
+    if (!Array.isArray(dash.video) || dash.video.length === 0) {
       // 付费/大会员专享、地区限制之类，换多少个 CDN 都没用，直接报。
-      throw new Error("这条视频没有给出可下载的单文件地址（可能需要大会员或受地区限制）");
+      throw new Error("这条视频没有给出可下载的分轨地址（可能需要大会员或受地区限制）");
     }
-    if (await biliReachable(durl.url)) {
-      return { url: durl.url, out: `${title}.mp4`, size: durl.size || 0 };
+    if (!bestV) {
+      const v = pickDash(dash.video);
+      if (v && (await biliReachable(v.url))) bestV = v;
     }
-    lastErr = "CDN 节点都连不上（已试 " + (i + 1) + " 个）";
+    if (!bestA) {
+      const a = pickDash(dash.audio);
+      if (a && (await biliReachable(a.url))) bestA = a;
+    }
+    if (bestV && bestA) break;
+    lastErr = `CDN 节点都连不上（已试 ${i + 1} 个）`;
   }
-  throw new Error(lastErr || "拿不到能用的视频地址");
+  if (!bestV) throw new Error(lastErr || "拿不到能用的视频地址");
+  const q = `${bestV.width}x${bestV.height}`;
+  console.log(
+    `[ADL] B 站取流：${q} ${bestV.codecs} id=${bestV.id}` +
+      (bestA ? ` + 音频 id=${bestA.id}` : "（无音频轨）")
+  );
+  return {
+    url: bestV.url,
+    audio: bestA ? bestA.url : "",
+    out: `${title}.mp4`,
+    // dash 分轨没有单个总字节数，`size` 留 0（小文件阈值那关自然跳过）。
+    size: 0,
+    quality: q,
+  };
 }
 
 //
@@ -779,6 +904,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           out: res.out,
           size: res.size,
           headers: { Referer: BILI_REFERER },
+          audio: res.audio,
         });
         if (!ok) await reportFailure(BILI_REFERER, "没能把 B 站视频交给 ADL");
         sendResponse({ ok });
@@ -811,5 +937,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const on = await getEnabled();
   paintBadge(on);
   await applyUiOptions(on);
+  // 改 Referer 的规则是动态规则，浏览器重启后还在；但扩展重新加载/首次安装
+  // 会清掉，所以每次 SW 醒来都补一次（幂等，先删同 id 再添加）。
+  await ensureRefererRule();
 })();
 sessionBootAt();

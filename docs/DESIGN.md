@@ -4659,7 +4659,128 @@ Cookie 走 `extra`（`("Cookie", ...)`）而不是拼成一行塞给 reqwest —
 而且错误信息（`资源不存在`）指向的是"链接错了"，与真实原因（缺 Referer）
 完全不相干。
 
-### 13.44 待续
+### 13.44 B 站 dash：音视频分离、合并、以及扩展侧的 Referer
+
+#### 13.44.1 为什么不能只用 `fnval=1`
+
+`fnval=1` 的 `playurl` 给的是一个**音视频已经压在一起**的 mp4，看着最省事，但它
+天花板很低：未登录只到 480P，登录也就 720P；而且换画质要整条重下。
+
+要高画质只能走 `fnval=4048` 的 dash，返回的是**两条独立的流**：
+`dash.video` 和 `dash.audio`（都是扁平数组，同一画质会给出 `avc1` / `hev1` /
+`av01` 两三份编码）。所以要 ADL 下视频轨、再用 ffmpeg 把音频轨合进去。
+
+画质档位（`id` 越大越清晰）：`120` 4K / `112` 1080P+ / `80` 1080P / `64` 720P /
+`32` 480P / `16` 360P。选流规则：`id` 降序 → 同档 codec 偏好
+`avc1` > `hev1|hvc1` > `av01`（H.264 兼容性最好，Windows 自带能播）→
+`bandwidth` 降序。
+
+#### 13.44.2 音频轨怎么过河
+
+音频 URL 和视频 URL 一样受防盗链保护，所以不能直接扔给 ADL 当第二个任务
+（那会变成两个任务、两份进度、用户还得自己合）。做法是**把音频地址随任务带下来**：
+
+- `SavedTask` / `Task` / `Prefill` / `AddWin` 各加一个 `audio: Option<String>`
+  （纯透传字段，界面上不可编辑 —— 它是扩展解析出来的，用户能改的只有文件名和目录）；
+- `spawn_auto_actions` 和 `do_run_task_action` 构造的 payload 里带上 `"audio"`；
+- 插件 `mergeDash()` 先用 ffmpeg 把音频轨**直接拉到本地临时文件**（带
+  `-headers "Referer: ...\r\nUser-Agent: ..."`，因为 ffmpeg 的 http 协议能自己带
+  这些头），再 `-c copy` 把它合进视频轨。
+
+这样只需要一个任务、一份进度条，中间文件也只有音频那一个临时文件（合完删掉）。
+
+#### 13.44.3 三个把功能卡死的 bug
+
+**① `needs_trusted` 读错了键。** `spawn_auto_actions` 原来读
+`a.get("trusted")`，但 `trusted` 这个键在**插件条目**上，动作条目里只有
+`needs_trusted`（`ui.collect` 算好的 `!trusted && !granted`）。恒为 `false`
+的后果是：信任模式下自动转码也被跳过 —— 视频下完了、合并从没跑，落盘的 mp4
+只有画面没有声音。改成读 `needs_trusted`。
+
+**② ffmpeg 拒绝输出到输入的同名路径。** 实测
+`ffmpeg -y -i x.mp4 -i a.m4a -c copy -movflags +faststart x.mp4` 直接
+`Output x.mp4 same as Input #0 - exiting` / exit `-22`。而合并时 `out` 通常
+**正好等于**视频轨路径（视频轨就叫 `<名字>.mp4`），必然踩中。改成先写
+`<名字>.merged.mp4`，成功后再改名盖过去。
+
+**③ 宿主没有改名能力。** 为了②新增 `fs.rename`（`hostapi.rs` +
+`runtime.rs` 的 PRELUDE）。注意 **Windows 的 `rename` 不覆盖已存在的目标**，
+所以要先 `remove_file(to)` 再 `rename`。
+
+#### 13.44.4 扩展侧：`fetch` 设不了 `Referer`
+
+`biliReachable()` 用 `fetch(url, {headers:{Referer, Range}})` 探活，在隔离 Edge
+里**永远返回不可达**，10 轮后报「CDN 节点都连不上」。原因是 **`Referer` 是
+forbidden header**，扩展里 `fetch` 设了也会被浏览器丢掉（页面上下文里同一个
+`fetch` 却能看到 206 —— 因为页面本来就在 `bilibili.com` 源下）。
+
+正路是 `declarativeNetRequest` 的 `modifyHeaders`：
+
+```js
+chrome.declarativeNetRequest.updateDynamicRules({
+  removeRuleIds: [1],
+  addRules: [{
+    id: 1, priority: 1,
+    action: { type: "modifyHeaders", requestHeaders: [
+      { header: "referer", operation: "set", value: BILI_REFERER },
+      { header: "origin",  operation: "set", value: "https://www.bilibili.com" } ] },
+    condition: {
+      requestDomains: ["bilivideo.com", "bilivideo.cn", "mountaintoys.cn"],
+      resourceTypes: ["xmlhttprequest"],   // 不碰 media，别搅页面自己的播放
+    },
+  }],
+});
+```
+
+`manifest.json` 必须加 `"declarativeNetRequest"` 权限，否则 `updateDynamicRules`
+直接 reject（且静默 —— 只在 catch 里打一行 warn）。规则是**动态规则**，浏览器
+重启后还在，但扩展重载/首装会清掉，所以在 `biliResolve` 开头和 SW 末尾自检时
+各补一次（幂等）。
+
+另外：**视频轨和音频轨的可用 CDN 集合几乎不重叠**（视频常落在
+`b-*.edge.mountaintoys.cn`，音频常落在 `x5zu89j.*` / `svxm5w.*`）。早期实现要求
+"同一次 `playurl` 里两路都通"，实测 12 轮配不上一次。改成**各自独立找第一个
+可达节点**，两个都有了就返回。
+
+#### 13.44.5 下载按钮插进播放器控制条
+
+用户 m36047 要「图标放在视频中间那排按钮那边」。实测 B 站播放器结构：
+`.bpx-player-control-bottom` 是 flex 三块（left 上一集/播放/时间、center 空
+375px、right 画质/选集/倍速/字幕/音量/画中画/网页全屏/全屏），用户看到的那排
+"中间图标"其实是 **bottom-right**。所以按钮插进
+`.bpx-player-control-bottom-right`、位置在 `.bpx-player-ctrl-pip` **之前** ——
+永远在全屏按钮左边，不会挡。
+
+两个必须的细节：
+
+- 🔴 宿主 `div` 要显式 `display:inline-flex`。该容器在某些皮肤下是
+  `display:block`，默认 block 的子元素会**撑满整行 901px**，按钮贴在整条最左、
+  离全屏按钮隔一大片空白。
+- 🔴 度量要照抄原生按钮：`36×22`、`padding:0`、`border-radius:0`、
+  `background:transparent`、`color: rgba(255,255,255,.8)`，图标用 16×16 的
+  `currentColor` SVG。不这么做就是一块比别人大一圈的绿色胶囊。
+
+全屏时 B 站会整块重建控制条，节点会丢 → 监听 `fullscreenchange` 重新
+`attachBar()`；B 站是 SPA，站内换视频不重载页面 → 监听 `popstate` 后 300ms 再
+`attachBar()`。
+
+#### 13.44.6 实测
+
+- 扩展 → `adl-bili` → 弹出「新建下载 - DMSO为什么总是除不掉.mp4」（徽章
+  `24.7 MB`）→ 开始下载 → 48.8 秒完成；
+- 落盘 `DMSO为什么总是除不掉.mp4` **30,233,257 B**，`ffprobe` 两条流：
+  `h264 480x852` + **`aac`**，`duration=278.384580`；
+- 目录里只剩最终 mp4，`.audio.m4a` / `.merged.mp4` 均已被清掉；
+- 通知链共三条：`无损转 MP4：正在处理` → `下载完成：… 24.7 MB · 用时 48.8 秒`
+  → `无损转 MP4 | 已合并音轨：…`。
+
+#### 13.44.7 复用教训
+
+**"内容在别的域、而且那个域校验 Referer"的时候，扩展的 `fetch` 帮不上忙 ——
+`Referer` / `Origin` / `Cookie` 都是 forbidden header，只有 `declarativeNetRequest`
+能改。** 这条适用于所有防盗链的 CDN，不止 B 站。
+
+### 13.45 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

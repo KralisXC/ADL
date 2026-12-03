@@ -13,6 +13,14 @@
 //   3. **不能拖慢页面**。监听 `mouseover` 用捕获 + passive，只在命中
 //      video/img 且尺寸够大时才动 DOM；`blob:` / `data:` 直接跳过（那种地址
 //      出了页面就取不到，交给 ADL 也下不了）。
+//
+// 两种形态（用户 m36047 / m36218）：
+//   · **B 站等自己画播放器控制条的站点** —— 按钮直接**插进播放器右下那排图标
+//     里**（画中画 / 网页全屏 / 全屏 的左边），跟原生按钮一起出现、一起隐藏。
+//     用户原话：「放在视频中间的这两个按钮那边（多加一个图标）」。这样它
+//     既不会挡全屏，也不会在鼠标移动时闪。
+//   · **其它站点** —— 保持浮动按钮（视频贴左下角，图片贴右上角）。
+//     视频不能贴右下：那里通常是站点自己的全屏按钮。
 
 (() => {
   if (window.__adlMediaHover) return;
@@ -23,11 +31,24 @@
   // 同一个元素上连续滚动时不要每帧都重新量位置。
   const REPOSITION_MS = 60;
 
+  // 按钮的三态（用户 m36009：「下载按钮点一下会闪好几次都不清楚点了没有」）。
+  //   idle  —— 可以点
+  //   busy  —— 已经发出去了，等 background 回话；期间**不许被任何自动逻辑收起来**
+  //   done  —— 回话说成功，显示「已提交」一小会儿再收
+  let state = "idle";
+  let resetTimer = 0;
+  const DONE_MS = 1100;
+
   let enabled = false;
   let host = null;
   let btn = null;
+  let svgEl = null;
+  let label = null;
   let target = null;
   let lastReposition = 0;
+  // 按钮此刻是不是挂在站点播放器控制条里（而不是浮在视频上）。
+  let inBar = false;
+  let barTimer = 0;
 
   // ── 问 background：接管开着吗 ──
   function refreshEnabled() {
@@ -35,7 +56,7 @@
       chrome.runtime.sendMessage({ type: "adl-state" }, (res) => {
         if (chrome.runtime.lastError) return;
         enabled = Boolean(res && res.enabled);
-        if (!enabled) hide();
+        if (!enabled) teardown();
       });
     } catch (_) {
       /* 扩展被重载时 context 会失效，静默即可 */
@@ -55,12 +76,24 @@
     // 箭头用 SVG 画，不用 `↓` 字符：站点常自带 icon font（FontAwesome /
     // Material Icons 之类），它们会把 U+2193 抢过去渲染成别的东西（实测
     // 在本地测试页上 `↓` 变成了 `¡`）。SVG 不参与字体选择。
+    //
+    // 描边用 `currentColor`：两种形态都要靠改 `color` 换色（控制条里是
+    // 站点的白色图标，浮动形态是绿底白字），写死颜色就得改两处。
     btn.innerHTML =
-      '<svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true" ' +
-      'style="vertical-align:-1px;margin-right:3px">' +
-      '<path d="M6 1v7M3 5.4 6 8.6 9 5.4" fill="none" stroke="#F2F7F6" ' +
-      'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+      '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
+      '<path d="M8 2.7v7.1M5.2 7 8 9.8 10.8 7M3.2 12.6h9.6" fill="none" ' +
+      'stroke="currentColor" stroke-width="1.3" stroke-linecap="round" ' +
+      'stroke-linejoin="round"/></svg>' +
       "<span>ADL</span>";
+    svgEl = btn.querySelector("svg");
+    label = btn.querySelector("span");
+    // 浮动形态用 11px 的小图标（跟着 12px 文字走）；控制条里再放大到 16px。
+    if (svgEl) {
+      svgEl.setAttribute("width", "11");
+      svgEl.setAttribute("height", "11");
+      svgEl.style.verticalAlign = "-1px";
+      svgEl.style.marginRight = "3px";
+    }
     btn.style.cssText = [
       "all: initial",
       "position: fixed",
@@ -82,10 +115,20 @@
       "transition: opacity .09s linear",
     ].join(";");
     btn.addEventListener("mouseenter", () => {
+      // 控制条里只把图标提亮到纯白（原生图标 hover 就是这个效果），
+      // 不给底色 —— 播放器画面上突然冒出一块绿会很难看。
+      if (inBar) {
+        if (state === "idle") btn.style.color = "#FFFFFF";
+        return;
+      }
       btn.style.background = "#3A9A84";
     });
     btn.addEventListener("mouseleave", () => {
-      btn.style.background = "#2E7D6B";
+      if (inBar) {
+        paintBar();
+        return;
+      }
+      btn.style.background = state === "busy" ? "#5E6D6B" : "#2E7D6B";
     });
     btn.addEventListener("mousedown", (e) => {
       e.preventDefault();
@@ -94,34 +137,20 @@
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (state === "busy") return;
       // B 站走另一条路：不把 blob: 交给 ADL，而是请 background 去问官方接口
-      // 要那个合好的单文件 mp4（background 有 host_permissions，能绕开 CORS；
+      // 要那个可以下的地址（background 有 host_permissions，能绕开 CORS；
       // 内容脚本直接 fetch api.bilibili.com 会被拦）。
       const bv = biliBvid();
       if (bv) {
-        try {
-          chrome.runtime.sendMessage(
-            { type: "adl-bili", bvid: bv, referer: location.href },
-            () => {
-              if (chrome.runtime.lastError) return;
-            }
-          );
-        } catch (_) {}
-        hide();
+        setState("busy");
+        send({ type: "adl-bili", bvid: bv, referer: location.href }, settle);
         return;
       }
       const url = mediaUrl(target);
-      if (url) {
-        try {
-          chrome.runtime.sendMessage(
-            { type: "adl-deliver", url, referer: location.href },
-            () => {
-              if (chrome.runtime.lastError) return;
-            }
-          );
-        } catch (_) {}
-      }
-      hide();
+      if (!url) return;
+      setState("busy");
+      send({ type: "adl-deliver", url, referer: location.href }, settle);
     });
     root.appendChild(btn);
     (document.body || document.documentElement).appendChild(host);
@@ -132,8 +161,7 @@
   // 用户 m35334：「b站的视频下载可以开始了」。B 站把音视频切成 dash 分片喂给
   // MSE，`mediaUrl()` 对 blob: 一律返回 null，所以默认逻辑在 B 站上根本不显示
   // 按钮。这里单独认一次 B 站视频页：只要地址里能抠出 BV 号，就让按钮照常出现，
-  // 点下去交给 background 去问官方接口要一个**单文件** mp4 地址
-  // （`playurl?fnval=1` 给的是合好的整段，不是 dash，不需要我们再合并音轨）。
+  // 点下去交给 background 去问官方接口。
   //
   // 注意判据只看 `location`，不看 DOM —— B 站改版很勤，播放器容器的
   // class/id 一直在变，视频页 URL 的形状反而稳。
@@ -145,6 +173,73 @@
     } catch (_) {
       return null;
     }
+  }
+
+  // ── 按钮状态机：点了立刻有反馈，不再"闪一下不知道点没点中" ──
+
+  /** 发一条消息给 background，拿到了再回调（拿不到也回调，避免永远 busy）。 */
+  function send(msg, done) {
+    let answered = false;
+    const finish = (ok) => {
+      if (answered) return;
+      answered = true;
+      done(ok);
+    };
+    try {
+      chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) return finish(false);
+        finish(Boolean(res && res.ok));
+      });
+    } catch (_) {
+      finish(false);
+      return;
+    }
+    // background 那边可能被 SW 回收而永远不回话，8 秒兜底复位。
+    setTimeout(() => finish(false), 8000);
+  }
+
+  function setState(s) {
+    state = s;
+    if (!btn) return;
+    // 两种形态的换色方式不一样：控制条里只换图标颜色（底色必须是透明的，
+    // 否则会盖住播放器画面），浮动形态是整颗换底色。
+    if (inBar) {
+      if (label) label.style.display = "none";
+      paintBar();
+      return;
+    }
+    if (s === "idle") {
+      if (label) label.textContent = "ADL";
+      btn.style.background = "#2E7D6B";
+      btn.style.cursor = "pointer";
+      btn.style.opacity = "1";
+    } else if (s === "busy") {
+      if (label) label.textContent = "已发送…";
+      btn.style.background = "#5E6D6B";
+      btn.style.cursor = "default";
+      btn.style.opacity = "1";
+    } else {
+      if (label) label.textContent = "已提交";
+      btn.style.background = "#3A9A84";
+      btn.style.cursor = "default";
+      btn.style.opacity = "1";
+    }
+  }
+
+  function settle(ok) {
+    setState(ok ? "done" : "idle");
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => {
+      state = "idle";
+      if (inBar) {
+        paintBar();
+        return;
+      }
+      if (label) label.textContent = "ADL";
+      btn.style.background = "#2E7D6B";
+      // 挂在控制条里的那颗常驻，不跟着收；浮动那颗收起来。
+      hide();
+    }, ok ? DONE_MS : 1400);
   }
 
   // ── 从一个元素身上拿到可下载的地址 ──
@@ -172,19 +267,164 @@
     return r.width >= MIN_SIDE && r.height >= MIN_SIDE;
   }
 
+  // ── 形态一：插进站点播放器控制条（B 站） ──
+  //
+  // 结构（实测 2026-12，B 站 bpx 播放器）：
+  //   .bpx-player-control-bottom        （flex，3 个子块）
+  //     .bpx-player-control-bottom-left  上一集 / 播放 / 时间
+  //     .bpx-player-control-bottom-center（空的，375px）
+  //     .bpx-player-control-bottom-right  （flex）画质 / 选集 / 倍速 / 字幕 /
+  //                                        音量 / 画中画 / 网页全屏 / 全屏
+  // 插在 `.bpx-player-ctrl-pip` **前面**：永远待在"画中画 / 网页全屏 / 全屏"
+  // 左边，用户说的"不要放在右下挡住全屏"就满足了，而且它和原生按钮同高同排。
+  //
+  // 🔴 全屏 / 换分 P / 换画质时 B 站会整块重建控制条，插进去的节点会被丢掉。
+  // 所以不能缓存节点就完事：每次鼠标划过播放器都补一次（`attachBar` 很便宜，
+  // 已经在里面就直接返回），另外监听 `fullscreenchange` 与 DOM 变动兜底。
+  function barRoot() {
+    if (!biliBvid()) return null;
+    return (
+      document.querySelector(".bpx-player-control-bottom-right") ||
+      document.querySelector(".bpx-player-control-bottom") ||
+      null
+    );
+  }
+
+  function attachBar() {
+    const bar = barRoot();
+    if (!bar) return false;
+    ensureButton();
+    if (host.parentNode === bar) {
+      inBar = true;
+      paintBar();
+      return true;
+    }
+    const before =
+      bar.querySelector(".bpx-player-ctrl-pip") ||
+      bar.querySelector(".bpx-player-ctrl-web") ||
+      bar.querySelector(".bpx-player-ctrl-full") ||
+      null;
+    // 控制条右侧那一排是 36×22 的透明页签：图标用 `currentColor` 上色，
+    // 颜色是 `rgba(255,255,255,.8)`。我们照抄这套度量，看起来才像这排里的
+    // 一个（之前是 56×35 的绿色胶囊，比邻居高一截、还是实心底，用户 m36901
+    // 说"没对齐而且跟其他图标不搭"）。
+    //
+    // 🔴 `display:inline-flex` 不能省：控制条右侧那块在有的皮肤下是
+    // `display:block`（不是 flex），此时一个默认 block 的 div 会**撑满
+    // 整行 901px**，按钮虽然插进去了却贴在整条的最左边、离全屏按钮隔着
+    // 一大片空白。
+    host.style.cssText =
+      "position:static;display:inline-flex;align-items:center;width:auto;height:22px;" +
+      "flex:0 0 auto;pointer-events:auto;";
+    btn.style.position = "static";
+    btn.style.display = "inline-flex";
+    btn.style.alignItems = "center";
+    btn.style.justifyContent = "center";
+    btn.style.width = "36px";
+    btn.style.height = "22px";
+    btn.style.padding = "0";
+    btn.style.borderRadius = "0";
+    btn.style.background = "transparent";
+    btn.style.boxShadow = "none";
+    btn.style.marginRight = "2px";
+    btn.style.opacity = "1";
+    btn.style.cursor = "pointer";
+    if (label) label.style.display = "none";
+    if (svgEl) {
+      svgEl.setAttribute("width", "16");
+      svgEl.setAttribute("height", "16");
+      svgEl.style.marginRight = "0";
+    }
+    paintBar();
+    try {
+      if (before && before.parentNode === bar) bar.insertBefore(host, before);
+      else bar.appendChild(host);
+    } catch (_) {
+      return false;
+    }
+    inBar = true;
+    return true;
+  }
+
+  /** 控制条形态的配色：跟着站点的白色图标，hover 变纯白。 */
+  function paintBar() {
+    if (!inBar || !btn) return;
+    const c =
+      state === "busy"
+        ? "rgba(255,255,255,.45)"
+        : state === "done"
+        ? "#8FD3C1"
+        : "rgba(255,255,255,.8)";
+    btn.style.color = c;
+    btn.style.background = "transparent";
+    btn.style.cursor = state === "idle" ? "pointer" : "default";
+  }
+
+  /** 离开 B 站视频页 / 关掉接管时，把按钮从控制条里摘回浮动形态。 */
+  function detachBar() {
+    if (!inBar) return;
+    inBar = false;
+    if (!host) return;
+    host.style.cssText =
+      "position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;pointer-events:none;";
+    // 回到浮动形态要把 `attachBar` 改过的度量全部还回去（宽高、内边距、圆角、
+    // 底色、字色），否则会留下一个 36×22 的透明方块，看不见但能点。
+    btn.style.position = "fixed";
+    btn.style.width = "auto";
+    btn.style.height = "auto";
+    btn.style.padding = "5px 9px";
+    btn.style.borderRadius = "7px";
+    btn.style.background = "#2E7D6B";
+    btn.style.color = "#F2F7F6";
+    btn.style.font = "600 12px/1.2 system-ui, 'Segoe UI', sans-serif";
+    btn.style.boxShadow = "0 3px 10px rgba(0,0,0,.34)";
+    btn.style.marginRight = "0";
+    btn.style.display = "none";
+    btn.style.opacity = "0";
+    if (label) label.style.display = "";
+    if (svgEl) {
+      svgEl.setAttribute("width", "11");
+      svgEl.setAttribute("height", "11");
+      svgEl.style.marginRight = "3px";
+    }
+    if (host.parentNode !== document.body) {
+      try {
+        document.body.appendChild(host);
+      } catch (_) {}
+    }
+  }
+
+  // ── 形态二：浮在媒体上（其它站点） ──
   function place(el) {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return hide();
-    // 贴在元素右上角内侧一点：不压住内容，也不跑到视口外。
-    const top = Math.max(4, r.top + 6);
-    const right = Math.min(window.innerWidth - 8, r.right - 6);
+    // 视频：贴**左下角**内侧。用户 m36047 明确"不要放在右下挡住全屏"——
+    // 播放器右下是画中画/网页全屏/全屏那一排，左下角通常是空的。
+    // 图片：还是右上角，图片没有控制条，右上最不碍事。
+    const isVideo = el.tagName === "VIDEO";
+    const top = isVideo
+      ? Math.max(4, r.bottom - 6 - (btn.offsetHeight || 26))
+      : Math.max(4, r.top + 6);
+    const left = isVideo
+      ? Math.max(4, Math.min(window.innerWidth - 8 - (btn.offsetWidth || 72), r.left + 6))
+      : Math.max(
+          4,
+          Math.min(
+            window.innerWidth - 8 - (btn.offsetWidth || 72),
+            r.right - 6 - (btn.offsetWidth || 72)
+          )
+        );
     btn.style.display = "inline-flex";
     btn.style.top = `${top}px`;
-    btn.style.left = `${Math.max(4, right - btn.offsetWidth)}px`;
+    btn.style.left = `${left}px`;
     btn.style.opacity = "1";
   }
 
   function hide() {
+    // busy / done 期间不许被鼠标移动、滚动、点别处收起来 —— 用户正在等反馈。
+    if (state !== "idle") return;
+    // 挂在控制条里的那颗是常驻的，跟着控制条自己淡出，不归我们管。
+    if (inBar) return;
     target = null;
     if (btn) {
       btn.style.opacity = "0";
@@ -192,28 +432,63 @@
     }
   }
 
+  /** 接管关掉：把按钮彻底撤掉（B 站那颗也在内）。 */
+  function teardown() {
+    clearTimeout(resetTimer);
+    clearTimeout(barTimer);
+    state = "idle";
+    target = null;
+    if (host && host.parentNode) {
+      try {
+        host.parentNode.removeChild(host);
+      } catch (_) {}
+    }
+    host = null;
+    btn = null;
+    label = null;
+    inBar = false;
+  }
+
   function onOver(e) {
     if (!enabled) return;
-    const el = e.target && e.target.closest
-      ? e.target.closest("video, img")
-      : null;
-    if (!el || el === target) return;
+    const el = e.target && e.target.closest ? e.target.closest("video, img") : null;
+    if (!el) {
+      if (target && !inBar) hide();
+      return;
+    }
+    // B 站视频页：按钮常驻在控制条里，鼠标划过播放器时补插一次即可
+    // （全屏 / 换分 P 会把控制条整块重建，节点会丢）。
+    if (el.tagName === "VIDEO" && biliBvid()) {
+      target = el;
+      ensureButton();
+      if (attachBar()) return;
+      // 控制条还没渲染出来（播放器初始化中），退回浮动形态，过一会儿再试。
+      if (!barTimer) {
+        barTimer = setTimeout(() => {
+          barTimer = 0;
+          if (enabled && target && attachBar()) hide();
+        }, 600);
+      }
+    }
+    if (el === target && inBar) return;
     // B 站的 <video> 是 MSE 播放器（blob:），`mediaUrl` 必然返回 null，
-    // 但这条视频页确实能下 —— 所以对 "B 站视频页里的 video" 放宽一档，
-    // 尺寸够就出按钮，真正的地址由 background 去接口取。
+    // 但这条视频页确实能下 —— 对"B 站视频页里的 video"放宽一档。
     const isBiliVideo = el.tagName === "VIDEO" && Boolean(biliBvid());
     if (!bigEnough(el) || (!isBiliVideo && !mediaUrl(el))) {
-      if (target) hide();
+      if (target && !inBar) hide();
       return;
     }
     target = el;
     ensureButton();
+    if (isBiliVideo && attachBar()) return;
+    detachBar();
     place(el);
     lastReposition = Date.now();
   }
 
   function onScrollOrResize() {
-    if (!target || !btn || btn.style.display === "none") return;
+    if (!target || !btn || inBar) return;
+    if (btn.style.display === "none") return;
     const now = Date.now();
     if (now - lastReposition < REPOSITION_MS) return;
     lastReposition = now;
@@ -232,16 +507,30 @@
   // 页面滚走了、点到别处了，就把按钮收起来，别留一颗"幽灵按钮"。
   window.addEventListener("blur", hide);
   document.addEventListener("mousedown", (e) => {
+    if (inBar) return;
     if (btn && e.composedPath && e.composedPath().includes(btn)) return;
     hide();
   }, true);
+
+  // 进 / 出全屏时 B 站会重建控制条，补一次。
+  document.addEventListener("fullscreenchange", () => {
+    if (!enabled) return;
+    if (biliBvid()) setTimeout(() => attachBar(), 60);
+    else detachBar();
+  });
+  // 站内路由（B 站是单页应用）从一个视频点到另一个视频不会重新加载页面。
+  window.addEventListener("popstate", () => {
+    if (!enabled) return;
+    detachBar();
+    if (biliBvid()) setTimeout(() => attachBar(), 300);
+  });
 
   // background 切开关时通知一声，不用每次鼠标移动都去问。
   try {
     chrome.runtime.onMessage.addListener((msg) => {
       if (msg && msg.type === "adl-enabled") {
         enabled = Boolean(msg.enabled);
-        if (!enabled) hide();
+        if (!enabled) teardown();
       }
     });
   } catch (_) {}

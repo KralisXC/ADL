@@ -450,7 +450,11 @@ adl.notify({ title: "下载完成", body: "report.pdf · 12.4 MB" });
 - ✅ **Windows 默认渲染后端改成 wgpu/DX12**：本机 Intel 核显的 OpenGL 驱动（`ig11icd64.dll`，`0xc0000005`）会把整个进程带崩，表现为"程序未响应"。glow 保留为 `ADL_RENDERER=glow` 回退口子
 - ✅ **历史页支持搜索与分类**（全部 / 已完成 / 失败 / 已取消，可与「搜索文件名 / 地址」叠加，筛出时显示条数）
 - ✅ **浏览器拉起 ADL 时不再弹 Windows「另存为」**：扩展改成"先投递给 ADL、投递成功才取消浏览器的下载"，那条下载全程是 paused 的，失败就静默 resume，不会再走 `chrome.downloads.download` 重下
-- ✅ **B 站视频**：B 站播放器是 MSE（`<video src>` 是 `blob:`），走官方接口 `/x/web-interface/view` + `/x/player/playurl?fnval=1` 取单文件 mp4，带 `Referer: https://www.bilibili.com/` 交给 ADL 多线程下载（只到 720P，更高画质要 dash + ffmpeg 合并）
+- ✅ **B 站视频**：B 站播放器是 MSE（`<video src>` 是 `blob:`），走官方接口 `/x/web-interface/view` + `/x/player/playurl` 取流，带 `Referer: https://www.bilibili.com/` 交给 ADL 多线程下载
+- ✅ **B 站 1080P+（dash 音视频分离 + 自动合并）**：改用 `fnval=4048` 取 `dash.video` / `dash.audio` 两条独立分轨（`id` 越大越清晰：120 4K / 112 1080P+ / 80 1080P / 64 720P / 32 480P / 16 360P，同档优先 `avc1`），视频轨交给 ADL 下载、音频地址随任务带给插件，下完由插件用 ffmpeg 带 Referer 拉音频、`-c copy` 合并成 mp4 并删掉中间文件。**未登录只拿得到 480P/360P，登录后才到 720P 以上**
+- ✅ **扩展里 `fetch` 设不了 `Referer` 的坑**：`Referer`/`Origin`/`Cookie` 都是 forbidden header，扩展只能靠 `declarativeNetRequest` 的 `modifyHeaders` 给 CDN 请求补 Referer（否则探活全 403，报「CDN 节点都连不上」）。见 `docs/DESIGN.md` §13.44.4
+- ✅ **B 站下载按钮插进播放器控制条**：在 `.bpx-player-control-bottom-right` 里、画中画按钮之前插一颗 36×22 的单色图标（与原生按钮同度量），不再浮在视频右上角；全屏 / SPA 换视频后会重新挂载
+- ✅ **视频/图片悬浮下载按钮**（IDM 式）：鼠标停到页面里的大图或 `<video>` 上浮出「↓ ADL」，点一下交给 ADL（接管开关关着时不出现；`blob:`/`data:` 与小图不吸附）
 - ✅ **「打开文件所在位置」不再闪 cmd 窗口**（`CREATE_NO_WINDOW`）
 - ✅ **任务行「⋯」菜单有 hover 底色**（原来 `frame(false)` 让鼠标位置看不出来）
 - ✅ **插件动作按扩展名过滤**（`UiAction.ext`）：转码那两个按钮只对音视频任务显示，`.exe` 任务的详情页不再摆一排点不动的按钮

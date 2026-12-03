@@ -351,6 +351,7 @@ fn handle_conn(
                                 user_agent: txt("user_agent"),
                                 referer: txt("referer"),
                                 cookies: txt("cookies"),
+                                audio: txt("audio"),
                             });
                         }
                         (200, json!({"ok": true, "pending": true}).to_string())

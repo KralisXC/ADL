@@ -34,6 +34,7 @@ pub(crate) fn save_tasks(gui: &Arc<Gui>) {
                     referer: t.referer.clone(),
                     headers: t.headers.clone(),
                     cookies: t.cookies.clone(),
+                    audio: t.audio.clone(),
                     status: t.status.clone(),
                     completed: t.completed,
                     total: t.total,
@@ -387,6 +388,13 @@ pub(crate) fn add_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
+    // B 站 dash：音视频是两条流，这条任务只下视频那一路，音频地址原样
+    // 存下来、下完交给媒体转换插件合并（用户 m36009）。
+    let audio = args
+        .get("audio")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
     let mut headers: Vec<(String, String)> = Vec::new();
     if let Some(obj) = args.get("headers").and_then(|x| x.as_object()) {
         for (k, v) in obj {
@@ -424,6 +432,7 @@ pub(crate) fn add_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
             referer,
             headers,
             cookies,
+            audio,
             added_unix: adl_app::history::now_unix(),
             done_unix: 0,
             handle: None,
@@ -658,6 +667,7 @@ pub(crate) fn restore_tasks(gui: &Arc<Gui>) -> usize {
                 referer: s.referer,
                 headers: s.headers,
                 cookies: s.cookies,
+                audio: s.audio,
                 added_unix: s.added_unix,
                 done_unix: s.done_unix,
                 handle: None,
@@ -757,8 +767,17 @@ fn spawn_auto_actions(
         // 两个都不是就**悄悄跳过**，连"要你授权"的弹窗都不弹 —— 弹窗出现在
         // 用户没看着屏幕的时候（下载刚完成）等于是在替他点「允许」。
         // 想让它自动转，就在插件页把「自动转换」打开（那边会先要一次授权）。
-        let trusted = a.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false);
-        if !trusted && !adl_plugin::hostapi::is_granted(plugin) {
+        //
+        // 🔴 判据用 `needs_trusted` 而不是自己再算一遍：这个字段是
+        // `ui.collect` 算好的 `!trusted && !granted`，动作条目里**没有**
+        // `trusted` 这个键（它在插件条目上）。早先这里读 `a["trusted"]`
+        // 恒为 false，导致信任模式下自动转码也被跳过 —— dash 合并没有跑，
+        // 落盘的 mp4 只有画面没有声音（用户 m36009 的 B 站视频）。
+        let needs_grant = a
+            .get("needs_trusted")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        if needs_grant && !adl_plugin::hostapi::is_granted(plugin) {
             continue;
         }
         let label = a
@@ -777,6 +796,16 @@ fn spawn_auto_actions(
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
+    // 这条任务可能带了"配套音频轨"（B 站 dash 音视频分离）。插件拿它
+    // 用 ffmpeg 拉下来、`-c copy` 合进同一个 mp4；没有就是空串。
+    let audio = {
+        let tasks = gui.tasks.lock().unwrap();
+        tasks
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.audio.clone())
+            .unwrap_or_default()
+    };
     let payload = json!({
         "taskId": id,
         "url": url,
@@ -788,6 +817,7 @@ fn spawn_auto_actions(
         "dir": dir,
         "status": "completed",
         "total": r.total,
+        "audio": audio,
     });
     let gui2 = gui.clone();
     for (plugin, action, label) in jobs {

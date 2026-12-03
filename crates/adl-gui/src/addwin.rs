@@ -60,6 +60,9 @@ pub struct AddWin {
     pub ua: String,
     pub referer: String,
     pub cookies: String,
+    /// 配套音频轨（B 站 dash 音视频分离时才有）。只读字段，不在窗口里
+    /// 让用户改 —— 它是扩展解析出来的，用户能改的只有文件名和目录。
+    pub audio: String,
     /// 高级选项手风琴展开没有。
     pub advanced: bool,
     /// 探测进度。
@@ -108,6 +111,7 @@ impl AddWin {
             ua: String::new(),
             referer: String::new(),
             cookies: String::new(),
+            audio: String::new(),
             advanced: false,
             probe: ProbeOut::default(),
             probing: false,
@@ -132,6 +136,7 @@ impl AddWin {
         w.ua = p.user_agent;
         w.referer = p.referer;
         w.cookies = p.cookies;
+        w.audio = p.audio;
         w
     }
 
@@ -714,5 +719,6 @@ pub fn to_args(w: &AddWin) -> Value {
         "user_agent": if blank(&w.ua) { Value::Null } else { json!(w.ua.trim()) },
         "referer": if blank(&w.referer) { Value::Null } else { json!(w.referer.trim()) },
         "cookies": if blank(&w.cookies) { Value::Null } else { json!(w.cookies.trim()) },
+        "audio": if blank(&w.audio) { Value::Null } else { json!(w.audio.trim()) },
     })
 }

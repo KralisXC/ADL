@@ -111,6 +111,19 @@ const HLS_INPUT_ARGS = [
   "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
 ];
 
+// 拉远程流时要带的请求头（`-headers` 一次收一整串，`\r\n` 分隔）。
+//
+// B 站的 CDN 不带 Referer 一律 403，不带 User-Agent 也可能被拦 ——
+// 实测四种组合里只有「Referer + UA」能拿到 206（用户 m36009 的 1080P+）。
+function httpInputArgs(url, referer) {
+  if (!/^https?:/i.test(String(url || ""))) return [];
+  const ua =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+  const h = "Referer: " + (referer || "https://www.bilibili.com/") + "\r\n" + "User-Agent: " + ua;
+  return ["-headers", h];
+}
+
 // 从 URL 里抠出文件名主干，用来给 m3u8 的输出起名。
 // `https://a/b/c/index.m3u8?token=1` → `index`
 function stemFromUrl(u) {
@@ -270,6 +283,98 @@ function convert(kind, input, outDir, shownName, ownPath) {
   return { ok: true, message: verb + "：" + out };
 }
 
+// B 站 dash 合并：这条任务只下了视频那一路，音频是单独一条 CDN 地址。
+//
+// 为什么让 ffmpeg 自己拉音频（而不是让 ADL 再下一条任务）：
+//   - 音频只有几 MB，走 ffmpeg 的 http 输入是一次性的，不用为它建一条
+//     任务、占一个连接名额、再落一个中间文件等我们删；
+//   - `-c copy` 不重编码，合并本身是秒级的，慢的只有那几 MB 的传输。
+// 中间产物（音频）落在输出目录里，合并成功后立刻删掉（用户 m36009 同意）。
+function mergeDash(videoPath, audioUrl, outDir, shownName, referer) {
+  const ff = ffmpegPath();
+  if (!ff) {
+    return {
+      ok: false,
+      message: "插件目录里找不到 ffmpeg。请把 ffmpeg 放到插件目录下的 bin/ 里。",
+    };
+  }
+  const s = splitPath(videoPath);
+  const dir = outDir || s.dir || ".";
+  const sep = dir.indexOf("\\") >= 0 ? "\\" : "/";
+  const base = dir + sep + (shownName ? splitPath(shownName).stem : s.stem);
+  // 视频那一路已经落盘了，输出名通常就等于它（zip 里的 mp4 只是没音轨）。
+  // 撞上就覆盖 —— 那份是本任务刚下的、没有音轨的残缺版，留着才是垃圾。
+  let out = base + ".mp4";
+  if (adl.fs.exists(out) && !samePath(out, videoPath)) {
+    out = base + "-" + Date.now() + ".mp4";
+  }
+
+  // 音频先落到临时文件（`-c copy` 需要能 seek 的输入）。
+  const tmpAudio = base + ".audio.m4a";
+  let audioArgs = ["-y"]
+    .concat(httpInputArgs(audioUrl, referer))
+    .concat(["-i", audioUrl, "-vn", "-c:a", "copy"]);
+  audioArgs.push(tmpAudio);
+  audioArgs = audioArgs.concat(["-loglevel", "error"]);
+  let res = adl.exec({ program: ff, args: audioArgs, timeoutMs: 600000 });
+  if (!res || !res.ok) {
+    return { ok: false, message: "ffmpeg 起不来：" + ((res && res.error) || "未知错误") };
+  }
+  if (res.code !== 0) {
+    adl.fs.remove(tmpAudio);
+    return { ok: false, message: "音轨下载失败：" + describeFailure(res, tmpAudio) };
+  }
+  if (!adl.fs.exists(tmpAudio)) {
+    adl.fs.remove(tmpAudio);
+    return { ok: false, message: "音轨下载后找不到临时文件。" };
+  }
+
+  // 两路合一：视频就是本地文件，音频是刚拉下来的 m4a。
+  //
+  // 🔴 不能直接让 ffmpeg 输出到 `out`：当 `out` 正好等于 `videoPath`
+  // （最常见的那种情况 —— 视频轨已经落成 `<名字>.mp4`）时，ffmpeg 会
+  // 拒绝 `Output ... same as Input #0 - exiting`，退出码 **-22**，
+  // 报 "Error opening output files: Invalid argument"。先写一个临时名，
+  // 成功后再改名盖过去。
+  const tmpOut = base + ".merged.mp4";
+  const mergeArgs = ["-y", "-i", videoPath, "-i", tmpAudio, "-c", "copy", "-movflags", "+faststart"];
+  mergeArgs.push(tmpOut);
+  const mergeAll = mergeArgs.concat(["-loglevel", "error"]);
+  const totalMs = probeDurationMs(videoPath, "video");
+  res = adl.exec({
+    program: ff,
+    args: mergeAll,
+    timeoutMs: 1800000,
+    progress: { title: "合并音轨：" + (shownName || s.stem), totalMs: totalMs },
+  });
+  // 无论成败都清掉中间的音频文件：失败时它也没用了，留着只是占地方。
+  adl.fs.remove(tmpAudio);
+  if (!res || !res.ok) {
+    adl.fs.remove(tmpOut);
+    return { ok: false, message: "ffmpeg 起不来：" + ((res && res.error) || "未知错误") };
+  }
+  if (res.code !== 0) {
+    adl.fs.remove(tmpOut);
+    return { ok: false, message: describeFailure(res, tmpOut) };
+  }
+  if (!adl.fs.exists(tmpOut)) {
+    return { ok: false, message: "ffmpeg 报成功，但没找到输出文件。" };
+  }
+  // 合并出来的就是最终成品。原来那份无声的 mp4 要被它盖掉；
+  // 万一因为重名走了时间戳分支（out != videoPath），就把残缺的那份删掉。
+  if (!samePath(out, videoPath)) {
+    if (!adl.fs.rename(tmpOut, out)) {
+      adl.fs.remove(tmpOut);
+      return { ok: false, message: "合并成功但改名失败：" + out };
+    }
+    adl.fs.remove(videoPath);
+  } else if (!adl.fs.rename(tmpOut, out)) {
+    adl.fs.remove(tmpOut);
+    return { ok: false, message: "合并成功但改名失败：" + out };
+  }
+  return { ok: true, message: "已合并音轨：" + out };
+}
+
 adl.onAction((c) => {
   const payload = c.payload || {};
   const action = c.action || "";
@@ -283,6 +388,19 @@ adl.onAction((c) => {
   // 说明用户把任务名起成了 `.mp4` —— 那份只是几行文本，可以直接覆盖，
   // 不必加时间戳造出第三个文件（用户 m34428）。
   const ownPath = payload.path || "";
+  // B 站 dash 的配套音频轨（扩展解析出来的，ADL 原样带到 payload 里）。
+  const audio = payload.audio || "";
+  const referer = payload.referer || "https://www.bilibili.com/";
+
+  // dash 音视频分离：视频已经下好了，把音频拉下来合进去（用户 m36009）。
+  // 这条必须放在最前面 —— 它有 `input`（本地视频），走通用分支只会
+  // "无损换个容器"，出来还是没声音。
+  if (audio && input && action === "to-mp4") {
+    if (!adl.fs.exists(input)) {
+      return { ok: false, message: "文件已经不在原来的位置了：" + input };
+    }
+    return mergeDash(input, audio, outDir, shownName, referer);
+  }
 
   // m3u8 走单独一条路：ADL 下到的只是一个几百字节的文本清单，
   // 真正的分片在服务器上。让 ffmpeg 拿着 URL 自己去拉，

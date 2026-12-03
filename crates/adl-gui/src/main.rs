@@ -76,6 +76,9 @@ pub(crate) struct Task {
     pub(crate) referer: Option<String>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) cookies: Option<String>,
+    /// 配套音频轨（B 站 dash 音视频分离时才有）：本任务只下视频，
+    /// 音频交给媒体转换插件拉取并合并进同一个 mp4。
+    pub(crate) audio: Option<String>,
     /// 入队时刻（unix 秒），排序用。
     pub(crate) added_unix: u64,
     /// 结束时刻（unix 秒）：下完或失败那一下写进来，0 = 还在跑。
@@ -138,6 +141,8 @@ pub(crate) struct Prefill {
     pub(crate) user_agent: String,
     pub(crate) referer: String,
     pub(crate) cookies: String,
+    /// 配套音频轨（B 站 dash 才有，其它站点为空串）。
+    pub(crate) audio: String,
 }
 
 #[derive(Clone)]
@@ -1375,6 +1380,16 @@ impl App {
             return;
         }
         let name = display_name(&t);
+        // 手动点的动作也要带音频轨：用户下完 B 站视频点「合并音轨」时，
+        // 插件需要这条地址（`spawn_auto_actions` 走的是同一个 payload 形状）。
+        let audio = {
+            let tasks = self.gui.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .find(|x| x.id == id)
+                .and_then(|x| x.audio.clone())
+                .unwrap_or_default()
+        };
         let payload = json!({
             "taskId": t.id,
             "url": t.url,
@@ -1383,6 +1398,7 @@ impl App {
             "dir": t.dir,
             "status": t.status,
             "total": t.total,
+            "audio": audio,
         });
         let hooks = self.gui.hooks.lock().unwrap().clone();
         let gui = self.gui.clone();
@@ -2182,6 +2198,9 @@ impl eframe::App for App {
                 }
                 if !p.cookies.trim().is_empty() {
                     old.cookies = p.cookies.clone();
+                }
+                if !p.audio.trim().is_empty() {
+                    old.audio = p.audio.clone();
                 }
                 // 重新探测一次：上次可能是失败态，现在服务器换了也说不定。
                 old.probed_url.clear();

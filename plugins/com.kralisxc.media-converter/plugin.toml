@@ -1,7 +1,7 @@
 id = "com.kralisxc.media-converter"
 name = "本地媒体转换"
 description = "下载完的视频/音频就地无损封装成 MP4 或抽出音轨，不重编码、不掉画质。"
-version = "1.1.0"
+version = "1.2.0"
 api_version = 1
 entry = "main.js"
 kind = "quickjs"
@@ -47,9 +47,11 @@ priority = 60
 id = "to-mp4"
 label = "无损转 MP4"
 place = "task"
-auto_ext = ["m3u8"]
+# `m4s` = B 站 dash 的视频分轨（音视频分离，单独一条流）。它下下来就是
+# 没有声音的 mp4，必须和音频轨合并才能播（用户 m36009）。
+auto_ext = ["m3u8", "m4s"]
 ext = [
-    "m3u8", "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v", "mpg", "mpeg",
+    "m3u8", "m4s", "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v", "mpg", "mpeg",
     "wmv", "3gp", "ogv",
     "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma",
 ]

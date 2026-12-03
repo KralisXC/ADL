@@ -41,7 +41,11 @@ globalThis.adl = {
     exists: (path) => { try { var r = JSON.parse(__adl_host("fs.exists", JSON.stringify({path: String(path)}))); return !!(r && r.ok && r.data && r.data.exists); } catch(e) { return false; } },
     read: (path) => { try { var r = JSON.parse(__adl_host("fs.read", JSON.stringify({path: String(path)}))); return (r && r.ok && r.data) ? r.data.content : null; } catch(e) { return null; } },
     write: (path, content) => { try { var r = JSON.parse(__adl_host("fs.write", JSON.stringify({path: String(path), content: String(content)}))); return !!(r && r.ok); } catch(e) { return false; } },
-    writeBytes: (path, base64) => { try { var r = JSON.parse(__adl_host("fs.writeBytes", JSON.stringify({path: String(path), base64: String(base64)}))); return !!(r && r.ok); } catch(e) { return false; } }
+    writeBytes: (path, base64) => { try { var r = JSON.parse(__adl_host("fs.writeBytes", JSON.stringify({path: String(path), base64: String(base64)}))); return !!(r && r.ok); } catch(e) { return false; } },
+    // 删文件（中间产物）。已经不存在也算成功 —— 目的是"别留垃圾"。
+    remove: (path) => { try { var r = JSON.parse(__adl_host("fs.remove", JSON.stringify({path: String(path)}))); return !!(r && r.ok); } catch(e) { return false; } },
+    // 改名/移动。ffmpeg 不允许输出与输入同名，只能先写临时名再改名。
+    rename: (from, to) => { try { var r = JSON.parse(__adl_host("fs.rename", JSON.stringify({from: String(from), to: String(to)}))); return !!(r && r.ok); } catch(e) { return false; } }
   },
   // 执行外部程序（需要 manifest 的 `exec = true` 且 trusted 模式）。
   // 返回 {ok, code, timedOut, stdout, stderr} —— 失败也返回 ok:false 而不是抛。
