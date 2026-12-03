@@ -949,39 +949,17 @@ impl App {
                                 .push(LineKind::Err, "用法：plugin run <插件> <命令>");
                             return;
                         };
-                        // 和插件页上的按钮走同一道闸：没放行就先弹确认框，
-                        // 允许后由 `show_grant_modal` 接着把这条命令跑完。
+                        // 和插件页上的按钮走同一道闸（`App::run_command`）：没放行
+                        // 就先弹确认框，允许后由 `show_grant_modal` 接着把这条命令
+                        // 跑完。这里只补一句终端自己的提示 —— 确认框在中间弹出来，
+                        // 不说明一句的话看着像命令没执行。
                         if self.needs_grant(p) {
-                            let ask = self.grant_prompt(
-                                p,
-                                crate::GrantThen::Command {
-                                    command: c.to_string(),
-                                },
-                            );
-                            self.grant_ask = Some(ask);
                             self.term.push(
                                 LineKind::Warn,
                                 "这个插件还没被允许，先在弹出的确认框里点「允许并继续」。",
                             );
-                            return;
                         }
-                        let hooks = self.gui.hooks.lock().unwrap().clone();
-                        match hooks.run_command(p, c) {
-                            Some(v) => {
-                                let msg = v
-                                    .get("message")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("命令已执行")
-                                    .to_string();
-                                self.term.push(LineKind::Out, msg);
-                            }
-                            None => self.term.push(
-                                // 警告而不是错误：命令没跑，但程序没坏，
-                                // 只是当前模式不允许 —— 一屏红字会像出事了。
-                                LineKind::Warn,
-                                "命令不可用：插件没声明这个命令，或者它需要的权限没被放行。",
-                            ),
-                        }
+                        self.run_command(p, c);
                     }
                     _ => self
                         .term

@@ -340,7 +340,7 @@ impl HostCtx {
                 self.ok_data(json!({ "dir": self.plugin_dir }))
             }
             "fs.remove" => {
-                // 删掉中间文件（B 站 dash 合并后要把分开的音轨临时文件清掉）。
+                // 删掉中间文件（分轨合并后要把分开的音轨临时文件清掉）。
                 // 只允许删 manifest 声明过 `fs_write` 的路径 —— 能写的地方才能删。
                 if !self.allowed() {
                     return self.deny(op, "safe 模式不允许删除文件");

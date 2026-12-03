@@ -75,10 +75,10 @@ pub async fn probe(client: &reqwest::Client, url: &str) -> Result<(Probe, ProbeM
 
 /// 带 Referer / 额外请求头的探测。
 ///
-/// 为什么需要它：有些站点（B 站的 CDN 就是）**不带 Referer 直接回 403**。
+/// 为什么需要它：有些站点（它们的 CDN 就是）**不带 Referer 直接回 403**。
 /// 探测是下载的第一步，探测被拒就等于整个任务在 0 字节处失败 ——
 /// 而 worker 明明带了 Referer（见 `engine.rs` 的 `do_run`），
-/// 用户看到的就是"下载失败：资源不存在（HTTP 403）"（用户 m35334 报的 B 站）。
+/// 用户看到的就是"下载失败：资源不存在（HTTP 403）"（用户 m35334 报的）。
 pub async fn probe_with(
     client: &reqwest::Client,
     url: &str,

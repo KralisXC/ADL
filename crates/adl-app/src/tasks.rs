@@ -39,7 +39,7 @@ pub struct SavedTask {
     /// 浏览器接管时带过来的 Cookie 串（拼成 `Cookie:` 头发出去）
     #[serde(default)]
     pub cookies: Option<String>,
-    /// 配套的音频轨地址（只有 B 站 dash 这种音视频分开的站点才有）。
+    /// 配套的音频轨地址（只有音视频分开的站点才有）。
     ///
     /// 这条任务只下视频那一路，音频由媒体转换插件用 ffmpeg 带同样的
     /// Referer 自己拉下来、`-c copy` 合进同一个 mp4 —— 不重编码，

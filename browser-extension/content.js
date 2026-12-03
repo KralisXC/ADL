@@ -15,7 +15,7 @@
 //      出了页面就取不到，交给 ADL 也下不了）。
 //
 // 两种形态（用户 m36047 / m36218）：
-//   · **B 站等自己画播放器控制条的站点** —— 按钮直接**插进播放器右下那排图标
+//   · **自己画播放器控制条的站点** —— 按钮直接**插进播放器右下那排图标
 //     里**（画中画 / 网页全屏 / 全屏 的左边），跟原生按钮一起出现、一起隐藏。
 //     用户原话：「放在视频中间的这两个按钮那边（多加一个图标）」。这样它
 //     既不会挡全屏，也不会在鼠标移动时闪。
@@ -81,7 +81,7 @@
     // 站点的白色图标，浮动形态是绿底白字），写死颜色就得改两处。
     btn.innerHTML =
       // 图形要在 viewBox 里画满：原来只占 60%（y=2.7~9.8），塞进 22px 高
-      // 的控制条后比 B 站自己的图标小一圈，和旁边的实心图标一比就露馅
+      // 的控制条后比它自己的图标小一圈，和旁边的实心图标一比就露馅
       // （用户 m37230）。这里箭头拉到 y=1.8~11、底托拉到 x=2.6~13.4，
       // 笔画配 1.6，视觉重量才跟原生图标接近。
       '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
@@ -142,13 +142,13 @@
       e.preventDefault();
       e.stopPropagation();
       if (state === "busy") return;
-      // B 站走另一条路：不把 blob: 交给 ADL，而是请 background 去问官方接口
+      // 这类站点走另一条路：不把 blob: 交给 ADL，而是请 background 去问官方接口
       // 要那个可以下的地址（background 有 host_permissions，能绕开 CORS；
       // 内容脚本直接 fetch api.bilibili.com 会被拦）。
-      const bv = biliBvid();
+      const bv = pageVideoId();
       if (bv) {
         setState("busy");
-        send({ type: "adl-bili", bvid: bv, referer: location.href }, settle);
+        send({ type: "adl-media", vid: bv, referer: location.href }, settle);
         return;
       }
       const url = mediaUrl(target);
@@ -160,16 +160,16 @@
     (document.body || document.documentElement).appendChild(host);
   }
 
-  // ── B 站：播放器是 MSE，`<video>` 上是 blob:，拿不到真地址 ──
+  // ── 视频页：播放器是 MSE，`<video>` 上是 blob:，拿不到真地址 ──
   //
-  // 用户 m35334：「b站的视频下载可以开始了」。B 站把音视频切成 dash 分片喂给
-  // MSE，`mediaUrl()` 对 blob: 一律返回 null，所以默认逻辑在 B 站上根本不显示
-  // 按钮。这里单独认一次 B 站视频页：只要地址里能抠出 BV 号，就让按钮照常出现，
+  // 用户 m35334：「视频下载可以开始了」。这类站点把音视频切成 dash 分片喂给
+  // MSE，`mediaUrl()` 对 blob: 一律返回 null，所以默认逻辑在它上面根本不显示
+  // 按钮。这里单独认一次这类视频页：只要地址里能抠出 BV 号，就让按钮照常出现，
   // 点下去交给 background 去问官方接口。
   //
-  // 注意判据只看 `location`，不看 DOM —— B 站改版很勤，播放器容器的
+  // 注意判据只看 `location`，不看 DOM —— 站点改版很勤，播放器容器的
   // class/id 一直在变，视频页 URL 的形状反而稳。
-  function biliBvid() {
+  function pageVideoId() {
     try {
       if (!/(^|\.)bilibili\.com$/i.test(location.hostname)) return null;
       const m = location.pathname.match(/\/video\/(BV[0-9A-Za-z]+)/);
@@ -271,9 +271,9 @@
     return r.width >= MIN_SIDE && r.height >= MIN_SIDE;
   }
 
-  // ── 形态一：插进站点播放器控制条（B 站） ──
+  // ── 形态一：插进站点播放器控制条 ──
   //
-  // 结构（实测 2026-12，B 站 bpx 播放器）：
+  // 结构（实测 2026-12，它的 bpx 播放器）：
   //   .bpx-player-control-bottom        （flex，3 个子块）
   //     .bpx-player-control-bottom-left  上一集 / 播放 / 时间
   //     .bpx-player-control-bottom-center（空的，375px）
@@ -282,11 +282,11 @@
   // 插在 `.bpx-player-ctrl-pip` **前面**：永远待在"画中画 / 网页全屏 / 全屏"
   // 左边，用户说的"不要放在右下挡住全屏"就满足了，而且它和原生按钮同高同排。
   //
-  // 🔴 全屏 / 换分 P / 换画质时 B 站会整块重建控制条，插进去的节点会被丢掉。
+  // 🔴 全屏 / 换分 P / 换画质时它会整块重建控制条，插进去的节点会被丢掉。
   // 所以不能缓存节点就完事：每次鼠标划过播放器都补一次（`attachBar` 很便宜，
   // 已经在里面就直接返回），另外监听 `fullscreenchange` 与 DOM 变动兜底。
   function barRoot() {
-    if (!biliBvid()) return null;
+    if (!pageVideoId()) return null;
     return (
       document.querySelector(".bpx-player-control-bottom-right") ||
       document.querySelector(".bpx-player-control-bottom") ||
@@ -364,7 +364,7 @@
     btn.style.cursor = state === "idle" ? "pointer" : "default";
   }
 
-  /** 离开 B 站视频页 / 关掉接管时，把按钮从控制条里摘回浮动形态。 */
+  /** 离开视频页 / 关掉接管时，把按钮从控制条里摘回浮动形态。 */
   function detachBar() {
     if (!inBar) return;
     inBar = false;
@@ -436,7 +436,7 @@
     }
   }
 
-  /** 接管关掉：把按钮彻底撤掉（B 站那颗也在内）。 */
+  /** 接管关掉：把按钮彻底撤掉（控制条里那颗也在内）。 */
   function teardown() {
     clearTimeout(resetTimer);
     clearTimeout(barTimer);
@@ -466,9 +466,9 @@
       if (target && !inBar) hide();
       return;
     }
-    // B 站视频页：按钮常驻在控制条里，鼠标划过播放器时补插一次即可
+    // 视频页：按钮常驻在控制条里，鼠标划过播放器时补插一次即可
     // （全屏 / 换分 P 会把控制条整块重建，节点会丢）。
-    if (el.tagName === "VIDEO" && biliBvid()) {
+    if (el.tagName === "VIDEO" && pageVideoId()) {
       target = el;
       ensureButton();
       if (attachBar()) return;
@@ -481,16 +481,16 @@
       }
     }
     if (el === target && inBar) return;
-    // B 站的 <video> 是 MSE 播放器（blob:），`mediaUrl` 必然返回 null，
-    // 但这条视频页确实能下 —— 对"B 站视频页里的 video"放宽一档。
-    const isBiliVideo = el.tagName === "VIDEO" && Boolean(biliBvid());
-    if (!bigEnough(el) || (!isBiliVideo && !mediaUrl(el))) {
+    // 这个站点的 <video> 是 MSE 播放器（blob:），`mediaUrl` 必然返回 null，
+    // 但这条视频页确实能下 —— 对"视频页里的 video"放宽一档。
+    const isPageVideo = el.tagName === "VIDEO" && Boolean(pageVideoId());
+    if (!bigEnough(el) || (!isPageVideo && !mediaUrl(el))) {
       if (target && !inBar) hide();
       return;
     }
     target = el;
     ensureButton();
-    if (isBiliVideo && attachBar()) return;
+    if (isPageVideo && attachBar()) return;
     detachBar();
     place(el);
     lastReposition = Date.now();
@@ -522,17 +522,17 @@
     hide();
   }, true);
 
-  // 进 / 出全屏时 B 站会重建控制条，补一次。
+  // 进 / 出全屏时它会重建控制条，补一次。
   document.addEventListener("fullscreenchange", () => {
     if (!enabled) return;
-    if (biliBvid()) setTimeout(() => attachBar(), 60);
+    if (pageVideoId()) setTimeout(() => attachBar(), 60);
     else detachBar();
   });
-  // 站内路由（B 站是单页应用）从一个视频点到另一个视频不会重新加载页面。
+  // 站内路由（它是单页应用）从一个视频点到另一个视频不会重新加载页面。
   window.addEventListener("popstate", () => {
     if (!enabled) return;
     detachBar();
-    if (biliBvid()) setTimeout(() => attachBar(), 300);
+    if (pageVideoId()) setTimeout(() => attachBar(), 300);
   });
 
   // background 切开关时通知一声，不用每次鼠标移动都去问。

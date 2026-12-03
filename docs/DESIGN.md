@@ -5037,7 +5037,61 @@ if needs_grant && !adl_plugin::hostapi::is_granted(plugin) {
 | 本地 HLS 下载完成（safe 模式、未放行） | 主窗弹「允许「本地媒体转换」运行吗？」+ 风险说明 + 允许并继续/取消 |
 | 点「允许并继续」 | 输出 `grant-test.mp4` 141,104 B，`ffprobe` h264 6.000s + aac 6.037s |
 
-### 13.48 待续
+### 13.48 守卫常开、站名泛化、清掉三处死代码（2026-12-04）
+
+用户 m39073：「真转换时弹吧，然后就是你看着修bug吧，还有就是可以不用指定b站，不然目的太明显了。还有媒体守卫的话我觉得固定常开吧？」
+
+#### 13.48.1 守卫改 `fixed: true`
+
+`crates/adl-builtin/src/plugins.rs` 里 `com.adl.media-guard` 的 `fixed` 从 `false` 改 `true`。
+理由（写在源码注释里）：它只是把「下载成功」和「能看」之间的落差说出来，关掉它唯一的
+后果是用户对着一个打不开的文件猜半天 —— 没有让人想关的理由。
+
+测试跟着改：`media_guard_is_toggleable_and_on_by_default` → **`media_guard_is_fixed_and_on_by_default`**，
+断言 `g.fixed`。另外新增 `only_notify_on_complete_is_toggleable`，遍历 CATALOG 断言
+「`!info.fixed` 等价于 `id == "com.adl.notify-on-complete"`」—— 把"哪些能关"钉进测试，
+免得以后又悄悄多一个可关的。
+
+#### 13.48.2 站名泛化
+
+用户的意思是**别让人一眼看出这软件专为某一家做的**。做法分两层：
+
+- **标识符**（`browser-extension/{background,content}.js`）：`biliResolve→resolveMedia`、
+  `biliReachable→probeTrack`、`biliApi→siteApi`、`biliBvid→pageVideoId`、`BILI_REFERER→SITE_REFERER`、
+  `pickDash→pickTrack`、消息类型 `adl-bili→adl-media`、字段 `bvid→vid`、占位 key 前缀
+  `bili:` → `page:`。
+- **注释与界面文案**：统一说「音视频分离的站点」「分轨视频」「视频页」「这个站点的 CDN」。
+
+🔴 **必须保留的**：`SITE_REFERER = "https://www.bilibili.com/"`、`api.bilibili.com`、
+DNR 的 `requestDomains: ["bilivideo.com","bilivideo.cn","mountaintoys.cn"]`、
+`content.js` 里的 `/(^|\.)bilibili\.com$/i` 与 `/video/(BV[0-9A-Za-z]+)/`。
+这些不是"点名"，是实现本身 —— 换掉就不工作了。泛化的是**措辞**，不是能力。
+
+🔴 改含中文的 `.js` 一律用 Node 脚本逐字面量替换。这一轮第一次用 PowerShell 顺手做了
+`s.replace(/ {2,}/g, " ")`，把整份 JS 的缩进吃掉了，只能 `git checkout --` 回滚重来。
+
+#### 13.48.3 三处死代码
+
+都是 `cargo build` 的 warning 指出来的，删掉不动行为：
+
+| 位置 | 处理 |
+|---|---|
+| `crates/adl-gui/src/static_server.rs`（171 行） | **整个删除**。M5 时给 Vue 用的静态服务器，`main.rs` 从来没 `mod` 它，不参与编译。README 里那段"已被原生界面取代"的历史说明保留。 |
+| `crates/adl-gui/src/main.rs` 的 `fn run_command` | 删掉。终端那条路（`crates/adl-gui/src/terminal.rs` 的 `plugin run`）改成直接调 `self.run_command(p, c)`，闸门（`needs_grant` → 确认框 → `GrantThen::Command`）就只有一份了。 |
+| `crates/adl-gui/src/hooks_all.rs` 的 `has_ui`/`is_empty`/`len`/`converter_installed` | 删掉前四个。`converter_installed` 从 m38685 起和 `converter_present` 恒等（守卫只看装没装），留着只会让人以为两者有区别。 |
+
+`build_hooks` 里那两个恒等的局部变量也顺手合成一个。
+
+#### 13.48.4 复用教训
+
+- **"固定常开"和"默认开"是两种语义**：`enabled_by_default: true` 只是初始值，用户仍能关；
+  `fixed: true` 才是界面上连开关都不画。写测试要断言 `fixed`，不能只断言 `enabled_by_default`。
+- **泛化站名要先分清楚"措辞"和"实现"**：域名、请求头、正则属实现，删了功能就坏；
+  注释、提示语、变量名属措辞，改了只是更中性。一刀切替换会连带把功能改死。
+- **死代码是 warning 报出来的，不是猜出来的**：`cargo build` 的 `never used` 列表就是清单，
+  一条一条消，别顺手重构。
+
+### 13.49 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。

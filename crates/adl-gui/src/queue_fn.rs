@@ -388,7 +388,7 @@ pub(crate) fn add_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
-    // B 站 dash：音视频是两条流，这条任务只下视频那一路，音频地址原样
+    // dash 分轨：音视频是两条流，这条任务只下视频那一路，音频地址原样
     // 存下来、下完交给媒体转换插件合并（用户 m36009）。
     let audio = args
         .get("audio")
@@ -764,7 +764,7 @@ fn spawn_auto_actions(
         }
         // 🔴 自动执行只在两种情况直接放行（用户 m32176 第 3 条）：
         //   ① 整机信任模式；② 用户这次开机后对这个插件点过「允许」。
-        // 两个都不是就**问一句**（用户 m38685：装了转换插件、下完 B 站视频，
+        // 两个都不是就**问一句**（用户 m38685：装了转换插件、下完分轨视频，
         // 应该弹一次确认框问要不要让它跑，而不是什么都不发生）。
         //
         // 早先这里是静默 `continue` —— 理由是"弹窗出现在用户没看屏幕的时候
@@ -775,7 +775,7 @@ fn spawn_auto_actions(
         // `ui.collect` 算好的 `!trusted && !granted`，动作条目里**没有**
         // `trusted` 这个键（它在插件条目上）。早先这里读 `a["trusted"]`
         // 恒为 false，导致信任模式下自动转码也被跳过 —— dash 合并没有跑，
-        // 落盘的 mp4 只有画面没有声音（用户 m36009 的 B 站视频）。
+        // 落盘的 mp4 只有画面没有声音（用户 m36009 的分轨视频）。
         let needs_grant = a
             .get("needs_trusted")
             .and_then(|x| x.as_bool())
@@ -835,7 +835,7 @@ fn spawn_auto_actions(
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    // 这条任务可能带了"配套音频轨"（B 站 dash 音视频分离）。插件拿它
+    // 这条任务可能带了"配套音频轨"（音视频分离）。插件拿它
     // 用 ffmpeg 拉下来、`-c copy` 合进同一个 mp4；没有就是空串。
     let audio = {
         let tasks = gui.tasks.lock().unwrap();

@@ -72,9 +72,11 @@ pub const CATALOG: &[BuiltinInfo] = &[
     BuiltinInfo {
         id: "com.adl.media-guard",
         name: "媒体文件守卫",
-        description: "下到需要合并/转码的文件（m3u8、B 站分轨）却没有转换插件时，主动说清楚差哪一步",
+        description: "下到需要合并/转码的文件（m3u8、分轨视频）却没有转换插件时，主动说清楚差哪一步",
         version: "0.1.0",
-        fixed: false,
+        // 常开（用户 m39073）：它只是把「下载成功」和「能看」之间的落差说出来，
+        // 关掉它唯一的后果是用户对着一个打不开的文件猜半天，没有让人想关的理由。
+        fixed: true,
         enabled_by_default: true,
         hooks: &["onComplete"],
     },
@@ -111,20 +113,36 @@ mod tests {
         assert!(!notify.enabled_by_default);
     }
 
-    /// 媒体守卫必须是"可关、默认开"。
+    /// 媒体守卫固定常开。
     ///
-    /// 它只是提醒，不该像 auto-concurrency 那样钉死；但默认得开着 ——
-    /// 用户装上转换插件之前，正是这位在后面兜着说"这一步还没人做"
-    /// （用户 m37250：别让软件臃肿，但也别让用户对着一个没声音的
-    /// mp4 猜半天）。
+    /// 一开始做成了可关（"它只是提醒，不该钉死"），用户 m39073 直接否了：
+    /// 关掉它唯一的后果是拿到一个打不开的文件还找不到原因。它只有一句
+    /// 话要说，没有让人想关的理由，所以并进 fixed 那一组。
     #[test]
-    fn media_guard_is_toggleable_and_on_by_default() {
+    fn media_guard_is_fixed_and_on_by_default() {
         let g = CATALOG
             .iter()
             .find(|i| i.id == "com.adl.media-guard")
             .expect("媒体守卫必须在目录里");
-        assert!(!g.fixed, "媒体守卫应该允许用户关掉");
+        assert!(g.fixed, "媒体守卫固定常开，不给用户关");
         assert!(g.enabled_by_default);
         assert_eq!(g.hooks, &["onComplete"]);
+    }
+
+    /// 除了「完成通知」，其余内置插件都应该固定不可关。
+    ///
+    /// 这条把"哪些能关"钉在测试里：以后新增内置插件时，如果是能关的，
+    /// 就必须显式改这里，而不是顺手写个 `fixed: false` 混进去。
+    #[test]
+    fn only_notify_on_complete_is_toggleable() {
+        for info in CATALOG {
+            let toggleable = !info.fixed;
+            assert_eq!(
+                toggleable,
+                info.id == "com.adl.notify-on-complete",
+                "{} 的可关闭性不符合预期",
+                info.id
+            );
+        }
     }
 }

@@ -76,7 +76,7 @@ pub(crate) struct Task {
     pub(crate) referer: Option<String>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) cookies: Option<String>,
-    /// 配套音频轨（B 站 dash 音视频分离时才有）：本任务只下视频，
+    /// 配套音频轨（音视频分离时才有）：本任务只下视频，
     /// 音频交给媒体转换插件拉取并合并进同一个 mp4。
     pub(crate) audio: Option<String>,
     /// 入队时刻（unix 秒），排序用。
@@ -120,7 +120,7 @@ pub(crate) struct Gui {
     /// 自动动作（下载完成后插件自己跑的那种）等着用户放行的请求。
     ///
     /// 早先这种情况是**静默跳过**（怕在用户没看屏幕的时候替他点「允许」）。
-    /// 但用户 m38685 说得很清楚：装了转换插件、下完 B 站视频，应该**弹一次
+    /// 但用户 m38685 说得很清楚：装了转换插件、下完分轨视频，应该**弹一次
     /// 确认框问要不要让它跑**，而不是什么都不发生、文件静静地没有声音。
     /// 跳过和"问一句"的区别只是多一次点击，代价远小于"以为转好了"。
     pub(crate) pending_grant: Mutex<Vec<GrantReq>>,
@@ -148,9 +148,9 @@ pub(crate) struct Prefill {
     pub(crate) user_agent: String,
     pub(crate) referer: String,
     pub(crate) cookies: String,
-    /// 配套音频轨（B 站 dash 才有，其它站点为空串）。
+    /// 配套音频轨（音视频分离时才有，其它站点为空串）。
     pub(crate) audio: String,
-    /// 同一个下载请求的稳定标识（B 站是 `bili:<bvid>`，其它站点为空串）。
+    /// 同一个下载请求的稳定标识（该类站点是 `page:<vid>`，其它站点为空串）。
     ///
     /// 有了它才能"先弹窗、后解析"：扩展先发一包 `defer` 占位请求让窗口
     /// 立刻出来，解析完再发一包同 key 的把真地址填回**同一个**窗口
@@ -270,7 +270,7 @@ struct App {
     add_seq: u64,
     /// 被用户关掉的那些「先弹窗、后解析」请求的 key → 关掉的时刻。
     ///
-    /// B 站那套解析要十秒上下，用户早把窗关掉了它才回来填地址。要是这里不
+    /// 这类站点的解析要十秒上下，用户早把窗关掉了它才回来填地址。要是这里不
     /// 留个记号，那包迟到的东西就找不到窗、于是**又开一个新窗** —— 点下载、
     /// 取消、再点、再取消，屏幕上会攒出一串没人要的窗，一个窗一个真 OS
     /// viewport，越点越慢直到卡死（用户 m38338）。
@@ -630,7 +630,7 @@ const TOP_HOLD: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// 关掉的「先弹窗、后解析」请求，记号留多久。
 ///
-/// 留着的唯一目的是挡住那包**迟到的地址**：B 站解析十秒上下，用户关窗之后
+/// 留着的唯一目的是挡住那包**迟到的地址**：解析要十秒上下，用户关窗之后
 /// 它照样会回来。两分钟足够覆盖最慢的一轮取流，又不至于把用户的"我确实
 /// 又点了一次同一个视频"永远挡在门外（同一个 key 再来占位包会清掉记号）。
 const CANCEL_TTL: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1430,7 +1430,7 @@ impl App {
             return;
         }
         let name = display_name(&t);
-        // 手动点的动作也要带音频轨：用户下完 B 站视频点「合并音轨」时，
+        // 手动点的动作也要带音频轨：用户下完分轨视频点「合并音轨」时，
         // 插件需要这条地址（`spawn_auto_actions` 走的是同一个 payload 形状）。
         let audio = {
             let tasks = self.gui.tasks.lock().unwrap();
@@ -2289,7 +2289,7 @@ impl eframe::App for App {
             // 覆盖上去（这些字段比上次的更新，例如换了账号就是新 Cookie）。
             //
             // 先按 `key` 找，再按地址找。`key` 是给「先弹窗、后解析」用的：
-            // B 站第一包进来时地址还是空的（正在问接口和 CDN），这一包只
+            // 第一包进来时地址还是空的（正在问接口和 CDN），这一包只
             // 负责把窗摆出来；第二包带着同样的 key 和真地址，必须落到**同
             // 一个**窗里，而不是再开一个（用户 m38046）。
             let dup = if !p.key.trim().is_empty() {

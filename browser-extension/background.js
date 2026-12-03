@@ -351,7 +351,7 @@ async function deliver(url, extra = {}) {
   if (extra.referer) payload.referer = extra.referer;
   if (extra.out) payload.out = extra.out;
   if (extra.headers) payload.headers = extra.headers;
-  // B 站 dash：视频和音频是两条独立的流，ADL 只下一个 URL，
+  // 音视频分离的站点：视频和音频是两条独立的流，ADL 只下一个 URL，
   // 所以把音频那条一起带过去，下完由媒体转换插件用 ffmpeg 合成
   // （`-c copy`，不重编码）。其它站点不会有这个字段。
   if (extra.audio) payload.audio = extra.audio;
@@ -369,8 +369,8 @@ async function deliver(url, extra = {}) {
  * 让 service worker 在长任务期间别被回收。
  *
  * 🔴 MV3 的 SW 空闲 30 秒就会被 Edge 杀掉。`sendResponse()` 一返回，那条消息
- * 就不再算"活跃"，而 B 站的解析要问十来轮接口和 CDN 节点（实测能到 20 秒
- * 以上）—— 一旦被杀，`biliResolve()` 的 promise 连同后面那句
+ * 就不再算"活跃"，而这个站点的解析要问十来轮接口和 CDN 节点（实测能到 20 秒
+ * 以上）—— 一旦被杀，`resolveMedia()` 的 promise 连同后面那句
  * `fillPlaceholder()` 一起消失，占位窗就永远停在"正在解析视频地址"。
  * 调一个极轻的扩展 API 就能把空闲计时器按回去。
  *
@@ -405,7 +405,7 @@ function keepAlive(ms = 20000) {
  * 先把「新建下载」窗摆出来，地址随后补进去（用户 m38046：「为啥点下载视频
  * 按钮要等这么久才能弹窗出来呢？不能先弹窗再等下载吗？」）。
  *
- * 慢的从来不是投递，是**解析**：B 站要先问 `playurl`、再挨个试 CDN 节点，
+ * 慢的从来不是投递，是**解析**：这个站点要先问播放接口、再挨个试 CDN 节点，
  * 实测常要 6~10 轮才凑齐能用的视频轨和音频轨，好几秒钟里屏幕上什么都不动，
  * 用户以为点丢了就又点几下。所以先把空窗（`defer`）交出去，解析完再用同
  * 一个 `key` 把真地址填回去 —— 桌面端按 key 认窗，不会开出第二个。
@@ -448,13 +448,13 @@ async function fillPlaceholder(key, fields = {}) {
   return api("/add", { method: "POST", body: payload });
 }
 
-// ── B 站视频（用户 m35334：「b站的视频下载可以开始了」）──
+// ── 视频页下载（用户 m35334：「视频下载可以开始了」）──
 //
-// B 站播放器是 MSE：`<video>` 上是 `blob:`，内容脚本拿不到真地址。所以这里
+// 这类站点的播放器是 MSE：`<video>` 上是 `blob:`，内容脚本拿不到真地址。所以这里
 // 走官方接口自己问一个**能直接下载的单文件地址**：
 //
 //   1. `/x/web-interface/view?bvid=…` 拿 `cid`（一个 BV 号可能有多 P）
-//   2. `/x/player/playurl?…&fnval=1` 拿 `durl[0]` —— `fnval=1` 时 B 站给的是
+//   2. `/x/player/playurl?…&fnval=1` 拿 `durl[0]` —— `fnval=1` 时给的是
 //      已经合好的整段 mp4（`fnval=4048` 那种 dash 是分轨的，得我们自己合并，
 //      ADL 只会下一个 URL，合不了）。
 //
@@ -468,7 +468,7 @@ async function fillPlaceholder(key, fields = {}) {
 // 🔴 那个 CDN 必须带 `Referer: https://www.bilibili.com/`，实测不带直接 403。
 // 浏览器 fetch 改不了 Referer（forbidden header），但 ADL 是 reqwest 发的，
 // 我们把 referer 塞进 payload 由它加上去 —— 这也是必须走 ADL 的原因之一。
-const BILI_REFERER = "https://www.bilibili.com/";
+const SITE_REFERER = "https://www.bilibili.com/";
 
 /** 文件名里去掉 Windows 不认的字符，顺带压掉首尾空白。 */
 function safeName(s, fallback) {
@@ -480,8 +480,8 @@ function safeName(s, fallback) {
   return t || fallback;
 }
 
-/** 调 B 站接口（带登录 Cookie，登着才能拿到高码率）。 */
-async function biliApi(path) {
+/** 调站点接口（带登录 Cookie，登着才能拿到高码率）。 */
+async function siteApi(path) {
   const r = await fetch(`https://api.bilibili.com${path}`, {
     credentials: "include",
     headers: { Accept: "application/json" },
@@ -495,15 +495,15 @@ async function biliApi(path) {
 /**
  * 这条 CDN 地址现在能不能用（带 Referer 试 2 字节），返回 HTTP 状态码，0 = 连不上。
  *
- * 🔴 **不能只判"通不通"，要看状态码**：B 站一部分节点会忽略 `Range` 直接回
+ * 🔴 **不能只判"通不通"，要看状态码**：这个站点的一部分节点会忽略 `Range` 直接回
  * 200（整包）。ADL 的分片下载硬要求 206，拿到 200 会直接报「服务器忽略了
  * Range 请求」把整个任务判失败（实测：`cn-gddg-ct-01-12.bilivideo.com` 就
  * 是这样）。所以视频轨必须 206；音频轨由 ffmpeg 整段拉，200 也能用。
  */
-async function biliReachable(url) {
+async function probeTrack(url) {
   try {
     const r = await fetch(url, {
-      headers: { Referer: BILI_REFERER, Range: "bytes=0-1" },
+      headers: { Referer: SITE_REFERER, Range: "bytes=0-1" },
       cache: "no-store",
     });
     return r.status;
@@ -513,10 +513,10 @@ async function biliReachable(url) {
 }
 
 /**
- * 给 B 站 CDN 的请求补上 Referer。
+ * 给站点 CDN 的请求补上 Referer。
  *
  * 🔴 `fetch(url, {headers:{Referer}})` 里的 Referer 是**禁止头**，浏览器会
- * 悄悄丢掉、只发扩展自己的来源，B 站 CDN 一律回 403 —— 表现就是
+ * 悄悄丢掉、只发扩展自己的来源，站点 CDN 一律回 403 —— 表现就是
  * 「CDN 节点都连不上（已试 10 个）」（用户 m36974 撞上的正是这个）。
  * 扩展要改 Referer 只有 `declarativeNetRequest` 一条路（`referrer` 选项同理
  * 会被换成扩展来源，且它要求与请求 URL 同源）。
@@ -544,7 +544,7 @@ async function ensureRefererRule() {
           action: {
             type: "modifyHeaders",
             requestHeaders: [
-              { header: "referer", operation: "set", value: BILI_REFERER },
+              { header: "referer", operation: "set", value: SITE_REFERER },
               { header: "origin", operation: "set", value: "https://www.bilibili.com" },
             ],
           },
@@ -564,7 +564,7 @@ async function ensureRefererRule() {
 /**
  * 从 dash 数组里挑最好的一条。
  *
- * B 站把 `dash.video` / `dash.audio` 摊成一个**扁平数组**，同一画质会有
+ * 这个站点把 `dash.video` / `dash.audio` 摊成一个**扁平数组**，同一画质会有
  * 2~3 份不同编码（`avc1.*` / `hev1.*` / `av01.*`）。挑法：
  *
  *   1. `id` 降序 —— 这个数字就是画质序号，越大越清晰
@@ -577,7 +577,7 @@ async function ensureRefererRule() {
  * 用户 m36047 的「能拿到最高就拿最高，拿不到就降级」就是靠这个自然达成的，
  * 不需要我们猜。
  */
-function pickDash(list) {
+function pickTrack(list) {
   if (!Array.isArray(list) || list.length === 0) return null;
   const rank = (c) => {
     const s = String(c || "").toLowerCase();
@@ -607,11 +607,11 @@ function pickDash(list) {
 }
 
 /** BV 号 → { url, audio, out, size, quality }。拿不到就抛错，由调用方报告。 */
-async function biliResolveOnce(bvid) {
-  // 先把改 Referer 的规则挂上：下面 `biliReachable()` 是 cors 模式的 fetch，
-  // 没有这条规则 B 站 CDN 见不到 Referer，一律 403。
+async function resolveMediaOnce(bvid) {
+  // 先把改 Referer 的规则挂上：下面 `probeTrack()` 是 cors 模式的 fetch，
+  // 没有这条规则站点 CDN 见不到 Referer，一律 403。
   await ensureRefererRule();
-  const view = await biliApi(`/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
+  const view = await siteApi(`/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
   const pages = Array.isArray(view.pages) ? view.pages : [];
   const cid = (pages[0] && pages[0].cid) || view.cid;
   if (!cid) throw new Error("这期视频没有可下载的播放流");
@@ -619,12 +619,12 @@ async function biliResolveOnce(bvid) {
   const title = safeName(`${view.title}${part}`, bvid);
 
   // 🔴 为什么不再用 `fnval=1`（单文件 mp4）：
-  // 那条路 B 站只给到 **720P**（未登录 480P），而且音视频已经压在一起、
+  // 那条路这个站点只给到 **720P**（未登录 480P），而且音视频已经压在一起、
   // 想换画质只能重下整条。用户 m36009 要 1080P，只能走 `fnval=4048` 的
   // dash：视频、音频是两条独立流，ADL 下视频、媒体转换插件用 ffmpeg
   // 把音频接上去（`-c copy`，不重编码，几秒钟的事）。
   //
-  // 🔴 B 站的 CDN 是一组会轮换的子域，**其中一部分根本连不上**
+  // 🔴 这个站点的 CDN 是一组会轮换的子域，**其中一部分根本连不上**
   // （用户 m35514 那边实测：`b-baaa*.edge.mountaintoys.cn:4483` 有的直接
   // fetch failed，`cn-gddg-ct-01-10.bilivideo.com` 回 503，而
   // `cn-gddg-ct-01-12` / `svx61w.edge...` 回 206）。
@@ -641,7 +641,7 @@ async function biliResolveOnce(bvid) {
   let bestA = null;
   for (let i = 0; i < 10; i++) {
     if (bestV && bestA) break;
-    const play = await biliApi(
+    const play = await siteApi(
       `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
         `&qn=127&fnval=4048&fourk=1&platform=pc`
     );
@@ -651,14 +651,14 @@ async function biliResolveOnce(bvid) {
       throw new Error("这条视频没有给出可下载的分轨地址（可能需要大会员或受地区限制）");
     }
     if (!bestV) {
-      const v = pickDash(dash.video);
+      const v = pickTrack(dash.video);
       // 视频轨必须 206（ADL 分片下载要 Range），200 的节点要到也用不了。
-      if (v && (await biliReachable(v.url)) === 206) bestV = v;
+      if (v && (await probeTrack(v.url)) === 206) bestV = v;
     }
     if (!bestA) {
-      const a = pickDash(dash.audio);
+      const a = pickTrack(dash.audio);
       // 音频轨交给 ffmpeg 整段拉，200 也行。
-      if (a && (await biliReachable(a.url)) > 0) bestA = a;
+      if (a && (await probeTrack(a.url)) > 0) bestA = a;
     }
     if (bestV && bestA) break;
     lastErr = `CDN 节点都连不上（已试 ${i + 1} 个）`;
@@ -666,7 +666,7 @@ async function biliResolveOnce(bvid) {
   if (!bestV) throw new Error(lastErr || "拿不到能用的视频地址");
   const q = `${bestV.width}x${bestV.height}`;
   console.log(
-    `[ADL] B 站取流：${q} ${bestV.codecs} id=${bestV.id}` +
+    `[ADL] 取流：${q} ${bestV.codecs} id=${bestV.id}` +
       (bestA ? ` + 音频 id=${bestA.id}` : "（无音频轨）")
   );
   return {
@@ -687,16 +687,16 @@ async function biliResolveOnce(bvid) {
  * 的就是越点越慢（用户 m38338）。这里把同一 bvid 的并发请求并到同一个
  * promise 上：第二、三次点击直接等第一趟的结果。
  */
-const biliInflight = new Map();
-function biliResolve(bvid) {
+const mediaInflight = new Map();
+function resolveMedia(bvid) {
   const key = String(bvid || "");
-  const running = biliInflight.get(key);
+  const running = mediaInflight.get(key);
   if (running) return running;
-  const p = biliResolveOnce(bvid).finally(() => {
+  const p = resolveMediaOnce(bvid).finally(() => {
     // 只清自己那一格：晚到的 finally 不能把后来者的 promise 抹掉。
-    if (biliInflight.get(key) === p) biliInflight.delete(key);
+    if (mediaInflight.get(key) === p) mediaInflight.delete(key);
   });
-  biliInflight.set(key, p);
+  mediaInflight.set(key, p);
   return p;
 }
 
@@ -1012,12 +1012,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok });
       return;
     }
-    // 内容脚本在 B 站视频页点了「↓ ADL」。
+    // 内容脚本在视频页点了「↓ ADL」。
     //
-    // 内容脚本只能看到 `blob:`，真地址得这边去问官方接口（见 biliResolve 上面
+    // 内容脚本只能看到 `blob:`，真地址得这边去问官方接口（见 resolveMedia 上面
     // 那段注释：接口没有 CORS 头，只有 SW 能调；CDN 又必须带 Referer，浏览器
     // fetch 改不了，所以 Referer 塞给 ADL 由它加上去）。
-    if (msg.type === "adl-bili") {
+    if (msg.type === "adl-media") {
       // 先把空窗摆出来，再去解析（用户 m38046：「不能先弹窗再等下载吗？」、
       // m38118：「把全部都改成先弹窗、后解析」）。
       //
@@ -1027,33 +1027,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       // 是一次本机 `/add`（几十毫秒），而解析要问十来轮接口和 CDN 节点。把
       // 回话放在占位之后，按钮的「已提交」和窗口出现几乎同时；放在解析之后
       // 就退回到用户抱怨的那个"点了半天没动静"。
-      const key = `bili:${msg.bvid}`;
-      const held = await openPlaceholder(key, { referer: BILI_REFERER });
+      const key = `page:${msg.vid}`;
+      const held = await openPlaceholder(key, { referer: SITE_REFERER });
       sendResponse({ ok: true, pending: held });
       const stopAlive = keepAlive();
       try {
-        const res = await biliResolve(msg.bvid);
+        const res = await resolveMedia(msg.vid);
         // 占位窗已开 → 填地址；没开（比如本来就不是 confirm 模式）→ 走普通投递。
         const filled = await fillPlaceholder(key, {
           url: res.url,
           out: res.out,
-          referer: BILI_REFERER,
+          referer: SITE_REFERER,
           audio: res.audio,
         });
         if (filled.ok && filled.json && filled.json.ok) return;
         const ok = await deliver(res.url, {
-          referer: BILI_REFERER,
+          referer: SITE_REFERER,
           out: res.out,
           size: res.size,
-          headers: { Referer: BILI_REFERER },
+          headers: { Referer: SITE_REFERER },
           audio: res.audio,
         });
-        if (!ok) await reportFailure(BILI_REFERER, "没能把 B 站视频交给 ADL");
+        if (!ok) await reportFailure(SITE_REFERER, "没能把视频交给 ADL");
       } catch (e) {
         // 解析失败：占位窗要说清楚为什么没下文，别让它一直转圈。
         const why = e && e.message ? e.message : String(e);
         await fillPlaceholder(key, { note: `没解析出可下载的地址：${why}` });
-        await reportFailure(BILI_REFERER, `B 站视频：${why}`);
+        await reportFailure(SITE_REFERER, `视频解析：${why}`);
       } finally {
         stopAlive();
       }

@@ -62,34 +62,14 @@ impl GuiHooks {
         self.plugins.run_command(plugin, command)
     }
 
-    pub fn has_ui(&self) -> bool {
-        self.plugins.has_ui()
-    }
-
-    /// 有没有用户插件。内置插件**不**算在这里 —— 界面问这个是为了决定
-    /// 「插件页是不是空的、要不要提示去装插件」，内置的永远在。
-    pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.plugins.len()
-    }
-
-    /// 转换插件现在能不能干活（装了 **且** 被放行/信任模式）。
+    /// 转换插件在不在（用户 m38685 之后只看**装没装**，不看放没放行）。
     ///
-    /// 直接问内置钩子：`build_hooks` 每次重建时已经按「装没装 + 放没放行」
-    /// 算好塞进 `converter_present` 了，这里不必再翻一遍插件清单。
+    /// 直接问内置钩子：`build_hooks` 每次重建时已经算好塞进
+    /// `converter_present` 了，这里不必再翻一遍插件清单。
     /// 「新建下载」窗靠它决定要不要出那条黄条（用户 m37230 问的就是这个：
     /// 「没安装这个 ffmpeg 插件…应该会出问题的吧？」）。
     pub fn converter_ready(&self) -> bool {
         self.builtin.converter_present
-    }
-
-    /// 转换插件装了没有（不管放没放行）。用来把提示写得具体一点：
-    /// 没装 → 去市场；装了没放行 → 点一下「允许」。
-    pub fn converter_installed(&self) -> bool {
-        self.builtin.converter_installed
     }
 }
 

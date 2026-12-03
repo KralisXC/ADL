@@ -53,8 +53,11 @@ ADL 管"怎么接管"。
 
 ## 版本
 
+- **0.4.9** —— 只改名字和注释：内部标识符统一改成中性的（`resolveMedia` / `probeTrack` /
+  `pageVideoId` / `SITE_REFERER` / 消息类型 `adl-media` / 占位 key 前缀 `page:`），
+  文档里也不再点名具体站点。行为和 0.4.8 完全一致。
 - **0.4.8** —— 修「一直点下载、取消，越来越慢最后卡死」：① 同一个视频同一时间
-  只解析一趟（`biliInflight`），第二三次点击直接等第一趟的结果；② Referer 规则
+  只解析一趟（`mediaInflight`），第二三次点击直接等第一趟的结果；② Referer 规则
   只挂一次（`refererRuleReady`），不再每次 `updateDynamicRules` 先删后加自己跟
   自己抢；③ `keepAlive` 合并成一个定时器（引用计数），不再每点一次多一个
   interval。视频轨探活改成必须 206（200 的节点 ADL 用不了）。
@@ -64,21 +67,21 @@ ADL 管"怎么接管"。
   又冒出来。现在先用 `composedPath().includes(host)` 把自己摘出去。另外按钮改成
   三态（空闲 / 已发送 / 已提交），点一下立刻变色，不再看不出点没点上；控制条里那
   颗图标放大到 18×18 并让箭头画满 viewBox，与原生图标视觉重量一致。
-- **0.4.3** —— B 站改走 dash 分轨（`fnval=4048`）：视频轨交给 ADL 下载，音频地址随
+- **0.4.3** —— 视频站改走 dash 分轨（`fnval=4048`）：视频轨交给 ADL 下载，音频地址随
   任务带给 ADL，下完由媒体转换插件用 ffmpeg 合并。为此加了
   `declarativeNetRequest` 权限 —— **扩展里 `fetch` 设不了 `Referer`**（forbidden
   header），只能用 `modifyHeaders` 给 `bilivideo.com` / `bilivideo.cn` /
   `mountaintoys.cn` 的 XHR 请求补上，否则探活全 403、报「CDN 节点都连不上」。
   另外视频轨和音频轨的可用 CDN 集合几乎不重叠，改成各自独立找第一个可达节点。
-- **0.4.1** —— B 站播放器里插进控制条：按钮挪到 `.bpx-player-control-bottom-right`
+- **0.4.1** —— 视频站播放器里插进控制条：按钮挪到 `.bpx-player-control-bottom-right`
   里画中画按钮之前，度量照抄原生按钮（36×22、单色 SVG、透明底），不再浮在视频
   右上角盖住画面；宿主必须是 `display:inline-flex`，否则会在 `display:block` 的
   容器里撑满整行 901px。全屏 / SPA 换视频后重新挂载。
-- **0.3.9** —— B 站视频会把 `playurl` 解出的 CDN 地址先带 Referer 试 2 字节，
-  连不上就重新取一次换台节点。B 站的 CDN 是一组会轮换的子域，其中一部分
+- **0.3.9** —— 视频站会把播放接口解出的 CDN 地址先带 Referer 试 2 字节，
+  连不上就重新取一次换台节点。这类站点的 CDN 是一组会轮换的子域，其中一部分
   根本连不上（实测有 `fetch failed`、有 503），不换源的话用户拿到的是一个
   403/超时的地址，ADL 那边探测就失败。
-- **0.3.8** —— B 站视频、历史页筛选、拉起时不再弹「另存为」。
+- **0.3.8** —— 视频站视频、历史页筛选、拉起时不再弹「另存为」。
 - **0.3.6** —— 页面上的媒体悬浮按钮（`content.js`），大图/大视频右上角浮出「↓ ADL」。
 
 原生宿主注册在 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.kralisxc.adl`，
@@ -94,39 +97,39 @@ ADL 管"怎么接管"。
 - 小于 120px 的元素不吸附（图标、占位图、追踪像素太多了）
 - 按钮装在 `attachShadow({mode:"closed"})` 里，不带任何页面样式进去，也不会被页面样式污染
 
-### B 站视频
+### 视频站（MSE 播放器）
 
-B 站的播放器是 MSE，`<video src>` 是 `blob:` 地址 —— 页面上根本拿不到真链接，
-所以悬停吸附那套对它没用。这里走官方接口：
+这类站点的播放器是 MSE，`<video src>` 是 `blob:` 地址 —— 页面上根本拿不到真链接，
+所以悬停吸附那套对它没用。这里走站点自己的播放接口：
 
-1. `content.js` 发现当前页是 `bilibili.com` 的视频页，从路径里取 BV 号
-   （只认 `location.pathname` 的 `/video/BV…`，不看播放器容器 —— B 站改版勤，
-   容器 id/class 一直在变，URL 形状最稳）
-2. 点「ADL」按钮时发一条 `adl-bili` 给 background
-3. background 调 `api.bilibili.com`：`/x/web-interface/view` 拿 `cid`，
-   `/x/player/playurl?qn=127&fnval=4048&fourk=1&platform=pc` 拿 **dash 分轨**
+1. `content.js` 从 `location.pathname` 认出视频页并取视频号
+   （只看 URL，不看播放器容器 —— 这类站点改版勤，容器 id/class 一直在变，
+   URL 形状最稳）
+2. 点「ADL」按钮时发一条 `adl-media` 给 background
+3. background 调站点接口：先拿 `cid`，再用
+   `/x/player/playurl?qn=127&fnval=4048&fourk=1&platform=pc` 拿到 **dash 分轨**
    （视频一条、音频一条，画质取当前账号允许的最高档）
 4. 先弹窗、后解析：点按钮时立刻让 ADL 开一个空窗（`defer` 占位包），
-   解析完再用 `key`（`bili:<bvid>`）把地址填进去，用户不用干等十几秒
+   解析完再用 `key`（`page:<vid>`）把地址填进去，用户不用干等十几秒
 5. 把视频轨 `url` + 音频轨 `audio` + `Referer` 交给 ADL：视频轨由 ADL 分片下载，
    音频轨由「媒体转换」插件用 ffmpeg 直接拉下来，最后 `-c copy` 合并成 mp4
 
 四个必须知道的点：
 
-- **接口必须在 background 里调**，不能在 `content.js` 里。`api.bilibili.com`
+- **接口必须在 background 里调**，不能在 `content.js` 里。这类站点的接口
   不返回 CORS 头，内容脚本的 `fetch` 会被页面拦掉；background 有
   `host_permissions`，不受这条限制
-- **CDN 必须带 `Referer: https://www.bilibili.com/`**，不带直接 403。
+- **CDN 必须带 `Referer`**（就是站点的根地址），不带直接 403。
   浏览器 `fetch` 改不了 `Referer`（forbidden header），所以走
-  `declarativeNetRequest` 动态规则给 `bilivideo.com` / `bilivideo.cn` /
-  `mountaintoys.cn` 的 `xmlhttprequest` 补上
+  `declarativeNetRequest` 动态规则给对应的 CDN 域名的 `xmlhttprequest` 补上
+  （具体域名见 `background.js` 的 `ensureRefererRule`）
 - **视频轨必须支持 Range（206）**。CDN 有的节点忽略 `Range` 直接回 200，
   那种节点下到 4 MiB 就会报「服务器忽略了 Range 请求」，所以探测时视频轨
   只认 206（音频轨 ffmpeg 整段拉，200 也行）
 - **地址带 `deadline=` 签名会过期**，拿到就得立刻交给 ADL，不能缓存；
   CDN 子域还会轮换，所以最多换 10 轮节点，视频/音频各自取第一个可用的
 
-画质取决于账号：未登录只到 480P/360P，登录后才给 1080P/1080P+。
+画质取决于账号：未登录一般到 480P/360P，登录后才给 1080P/1080P+。
 
 
 ## 权限说明（上架要写）
@@ -140,7 +143,7 @@ B 站的播放器是 MSE，`<video src>` 是 `blob:` 地址 —— 页面上根�
 | `contextMenus` | 右键「用 ADL 下载这个链接」 |
 | `tabs` | `adl://` 拉起 ADL、读当前页地址 |
 | `nativeMessaging` | ADL 没开时直接把它拉起来（不用弹「此站点正在尝试打开…」确认框） |
-| `declarativeNetRequest` | B 站 CDN 要求 `Referer`，而 `fetch` 改不了这个禁止头，只能靠动态规则补 |
+| `declarativeNetRequest` | 站点 CDN 要求 `Referer`，而 `fetch` 改不了这个禁止头，只能靠动态规则补 |
 
 `host_permissions` 里 `<all_urls>` 是为了在新标签页/任何站点上都能右键投递；
 真正会发出去的请求只有两个：`127.0.0.1` 上的 `/bridge` 和 `/add`。
