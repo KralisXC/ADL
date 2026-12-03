@@ -322,6 +322,8 @@ fn handle_conn(
                 // 校验在这里先做一遍：URL 不合法就直接回 400，别让用户点了
                 // 浏览器里那条下载、结果桌面端弹出一个填着垃圾地址的表单。
                 let confirm = v.get("confirm").and_then(|x| x.as_bool()).unwrap_or(false);
+                // `defer: true` = 先开窗占位、地址随后再来（见下面的长注释）。
+                let defer = v.get("defer").and_then(|x| x.as_bool()).unwrap_or(false);
                 if confirm {
                     let url = v
                         .get("url")
@@ -329,7 +331,32 @@ fn handle_conn(
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    // 占位 / 收尾失败这两种请求允许地址为空 —— 那正是它们的目的。
+                    // 普通请求仍然先卡一道：地址垃圾就别弹一个填着垃圾的表单。
+                    let has_note = v
+                        .get("note")
+                        .and_then(|x| x.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    let ok_url = if defer || has_note {
+                        url.is_empty() || url.starts_with("http://") || url.starts_with("https://")
+                    } else {
+                        url.starts_with("http://") || url.starts_with("https://")
+                    };
+                    // 占位那一包必须带 key，否则解析完那一包接不回同一个窗。
+                    let key = v
+                        .get("key")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if defer && key.is_empty() {
+                        (
+                            400,
+                            json!({"ok": false, "error": "占位请求必须带 key"})
+                                .to_string(),
+                        )
+                    } else if !ok_url {
                         (
                             400,
                             json!({"ok": false, "error": format!("不是 http/https 地址：{url}")})
@@ -352,6 +379,9 @@ fn handle_conn(
                                 referer: txt("referer"),
                                 cookies: txt("cookies"),
                                 audio: txt("audio"),
+                                key,
+                                defer,
+                                note: txt("note"),
                             });
                         }
                         (200, json!({"ok": true, "pending": true}).to_string())

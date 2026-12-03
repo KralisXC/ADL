@@ -71,6 +71,17 @@ pub struct AddWin {
     /// 配套音频轨（B 站 dash 音视频分离时才有）。只读字段，不在窗口里
     /// 让用户改 —— 它是扩展解析出来的，用户能改的只有文件名和目录。
     pub audio: String,
+    /// 同一个下载请求的稳定标识（B 站是 `bili:<bvid>`，其它站点为空串）。
+    ///
+    /// 「先弹窗、后解析」全靠它把第二包数据填回**同一个**窗口：B 站要连着
+    /// 问十来次接口和 CDN 节点才拿得到能下的地址（用户 m38046：「点了要等
+    /// 这么久才能弹窗出来」），这期间地址根本不存在、更不会稳定，按 URL
+    /// 匹配对不上。
+    pub key: String,
+    /// 地址还在解析中：窗口已经出来了，但还不能开始下载。
+    pub resolving: bool,
+    /// 解析失败/放弃时的一句话（解析成功则为空串）。
+    pub note: String,
     /// 高级选项手风琴展开没有。
     pub advanced: bool,
     /// 探测进度。
@@ -120,6 +131,9 @@ impl AddWin {
             referer: String::new(),
             cookies: String::new(),
             audio: String::new(),
+            key: String::new(),
+            resolving: false,
+            note: String::new(),
             advanced: false,
             probe: ProbeOut::default(),
             probing: false,
@@ -145,6 +159,11 @@ impl AddWin {
         w.referer = p.referer;
         w.cookies = p.cookies;
         w.audio = p.audio;
+        w.key = p.key;
+        w.note = p.note;
+        // 扩展先发一包「占位」让窗口立刻出来，地址留空、标成解析中；
+        // 解析完再发一包同 key 的把真地址填进来（见 `Prefill::defer`）。
+        w.resolving = w.url.trim().is_empty();
         w
     }
 
@@ -167,6 +186,7 @@ impl AddWin {
     fn needs_probe(&self) -> bool {
         let u = self.url.trim();
         !u.is_empty()
+            && !self.resolving
             && !self.probing
             && self.probe_key() != self.probed_url
             && (u.starts_with("http://") || u.starts_with("https://"))
@@ -489,7 +509,7 @@ pub fn draw(
         w.out.trim().to_string()
     } else if let Some(n) = &w.probe.name {
         n.clone()
-    } else if w.probing {
+    } else if w.probing || w.resolving {
         "正在获取文件信息…".to_string()
     } else {
         display_name_of_url(&w.url)
@@ -519,7 +539,7 @@ pub fn draw(
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let size_txt = match (w.probe.total, w.probing) {
+            let size_txt = match (w.probe.total, w.probing || w.resolving) {
                 (Some(t), _) => format_bytes(t),
                 (None, true) => "…".to_string(),
                 (None, false) => "大小未知".to_string(),
@@ -532,7 +552,16 @@ pub fn draw(
     });
 
     // 一句话说明（服务器支不支持多连接 / 探测失败原因）。
-    if let Some(e) = &w.probe.error {
+    //
+    // 「地址还在解析」优先说：那会儿窗口里既没有地址也没有大小，用户第一
+    // 反应是"卡住了"，得让他知道后台正在问接口（B 站要问十来次才拿得到能
+    // 下的节点，用户 m38046 就是被这段等待时间问住的）。
+    if w.resolving {
+        adl_ui::widgets::hint(ui, "正在解析视频地址，稍等一下…");
+    } else if !w.note.trim().is_empty() {
+        // 解析失败（占位窗被收尾了）：得说清楚，不然窗口一直转圈。
+        adl_ui::widgets::hint(ui, w.note.trim());
+    } else if let Some(e) = &w.probe.error {
         adl_ui::widgets::hint(ui, &format!("预取文件信息失败（不影响下载）：{e}"));
     } else if !w.probing && w.probe.total.is_some() {
         adl_ui::widgets::hint(
@@ -789,7 +818,9 @@ pub fn draw(
     ui.separator();
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        let can_start = !w.url.trim().is_empty();
+        // 地址还在解析时不能开始：那会儿 `w.url` 是空串（B 站要等接口和
+        // CDN 探测），点下去只会报"不是 http/https 地址"。
+        let can_start = !w.url.trim().is_empty() && !w.resolving;
         if ui
             .add_enabled(can_start, egui::Button::new("开始下载"))
             .clicked()
@@ -800,7 +831,7 @@ pub fn draw(
             action = Some(WinAction::Cancel);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if w.probing {
+            if w.probing || w.resolving {
                 ui.spinner();
             }
         });
