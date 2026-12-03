@@ -3976,6 +3976,14 @@ impl App {
         adl_plugin::hostapi::grant(&ask.plugin);
         // 放行之后快照里的 `granted` 变了，插件页的徽章要跟着变。
         self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
+        // 🔴 光刷快照不够：内置钩子里那份「转换插件现在能不能干活」
+        // （`converter_present`）是在 `build_hooks` 时算死的，放行之后不重建
+        // 它就一直停在 false —— 「新建下载」窗的黄条会继续显示「去插件页…」，
+        // 明明刚点过允许。放行一次重建一次，代价可以忽略。
+        {
+            let cfg = self.gui.cfg.lock().unwrap().clone();
+            *self.gui.hooks.lock().unwrap() = build_hooks(&cfg);
+        }
         match ask.then {
             GrantThen::Action { action } => self.do_run_action(&ask.plugin, &action),
             GrantThen::TaskAction { action, task_id } => {
@@ -7313,7 +7321,14 @@ fn set_settings(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
         if !want_trusted {
             adl_plugin::hostapi::revoke_all();
         }
+        // 🔴 先落 `mode` 再重建钩子：`build_hooks` 是拿 `cfg.mode_trusted()`
+        // 去算 `converter_present` 的，顺序反了会拿旧值（退回安全模式却
+        // 仍认为插件能干活），守卫继续闭嘴。
         cfg.mode = if want_trusted { "trusted".into() } else { "safe".into() };
+        if !want_trusted {
+            // 撤销放行之后「转换插件能不能干活」也变了，重建一次钩子。
+            *gui.hooks.lock().unwrap() = build_hooks(&cfg);
+        }
     }
     if let Some(h) = args.get("http1").and_then(|x| x.as_bool()) {
         cfg.http1 = h;
