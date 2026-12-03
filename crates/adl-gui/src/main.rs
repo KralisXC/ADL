@@ -416,6 +416,20 @@ struct App {
     /// 就行了，就是之后的 id 还是会从 1 开始」。清理是"从列表里拿走"，
     /// 历史还在 `history.json` 里；拿光之后 `next_id` 归 1，编号重新开始。
     last_cleanup: Instant,
+    /// 消息列表逐条量到的高度（含它前面那个时间分隔标题）。
+    ///
+    /// 消息是变高的卡片（正文一行、两行、三行都有），要做到"只画看得见的
+    /// 那几条"就必须先知道每条多高 —— 而高度只有画过一次才量得出来。
+    /// 所以缓存上一帧量到的值，没量过的先用估算 (`NOTICE_EST_H`)。滚动条
+    /// 长度靠这些值累加，量到之后自动变准。
+    notice_h: std::collections::HashMap<u64, f32>,
+    /// 有未落盘的"已读"改动时记下第一次变脏的时刻。
+    ///
+    /// 触控板快速滑动一帧能扫过十几条，每条都 `save()` 就是一帧写十几次盘
+    /// （`serde_json` + 写文件 + rename），表现就是"卡一下再窜上去"
+    /// （用户 m39501/m39508，鼠标滚轮一次只跨一两条所以看不出来）。
+    /// 攒着，等滚动停下再写一次。
+    notices_dirty_at: Option<Instant>,
     /// 插件市场的索引结果（后台拉，UI 这里只负责取）。
     ///
     /// `None` = 还没点过「刷新」。`Some(Err(_))` 也要留住，否则"拉失败了"
@@ -675,6 +689,23 @@ const STATUS_FADE: f32 = 0.45;
 const TOAST_SECS: f32 = 4.0;
 const TOAST_FADE: f32 = 0.35;
 
+/// 消息列表里没量过高度的那一条，先按这个高度占位。
+///
+/// 消息是变高卡片（正文可能一行、两行、三行），要做到只画看得见的那几条，
+/// 就得先知道每条多高 —— 而高度只有画过一次才量得出来。第一帧全用估算值，
+/// 量到之后（`App.notice_h`）自动变准。数字取"标题 22 + 正文一行 18 +
+/// 上下内边距 18 + 段间距 8"的常见形态。
+const NOTICE_EST_H: f32 = 66.0;
+/// 时间分隔小标题占的高度（含它上下各 2px 的空隙）。
+const NOTICE_HEAD_H: f32 = 26.0;
+/// 两条消息之间的间距（与渲染时 `add_space` 的量保持一致）。
+const NOTICE_GAP: f32 = 8.0;
+/// "已读"改动攒多久才落盘。
+///
+/// 触控板快速滑动一帧能扫过十几条，记一条写一次盘就是十几毫秒的卡顿。
+/// 攒到停手 300ms 后写一次，用户感觉不到差别（已读本来也不是分秒必争的状态）。
+const NOTICE_SAVE_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// 外部程序（转码）进度条目多久没更新就丢掉。
 ///
 /// ffmpeg 每处理一小段就写一行 `out_time_us=`，正常转码期间不会超过几秒；
@@ -896,6 +927,8 @@ impl App {
             bulk_ask: None,
             bulk_convert: None,
             last_cleanup: Instant::now(),
+            notice_h: std::collections::HashMap::new(),
+            notices_dirty_at: None,
             market_rx: None,
             market_entries: Vec::new(),
             market_note: None,
@@ -1733,6 +1766,19 @@ impl eframe::App for App {
             // 取消记号也顺手过一遍期。不靠"关窗那一刻顺便清"是因为
             // 用户可能开了窗就再也没关（程序挂到明天），那些记号会一直攒。
             self.add_cancelled.retain(|_, t| t.elapsed() < CANCEL_TTL);
+        }
+
+        // 攒着的"已读"改动，等手停下再落盘。
+        //
+        // 放在 `logic()` 而不是 `page_notices()` 里：用户滚完立刻切去别的页，
+        // 靠页面自己下次被调用才写就永远等不到。这里每 250ms 醒一次
+        // （上面那句 `request_repaint_after`），足够及时。
+        if let Some(t) = self.notices_dirty_at {
+            let scrolling = ctx.input(|i| i.is_scrolling());
+            if !scrolling && t.elapsed() >= NOTICE_SAVE_IDLE {
+                self.notices_dirty_at = None;
+                self.notices.save();
+            }
         }
     }
 
@@ -5836,10 +5882,13 @@ impl App {
         if clear {
             self.notices.clear();
             self.notices.save();
+            self.notices_dirty_at = None;
+            self.notice_h.clear();
             self.toast = None;
         } else if mark_read {
             self.notices.mark_all_read();
             self.notices.save();
+            self.notices_dirty_at = None;
             self.toast = None;
         }
 
@@ -5850,10 +5899,15 @@ impl App {
         }
 
         ui.add_space(10.0);
-        // 消息条数被 Store 卡在 200 条以内，量级可控；这里用普通 ScrollArea
-        // 就够了（不为它单独做变高虚拟化）。但滚动区必须在这一层建：
-        // 外层页面级 ScrollArea 对 Tab::Notices 已经关掉了，否则
-        // 表头那张卡会跟着消息一起滚走。
+        // 滚动区必须在这一层建：外层页面级 ScrollArea 对 Tab::Notices 已经
+        // 关掉了，否则表头那张卡会跟着消息一起滚走。
+        //
+        // 这里自己算可视区、只画看得见的那几条（虚拟滚动）。原来是把 200 条
+        // 全画一遍，一条一个 `Frame` + 两三个 label + 一段手画矩形 —— 鼠标滚
+        // 轮一帧只挪几像素，多画几条没人察觉；但触控板的位移是"一大坨 delta
+        // 一次吃掉"，快速一划就换掉一整屏，同时跨过十几条未读 → 十几条
+        // `mark_read_at` + 一次 `save()`（`serde_json` + 写文件 + rename），
+        // 表现就是"卡一下再窜上去"（用户 m39501/m39508）。
         let items: Vec<notice::Notice> = self.notices.items.iter().rev().cloned().collect();
         // 进页面时把已经滚到可视区的条目自动标成已读（用户 m34668：
         // "点过去看到哪一条那一条就自动已读了"）。
@@ -5866,96 +5920,181 @@ impl App {
         // 收集到 `seen` 里，出滚动区再统一落盘：一帧里可能同时露出来好几条，
         // 每条都 `save()` 就是一帧写十几次盘。
         let mut seen: Vec<u64> = Vec::new();
-        let mut last_bucket: Option<usize> = None;
-        let viewport = ui.max_rect();
-        egui::ScrollArea::vertical()
-            .id_salt("adl_notices_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-        for n in &items {
-            // 时间分隔（m34668）：列表是倒序的，桶号一变就插一个标题。
-            let b = notice::bucket(n.at);
-            if last_bucket != Some(b) {
-                if last_bucket.is_some() {
-                    ui.add_space(4.0);
+        // 这一帧量到的块高（含前面的时间分隔标题和后面的间距），下一帧拿来
+        // 排位置。量不到（还没画过）的就先用 `NOTICE_EST_H` 顶着 —— 估歪了
+        // 只影响这一帧的间距，每一块都按绝对 y 摆，误差不会累积。
+        let mut measured: Vec<(u64, f32)> = Vec::new();
+        {
+            // 预算每条消息的起始 y 和它前面那个时间分隔标题占多高。
+            //
+            // 🔴 这两样必须在**预扫**里算完，不能边画边算：虚拟滚动只画看得
+            // 见的那几条，如果"是不是新分组的头一条"靠绘制顺序判断，滑到中间
+            // 时每帧看到的"第一条"都会变，标题忽有忽无、块高跟着抖。
+            let mut tops: Vec<f32> = Vec::with_capacity(items.len());
+            let mut heads: Vec<f32> = Vec::with_capacity(items.len());
+            let mut y = 0.0_f32;
+            let mut prev: Option<usize> = None;
+            for n in &items {
+                let b = notice::bucket(n.at);
+                let mut head = 0.0;
+                if prev != Some(b) {
+                    head = if prev.is_none() {
+                        NOTICE_HEAD_H
+                    } else {
+                        NOTICE_HEAD_H + 4.0
+                    };
+                    y += head;
+                    prev = Some(b);
                 }
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(notice::bucket_label(b))
-                        .size(12.0)
-                        .strong()
-                        .color(muted()),
-                );
-                ui.add_space(2.0);
-                last_bucket = Some(b);
+                tops.push(y);
+                heads.push(head);
+                y += self.notice_h.get(&n.id).copied().unwrap_or(NOTICE_EST_H);
             }
-            // 用 alert 组件的样式（底色块 + 左侧色条）而不是白卡 + 圆点：
-            // 一屏十几条时，底色比一个小圆点更快区分"完成/注意/失败"。
-            let (bar, bg) = match n.level {
-                notice::Level::Info => (pal().accent, pal().accent_soft),
-                notice::Level::Ok => (egui::Color32::from_rgb(0x2E, 0x7D, 0x6B), pal().ok_bg),
-                notice::Level::Warn => (pal().warn, pal().warn_bg),
-                notice::Level::Error => (pal().danger, pal().err_bg),
-            };
-            // 已读的只把标题压淡，底色和正文保持原样：整条一起乘 alpha
-            // 会让旧记录彻底看不清（实测 0.5 时正文灰到读不出来），
-            // 而这里的目的是"扫一眼能分出读没读"，不是"藏起来"。
-            let resp = egui::Frame::new()
-                .fill(bg)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(14, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&n.title)
-                                .size(13.5)
-                                .strong()
-                                .color(if n.read { muted() } else { ink() }),
+            let total_h = y.max(0.0);
+            egui::ScrollArea::vertical()
+                .id_salt("adl_notices_scroll")
+                .auto_shrink([false, false])
+                .show_viewport(ui, |ui, viewport| {
+                    let top0 = ui.max_rect().top();
+                    // 🔴 只报真实内容高度，不要 `.max(ui.available_height())`：
+                    // 滚动区内部拿到的可用高度是外层剩下的一大片，撑进去之后
+                    // 内容高度虚高，滚到下面就是一片空白（实测过）。
+                    ui.set_height(total_h);
+                    for (i, n) in items.iter().enumerate() {
+                        let top = top0 + tops[i];
+                        let h = self.notice_h.get(&n.id).copied().unwrap_or(NOTICE_EST_H);
+                        // 只画落在视口里的（多留半屏余量，快速滑动时边画边补，
+                        // 不会出现"滑过去了但还没画"的空白）。
+                        //
+                        // 🔴 拿 `tops[i]`（**内容坐标**）跟 `viewport` 比，不能拿
+                        // `top`（已经加上内容原点、是屏幕坐标）：`ui.max_rect()`
+                        // 的顶边随滚动上移，滚到下面时它变成负几千，而
+                        // `viewport.min.y` 是内容坐标 0 起算 —— 两者相减永远
+                        // "在视口上方"，于是滚到下面就整片空白（实测）。
+                        if tops[i] + h < viewport.min.y - 200.0 || tops[i] > viewport.max.y + 200.0 {
+                            continue;
+                        }
+                        let b = notice::bucket(n.at);
+                        let head_h = heads[i];
+                        let rect = egui::Rect::from_x_y_ranges(
+                            ui.max_rect().x_range(),
+                            top..=(top + h),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
+                        let mut drew_h = head_h;
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            // 时间分隔（m34668）：列表是倒序的，桶号一变就插一个标题。
+                            if head_h > 0.0 {
+                                if i != 0 {
+                                    ui.add_space(4.0);
+                                }
+                                ui.add_space(2.0);
                                 ui.label(
-                                    egui::RichText::new(notice::ago(n.at))
-                                        .small()
+                                    egui::RichText::new(notice::bucket_label(b))
+                                        .size(12.0)
+                                        .strong()
                                         .color(muted()),
                                 );
-                                ui.add_space(8.0);
-                                adl_ui::widgets::badge(ui, n.level.label(), bar);
-                            },
-                        );
-                    });
-                    if !n.body.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(&n.body).size(12.5).color(pal().ink));
+                                ui.add_space(2.0);
+                            }
+                            // 用 alert 组件的样式（底色块 + 左侧色条）而不是白卡 + 圆点：
+                            // 一屏十几条时，底色比一个小圆点更快区分"完成/注意/失败"。
+                            let (bar, bg) = match n.level {
+                                notice::Level::Info => (pal().accent, pal().accent_soft),
+                                notice::Level::Ok => {
+                                    (egui::Color32::from_rgb(0x2E, 0x7D, 0x6B), pal().ok_bg)
+                                }
+                                notice::Level::Warn => (pal().warn, pal().warn_bg),
+                                notice::Level::Error => (pal().danger, pal().err_bg),
+                            };
+                            // 已读的只把标题压淡，底色和正文保持原样：整条一起乘 alpha
+                            // 会让旧记录彻底看不清（实测 0.5 时正文灰到读不出来），
+                            // 而这里的目的是"扫一眼能分出读没读"，不是"藏起来"。
+                            let resp = egui::Frame::new()
+                                .fill(bg)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(14, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&n.title)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(if n.read { muted() } else { ink() }),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(
+                                                egui::Align::Center,
+                                            ),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(notice::ago(n.at))
+                                                        .small()
+                                                        .color(muted()),
+                                                );
+                                                ui.add_space(8.0);
+                                                adl_ui::widgets::badge(
+                                                    ui,
+                                                    n.level.label(),
+                                                    bar,
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if !n.body.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(&n.body)
+                                                .size(12.5)
+                                                .color(pal().ink),
+                                        );
+                                    }
+                                });
+                            // 左侧色条画在 Frame 之外，避免和内容抢布局（同 alert 组件）。
+                            let r = resp.response.rect;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(r.left() + 5.0, r.top() + 8.0),
+                                    egui::vec2(3.0, (r.height() - 16.0).max(0.0)),
+                                ),
+                                egui::CornerRadius::same(2),
+                                if n.read { fade_color(bar, 0.45) } else { bar },
+                            );
+                            drew_h = head_h + r.height() + NOTICE_GAP;
+                            // 整条进了视口就记下来（`intersects` 而不是 `contains`：
+                            // 半截露在底边的那条也算看见了）。
+                            if !n.read && viewport.intersects(r) {
+                                seen.push(n.id);
+                            }
+                        });
+                        measured.push((n.id, drew_h));
                     }
                 });
-            // 左侧色条画在 Frame 之外，避免和内容抢布局（同 alert 组件）。
-            let r = resp.response.rect;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(r.left() + 5.0, r.top() + 8.0),
-                    egui::vec2(3.0, (r.height() - 16.0).max(0.0)),
-                ),
-                egui::CornerRadius::same(2),
-                if n.read { fade_color(bar, 0.45) } else { bar },
-            );
-            // 整条进了视口就记下来（`intersects` 而不是 `contains`：
-            // 半截露在底边的那条也算看见了）。
-            if !n.read && viewport.intersects(r) {
-                seen.push(n.id);
-            }
-            ui.add_space(8.0);
         }
-            });
+        // 记下这一帧真实量到的高度，下一帧就排得准了。
+        for (id, h) in measured {
+            self.notice_h.insert(id, h);
+        }
+        // 只留还在列表里的那些，否则删掉的消息会一直占着表。
+        if self.notice_h.len() > items.len() {
+            let live: std::collections::HashSet<u64> = items.iter().map(|n| n.id).collect();
+            self.notice_h.retain(|id, _| live.contains(id));
+        }
         if !seen.is_empty() {
             let mut changed = false;
             for id in seen {
                 changed |= self.notices.mark_read_at(id);
             }
             if changed {
-                self.notices.save();
+                // 滚动没停就先攒着，停手再落盘 —— 见 `notices_dirty_at` 的注释。
+                match self.notices_dirty_at {
+                    None => self.notices_dirty_at = Some(Instant::now()),
+                    Some(t) if t.elapsed() >= NOTICE_SAVE_IDLE => {
+                        self.notices_dirty_at = None;
+                        self.notices.save();
+                    }
+                    Some(_) => {}
+                }
             }
         }
     }

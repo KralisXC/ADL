@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/adl-core",
@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/"

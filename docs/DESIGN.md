@@ -4460,7 +4460,7 @@ Windows 默认 `eframe::Renderer::Wgpu` + 未显式指定时 `WGPU_BACKEND=dx12`
 实测：`ADL_RENDERER=wgpu` 连跑 30 秒、再三轮八页全导航压测，`Responding=True`、
 内存稳定 73 MB；改默认后启动日志 `[gui] 渲染后端: Wgpu`，用户确认「现在正常，没卡」。
 
-### 13.42 历史页筛选、浏览器拉起不再弹「另存为」、B 站视频、三处界面修补
+### 13.42 历史页筛选、浏览器拉起不再弹「另存为」、视频站下载、三处界面修补
 
 #### 13.42.1 历史页的搜索与分类
 
@@ -4511,7 +4511,7 @@ try { await chrome.downloads.erase({ id: item.id }); } catch (e) { ... }
 用 `current_exe()` 不带任何参数 —— Chromium 调宿主时只追加扩展 origin，
 **浏览器不会给宿主传参**，所以没法靠加 `--from-browser` 让主程序区分。）
 
-#### 13.42.3 B 站视频：走官方接口拿单文件 mp4
+#### 13.42.3 视频站：走官方接口拿单文件 mp4
 
 B 站播放器是 MSE，`<video src>` 是 `blob:` 地址，悬停吸附那套完全拿不到真链接。
 
@@ -4575,7 +4575,7 @@ URL 扩展名（切 `?`/`#` 后 `rsplit_once('.')` 小写）过滤。转码插�
 实测：`.mkv` 任务的「⋯」有「无损转 MP4」「提取音轨（m4a）」；`.exe` 任务的「⋯」
 只有 打开文件所在位置 / 查看详情… / 复制下载地址 / 删除任务…。
 
-### 13.43 探测也要带请求头（B 站 403 的真根因）
+### 13.43 探测也要带请求头（站点 CDN 403 的真根因）
 
 #### 13.43.1 现象与误判
 
@@ -4659,7 +4659,7 @@ Cookie 走 `extra`（`("Cookie", ...)`）而不是拼成一行塞给 reqwest —
 而且错误信息（`资源不存在`）指向的是"链接错了"，与真实原因（缺 Referer）
 完全不相干。
 
-### 13.44 B 站 dash：音视频分离、合并、以及扩展侧的 Referer
+### 13.44 dash 音视频分离、合并、以及扩展侧的 Referer
 
 #### 13.44.1 为什么不能只用 `fnval=1`
 
@@ -5091,7 +5091,58 @@ DNR 的 `requestDomains: ["bilivideo.com","bilivideo.cn","mountaintoys.cn"]`、
 - **死代码是 warning 报出来的，不是猜出来的**：`cargo build` 的 `never used` 列表就是清单，
   一条一条消，别顺手重构。
 
-### 13.49 待续
+### 13.49 消息页虚拟滚动：只画看得见的那些
+
+#### 13.49.1 触控板滑得快才卡，鼠标不卡
+
+用户 m39501 / m39508：「消息栏那边滑动快的话会卡一下在上去，就是有延迟」，
+而且**只有触控板有、鼠标滚轮没有**。
+
+三件事叠在一起：
+
+1. `page_notices` 每帧 `items.iter().rev().cloned().collect()` 克隆最多 200 条，
+   然后**全部 200 条都画**：每条一个 `egui::Frame` + 两三个 label + 一段 `rect_filled`。
+2. 滚动跨过未读条目时走 `mark_read_at` + `notices.save()`，
+   而 `save()` 是 `serde_json::to_vec_pretty` → 写临时文件 → rename，
+   **滚动中每帧都可能落一次盘**。
+3. Windows 上 `egui-winit` 不区分设备来源（`lib.rs:1066`，只有 macOS 给
+   `Trackpad`），触控板发的是 `PixelDelta` → `MouseWheelUnit::Point`，
+   而 `wheel_state.rs` 的 `is_smooth` 对 `Point` 判 `delta.length() < 8.0`：
+   触控板小步长常满足 → 直接进 `smooth_wheel_delta`（不衰减、一帧吃掉一大坨）；
+   鼠标是 `LineDelta` → 进 `unprocessed_wheel_delta`，按 0.9/0.1s 摊到多帧。
+
+于是"只有触控板卡"：它一帧跨过的条目多，上面两条（画 200 张卡 + 落盘）同时被触发。
+
+#### 13.49.2 三条把画面弄坏的坑
+
+- 🔴 `ui.set_height(total_h.max(ui.available_height()))` 会虚高：滚动区内部的
+  可用高度是外层剩下的一大片，撑进去之后内容高度虚高，**滚到下面就整片空白**。
+  必须只报真实内容高度 `ui.set_height(total_h)`。
+- 🔴 时间分隔标题必须在**预扫**里算完。虚拟滚动每帧只画视口内的几条，
+  如果"是不是分组第一条"靠绘制顺序判断，滑到中间时每帧看到的"第一条"都在变，
+  标题忽有忽无、块高跟着抖。改成 `tops[i]`（起始 y）与 `heads[i]`（该条前面
+  标题占的高度）两个预扫数组。
+- 🔴 裁剪比较必须用**内容坐标**：`tops[i]` 对 `viewport.min.y / max.y`。
+  拿 `top = top0 + tops[i]`（屏幕坐标）去比，滚到下面时
+  `ui.max_rect().top()` 变成负几千，永远判"在视口上方"，同样整片空白（实测踩过）。
+
+#### 13.49.3 已读落盘改到 `logic` 里节流
+
+`mark_read_at` 只改内存，攒一个 `notices_dirty_at`；`fn logic`（每 250ms 醒一次）
+里判断 `!ctx.input(|i| i.is_scrolling()) && 距上次 >= 300ms` 才 `save()` 一次。
+
+放 `logic` 不放 `page_notices`：用户滚完立刻切页的话，靠页面自己下次被调用
+就永远等不到落盘。
+
+#### 13.49.4 实测
+
+- 52 条消息，滚轮 40 格到底：视口内正常出内容（深色像素比 0.0423），不再是 0.008 的空白。
+- 滚回顶部正常（0.0387）。
+- 复用教训：**"虚拟滚动"不是换个 API 就完了**——坐标系、分组标题、内容总高，
+  三样都要在预扫里一次算清，才不会"某些滚动位置是空的"。
+
+### 13.50 待续
+
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。
