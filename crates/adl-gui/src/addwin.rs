@@ -37,6 +37,14 @@ pub const WIN_W: f32 = 440.0;
 pub const COLLAPSED_H: f32 = 320.0;
 /// 高级选项展开时的高度（四个输入框 + 一句 hint）。
 pub const EXPANDED_H: f32 = 520.0;
+/// 黄条（"还差一步才能用"）出现时额外需要的高度。
+///
+/// 窗口是固定两档的卡片（用户 m27685），黄条不是浮层而是真的占位置，
+/// 所以必须把这一截加进目标高度里 —— 否则它会把底部的「开始下载」挤出
+/// 可视区，用户看得见提示却点不到按钮。
+pub const BAR_EXTRA_H: f32 = 66.0;
+/// 窗口允许长到的最大高度（展开档 + 黄条）。
+pub const MAX_H: f32 = EXPANDED_H + BAR_EXTRA_H;
 
 /// 探测结果（窗口里显示"文件名 + 大小"）。
 #[derive(Debug, Clone, Default)]
@@ -81,13 +89,13 @@ pub struct AddWin {
     /// （用户 m27046 那套「点了没反应就多点几下」会连发同一个地址，
     /// 不能只把新字段塞进去、窗口却还压在浏览器后面）。
     pub reactivated: bool,
-    /// 上一次已经把窗口高度设成哪个档（`false` = 收起档，`true` = 展开档）。
+    /// 上一次已经把窗口高度设成多少（`0.0` = 还没设过）。
     ///
-    /// 只在「展开/收起」切换的那一帧发一次 `InnerSize`。
+    /// 只在目标高度变化的那一帧发一次 `InnerSize`。
     /// 🔴 早先是"内容比窗口高就长高、只增不减"，结果展开高级选项再收起来，
     /// 窗口永远停在展开时的高度（用户 m27685 报的）。现在窗口是
-    /// **两档固定尺寸的卡片**，两个方向都精确落到目标高度。
-    pub size_for: bool,
+    /// **固定几档的卡片**，每个方向都精确落到目标高度。
+    pub size_for: f32,
     /// 到这个时刻之前一直保持"置顶 + 抢焦点"，到点立刻降回去。
     ///
     /// 用户 m28371：「第一次弹出来的的时候置顶（就是点下载的时候），后面可以
@@ -121,7 +129,7 @@ impl AddWin {
             pick_rx: None,
             activated: false,
             reactivated: false,
-            size_for: false,
+            size_for: 0.0,
             focus_until: None,
             demoted: false,
         }
@@ -196,6 +204,17 @@ pub enum WinAction {
     Start,
     /// 用户关掉了窗口 / 点了取消。
     Cancel,
+    /// 用户点了黄条上的「去插件市场安装」。
+    ///
+    /// 单独立一个动作而不是自己在这里改 `App.tab`：`draw` 是自由函数，
+    /// 只借得到 `&mut AddWin`，跳页面要碰 `App`（和其它动作一样由主循环执行）。
+    OpenMarket,
+    /// 用户点了黄条上的「去插件页放行」。
+    ///
+    /// 和 `OpenMarket` 分开：插件已经装了、只是安全模式下没放行，这时候把
+    /// 人送去市场等于让他装第二遍。送去「已安装」那一页，他点一下插件卡片
+    /// 就能看到该做什么。
+    OpenPlugins,
 }
 
 /// 在子线程里探测 URL（拿文件名 + 大小）。
@@ -316,6 +335,8 @@ pub fn draw(
     let th = adl_ui::Theme::get();
     let pal = th.palette;
     let mut action: Option<WinAction> = None;
+    // 黄条这一帧画没画 —— 画了窗口就得高一截（在闭包外声明，闭包外算高度）。
+    let mut bar_shown = false;
 
     ui.set_opacity(1.0);
 
@@ -524,6 +545,101 @@ pub fn draw(
         );
     }
 
+    // ── 黄条：这单下下来还得再加工，但没人能加工 ─────────────────
+    //
+    // 用户 m37230 直接问了「如果我们没安装这个 ffmpeg 的插件我们下载 b 站
+    // 那些视频还有 m3u8 应该会出问题的吧？这个有治法吗？」—— 会，而且以前
+    // 界面上一点提示都没有：B 站分轨下完只有画面，m3u8 下完是几百字节的
+    // 文本。用户 m37250 定了调子「一些简单的内置没事但是我不想让软件太
+    // 臃肿」，所以不在本体里塞 ffmpeg，只在**动手之前**把话说清楚，并给一个
+    // 直接去市场的入口。
+    //
+    // 判据只认两种确凿的：地址是 `.m3u8`，或者扩展已经解析出了音频轨
+    // （`w.audio` 非空 = B 站 dash）。别去猜 `.ts`/`.mp4`，那些下完就能用。
+    let wants_converter = {
+        let path = w.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        path.ends_with(".m3u8") || !w.audio.trim().is_empty()
+    };
+    if wants_converter {
+        let ready = gui
+            .hooks
+            .lock()
+            .map(|h| h.converter_ready())
+            .unwrap_or(false);
+        if !ready {
+            bar_shown = true;
+            let installed = gui
+                .hooks
+                .lock()
+                .map(|h| h.converter_installed())
+                .unwrap_or(false);
+            // 正文只放"为什么打不开"，下一步动作交给按钮文案去说
+            // （「去插件市场…」/「去插件页…」）。两句压成一行，黄条高度
+            // 才是确定的 36px，`BAR_EXTRA_H` 也才对得上 —— 多一行就会把
+            // 底部的「开始下载」挤出窗口。
+            let why = if w.audio.trim().is_empty() {
+                "这是播放列表，不是视频文件本身，直接打不开。"
+            } else {
+                "这是分开的视频轨，下下来没有声音。"
+            };
+            let btn = if installed { "去插件页…" } else { "去插件市场…" };
+            let bg = pal.warn_bg;
+            egui::Frame::new()
+                .fill(bg)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // 一行三段：色条 / 文字 / 按钮。
+                    //
+                    // 🔴 不能用 `horizontal_wrapped` 再套 `right_to_left`：
+                    // 换行时右边那段会被排到下一行的行首，按钮直接压在第二
+                    // 行文字上（第一版实测就是这样，"去插件市场…"糊在
+                    // "插件后，在这条任务上点…"上面）。这里给文字块一个
+                    // 算好的定宽，按钮才有自己的位置。
+                    ui.horizontal(|ui| {
+                        let (bar, _) =
+                            ui.allocate_exact_size(egui::vec2(3.0, 36.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(bar.min, egui::vec2(3.0, bar.height())),
+                            egui::CornerRadius::same(2),
+                            pal.warn,
+                        );
+                        ui.add_space(4.0);
+                        let btn_w = 92.0;
+                        let text_w = (ui.available_width() - btn_w - 8.0).max(140.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(text_w, 36.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("还差一步才能用")
+                                        .size(th.text.body)
+                                        .strong()
+                                        .color(pal.ink),
+                                );
+                                ui.label(
+                                    egui::RichText::new(why)
+                                        .size(th.text.small)
+                                        .color(pal.muted),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(btn).clicked() {
+                                action = Some(if installed {
+                                    WinAction::OpenPlugins
+                                } else {
+                                    WinAction::OpenMarket
+                                });
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    }
+
     ui.add_space(8.0);
 
     // ── 地址 ────────────────────────────────────────────────────
@@ -692,17 +808,18 @@ pub fn draw(
 
     }); // scope_builder(inner)
 
-    // ── 两档固定高度 ─────────────────────────────────────────────
+    // ── 固定几档的高度 ───────────────────────────────────────────
     //
     // 用户 m27685：「展开了高级选项了之后再收起来会把窗口拉长，需要修复一下」
     // + 「类似于固定大小的卡片一样的就行」。
     //
     // 所以不做"按内容自动长高"了 —— 那种做法只会往大里长，收起来自然回不去。
-    // 现在只有两档：收起 320、展开 510，两个方向都精确落到目标值，
-    // **而且只在档位切换的那一帧发命令**（每帧发会让用户手动拖拽失效）。
-    let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H };
-    if w.size_for != w.advanced {
-        w.size_for = w.advanced;
+    // 现在目标是**算出来的固定值**（写 `size_for` 记住上次设到多少），
+    // 每个方向都精确落到目标，**而且只在目标变化的那一帧发命令**
+    // （每帧发会让用户手动拖拽失效）。
+    let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H } + if bar_shown { BAR_EXTRA_H } else { 0.0 };
+    if w.size_for != want_h {
+        w.size_for = want_h;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIN_W, want_h)));
     }
 

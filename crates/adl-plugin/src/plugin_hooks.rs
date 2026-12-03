@@ -39,6 +39,14 @@ impl PluginHooks {
         self.plugins.len()
     }
 
+    /// 这个 id 的插件加载进来了吗（磁盘上有没有目录不算，得真的装上了）。
+    ///
+    /// 界面用它回答"那条便利功能现在到底有没有人干"——比如媒体守卫要知道
+    /// 转换插件在不在，好决定要不要提醒用户"差一步"。
+    pub fn contains(&self, plugin: &str) -> bool {
+        self.plugins.iter().any(|p| p.id == plugin)
+    }
+
     /// 订阅了某个 hook 的插件，按 priority 升序。
     fn ordered(&self, point: HookPoint) -> Vec<&LoadedPlugin> {
         let mut v: Vec<&LoadedPlugin> = self

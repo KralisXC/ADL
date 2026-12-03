@@ -4041,6 +4041,8 @@ impl App {
         let gui = self.gui.clone();
         let mut started: Vec<u64> = Vec::new();
         let mut closed: Vec<u64> = Vec::new();
+        let mut open_market = false;
+        let mut open_plugins = false;
 
         for w in self.add_wins.iter_mut() {
             let vid = egui::ViewportId::from_hash_of(("adl_add_win", w.id));
@@ -4050,7 +4052,7 @@ impl App {
                 // 「高级选项」展开/收起时由 `addwin::draw` 发命令切换两档。
                 .with_inner_size([addwin::WIN_W, addwin::COLLAPSED_H])
                 .with_min_inner_size([addwin::WIN_W, addwin::COLLAPSED_H])
-                .with_max_inner_size([addwin::WIN_W, addwin::EXPANDED_H])
+                .with_max_inner_size([addwin::WIN_W, addwin::MAX_H])
                 .with_resizable(false)
                 // 不要 Windows 那套标题栏 —— 自己画一个带关闭按钮的标题条
                 // （用户 m27685：「不用这个 win 自带的标题那些，我们就留一个
@@ -4078,7 +4080,7 @@ impl App {
                 }
                 w.activated = true;
                 // 首帧就把档位记成"收起"，避免第一帧又发一次尺寸命令。
-                w.size_for = false;
+                w.size_for = 0.0;
                 w.focus_until = Some(Instant::now() + TOP_HOLD);
                 w.demoted = false;
             } else if w.reactivated {
@@ -4141,12 +4143,39 @@ impl App {
             match act {
                 Some(addwin::WinAction::Start) => started.push(w.id),
                 Some(addwin::WinAction::Cancel) => closed.push(w.id),
+                // 窗口**不**关：用户可能只是想去看看市场、装完回来接着下。
+                // 跳页本身在主循环里做（这里拿不到 `&mut self`）。
+                Some(addwin::WinAction::OpenMarket) => open_market = true,
+                Some(addwin::WinAction::OpenPlugins) => open_plugins = true,
                 None => {}
             }
         }
 
         for id in started {
             self.do_add_win(id);
+        }
+        if open_market {
+            self.tab = Tab::Plugins;
+            self.plugins_tab = PluginsTab::Market;
+            // 🔴 不能只把 tab 拨过去就完事：市场页的自动拉取挂在
+            // 「用户点了分段控件、且和上一次不同」那一刻（`plugins.rs` 的
+            // `enter_market`）。这里直接改字段，那一帧 `self.plugins_tab`
+            // 已经是 Market，判定等于"没有切换"→ 清单永远不拉，用户看到
+            // 的是一片「还没有清单」。所以拉取要在这里显式发起。
+            //
+            // 已经有清单（用户之前逛过）就不重拉，省一次 GitHub 请求。
+            if self.market_rx.is_none() && self.market_entries.is_empty() {
+                self.market_note = None;
+                self.market_rx = Some(market::start_fetch(&self.gui, self.market_url.clone()));
+            }
+            ctx.request_repaint();
+        }
+        if open_plugins {
+            // 已经装了就送去「已安装」，别让人去市场重装一遍。
+            self.tab = Tab::Plugins;
+            self.plugins_tab = PluginsTab::Installed;
+            self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
+            ctx.request_repaint();
         }
         if !closed.is_empty() {
             self.add_wins.retain(|w| !closed.contains(&w.id));
@@ -7096,19 +7125,6 @@ fn builtin_notify() -> Option<adl_builtin::NotifyFn> {
 /// 它们的开关仍然走 `Config.plugins`（键就是 `com.adl.*` 那四个 id），
 /// 所以"插件页关掉自动并发"这条路径没变，只是执行体换了。
 fn build_hooks(cfg: &Config) -> Arc<hooks_all::GuiHooks> {
-    let builtin = adl_builtin::BuiltinHooks::from_flags(
-        cfg.plugin_enabled_or("com.adl.auto-concurrency", true),
-        cfg.plugin_enabled_or("com.adl.block-html", true),
-        cfg.plugin_enabled_or("com.adl.ua-fixer", true),
-        cfg.plugin_enabled_or("com.adl.notify-on-complete", false),
-    );
-    // 完成通知的出口是进程级的（见 `BUILTIN_NOTIFY`）；还没设好就先空着，
-    // 通知这一步会自己跳过，不影响其它三个行为。
-    let builtin = match builtin_notify() {
-        Some(f) => builtin.with_notify(f),
-        None => builtin,
-    };
-
     let mode = if cfg.mode_trusted() { Mode::Trusted } else { Mode::Safe };
     let plugins = match plugins_root() {
         Some(dir) if dir.is_dir() => {
@@ -7125,6 +7141,33 @@ fn build_hooks(cfg: &Config) -> Arc<hooks_all::GuiHooks> {
             Arc::new(PluginHooks::new(kept))
         }
         _ => Arc::new(PluginHooks::new(Vec::new())),
+    };
+    // 「转换插件在不在」要问的是**真正加载进来的**那一份，不是磁盘上有没有
+    // 目录 —— 用户把插件关掉了，媒体守卫就该重新开口提醒（否则他会以为
+    // 关掉插件不影响，结果拿到一个没声音的 mp4）。
+    //
+    // 还要再问一句"它现在能不能干活"：安全模式下它只被加载、没被放行，
+    // 动作照样跑不了，对用户来说和没装是一回事。
+    let converter_present = plugins.contains(HLS_PLUGIN)
+        && (cfg.mode_trusted() || plugins.is_granted(HLS_PLUGIN));
+    // 装了没放行也要区分出来：动作跑不了是同一回事，但用户该做的事不同
+    // （去市场 vs 点「允许」）。
+    let converter_installed = plugins.contains(HLS_PLUGIN);
+
+    let builtin = adl_builtin::BuiltinHooks::from_flags(
+        cfg.plugin_enabled_or("com.adl.auto-concurrency", true),
+        cfg.plugin_enabled_or("com.adl.block-html", true),
+        cfg.plugin_enabled_or("com.adl.ua-fixer", true),
+        cfg.plugin_enabled_or("com.adl.notify-on-complete", false),
+        cfg.plugin_enabled_or("com.adl.media-guard", true),
+    )
+    .with_converter(converter_present)
+    .with_converter_installed(converter_installed);
+    // 完成通知的出口是进程级的（见 `BUILTIN_NOTIFY`）；还没设好就先空着，
+    // 通知这一步会自己跳过，不影响其它几个行为。
+    let builtin = match builtin_notify() {
+        Some(f) => builtin.with_notify(f),
+        None => builtin,
     };
 
     Arc::new(hooks_all::GuiHooks::new(builtin, plugins))

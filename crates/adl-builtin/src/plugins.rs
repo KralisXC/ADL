@@ -69,6 +69,15 @@ pub const CATALOG: &[BuiltinInfo] = &[
         enabled_by_default: false,
         hooks: &["onComplete"],
     },
+    BuiltinInfo {
+        id: "com.adl.media-guard",
+        name: "媒体文件守卫",
+        description: "下到需要合并/转码的文件（m3u8、B 站分轨）却没有转换插件时，主动说清楚差哪一步",
+        version: "0.1.0",
+        fixed: false,
+        enabled_by_default: true,
+        hooks: &["onComplete"],
+    },
 ];
 
 #[cfg(test)]
@@ -91,7 +100,7 @@ mod tests {
 
     #[test]
     fn first_three_are_fixed_and_on_by_default() {
-        assert_eq!(CATALOG.len(), 4);
+        assert_eq!(CATALOG.len(), 5);
         for info in &CATALOG[..3] {
             assert!(info.fixed, "{} 应该是固定不可关的", info.id);
             assert!(info.enabled_by_default, "{} 应该默认开启", info.id);
@@ -100,5 +109,22 @@ mod tests {
         let notify = &CATALOG[3];
         assert!(!notify.fixed);
         assert!(!notify.enabled_by_default);
+    }
+
+    /// 媒体守卫必须是"可关、默认开"。
+    ///
+    /// 它只是提醒，不该像 auto-concurrency 那样钉死；但默认得开着 ——
+    /// 用户装上转换插件之前，正是这位在后面兜着说"这一步还没人做"
+    /// （用户 m37250：别让软件臃肿，但也别让用户对着一个没声音的
+    /// mp4 猜半天）。
+    #[test]
+    fn media_guard_is_toggleable_and_on_by_default() {
+        let g = CATALOG
+            .iter()
+            .find(|i| i.id == "com.adl.media-guard")
+            .expect("媒体守卫必须在目录里");
+        assert!(!g.fixed, "媒体守卫应该允许用户关掉");
+        assert!(g.enabled_by_default);
+        assert_eq!(g.hooks, &["onComplete"]);
     }
 }

@@ -80,9 +80,13 @@
     // 描边用 `currentColor`：两种形态都要靠改 `color` 换色（控制条里是
     // 站点的白色图标，浮动形态是绿底白字），写死颜色就得改两处。
     btn.innerHTML =
+      // 图形要在 viewBox 里画满：原来只占 60%（y=2.7~9.8），塞进 22px 高
+      // 的控制条后比 B 站自己的图标小一圈，和旁边的实心图标一比就露馅
+      // （用户 m37230）。这里箭头拉到 y=1.8~11、底托拉到 x=2.6~13.4，
+      // 笔画配 1.6，视觉重量才跟原生图标接近。
       '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
-      '<path d="M8 2.7v7.1M5.2 7 8 9.8 10.8 7M3.2 12.6h9.6" fill="none" ' +
-      'stroke="currentColor" stroke-width="1.3" stroke-linecap="round" ' +
+      '<path d="M8 1.8v9.2M4.3 7.5 8 11.2 11.7 7.5M2.6 14.2h10.8" fill="none" ' +
+      'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" ' +
       'stroke-linejoin="round"/></svg>' +
       "<span>ADL</span>";
     svgEl = btn.querySelector("svg");
@@ -331,8 +335,8 @@
     btn.style.cursor = "pointer";
     if (label) label.style.display = "none";
     if (svgEl) {
-      svgEl.setAttribute("width", "16");
-      svgEl.setAttribute("height", "16");
+      svgEl.setAttribute("width", "18");
+      svgEl.setAttribute("height", "18");
       svgEl.style.marginRight = "0";
     }
     paintBar();
@@ -451,6 +455,12 @@
 
   function onOver(e) {
     if (!enabled) return;
+    // 🔴 鼠标落在我们自己的按钮上时，事件会被 shadow DOM retarget 到 host，
+    // `closest("video, img")` 于是返回 null。要是这里当成"离开媒体"去
+    // hide()，就变成：按钮刚出现就把自己赶走 → 鼠标回到图片又冒出来 →
+    // 来回闪（用户 m37230 报的"按钮和图片抢聚焦，一直在闪"）。
+    // closed shadow 从外部看只到 host，所以判 host 就够。
+    if (host && e.composedPath && e.composedPath().includes(host)) return;
     const el = e.target && e.target.closest ? e.target.closest("video, img") : null;
     if (!el) {
       if (target && !inBar) hide();

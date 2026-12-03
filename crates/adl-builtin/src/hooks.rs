@@ -44,7 +44,7 @@ const CONCURRENCY_RULES: &[(&str, usize)] = &[
     ("tencent", 1),
 ];
 
-/// 内置插件的执行体。四个行为固定按此顺序组合，不做通用插件串联。
+/// 内置插件的执行体。五个行为固定按此顺序组合，不做通用插件串联。
 ///
 /// `Debug` 手写：`notify` 是 `dyn Fn`，没法 derive（引擎那边打印 hook 时
 /// 只要知道"挂了没有"，不需要看闭包本身）。
@@ -54,7 +54,21 @@ pub struct BuiltinHooks {
     pub block_html: bool,
     pub ua_fixer: bool,
     pub notify_on_complete: bool,
-    /// `notify_on_complete` 为真时用来弹通知；为 `None` 就只跳过通知这一步。
+    /// 媒体守卫：下到 `.m3u8` / `.m4s` 却没有转换插件时提醒一句。
+    pub media_guard: bool,
+    /// 「转换插件现在能不能干活」——装了**并且**被放行 / 信任模式。
+    ///
+    /// 守卫不该自己去翻 plugins 目录：它跑在引擎的完成回调里，翻磁盘既慢
+    /// 又和「这单到底交给了谁」不一致。GUI 在重建钩子时知道得很清楚。
+    pub converter_present: bool,
+    /// 转换插件**装了没有**（不管放没放行）。
+    ///
+    /// 和 `converter_present` 分开是为了把话说明白：没装要去市场装，装好
+    /// 没放行只要点一下「允许」。两件事对用户是两种动作，混成一句"还差
+    /// 一步"等于让人去猜差的是哪一步。
+    pub converter_installed: bool,
+    /// `notify_on_complete` / `media_guard` 为真时用来弹通知；为 `None`
+    /// 就只跳过通知这一步。
     pub notify: Option<NotifyFn>,
 }
 
@@ -65,6 +79,9 @@ impl std::fmt::Debug for BuiltinHooks {
             .field("block_html", &self.block_html)
             .field("ua_fixer", &self.ua_fixer)
             .field("notify_on_complete", &self.notify_on_complete)
+            .field("media_guard", &self.media_guard)
+            .field("converter_present", &self.converter_present)
+            .field("converter_installed", &self.converter_installed)
             .field("notify", &self.notify.is_some())
             .finish()
     }
@@ -77,19 +94,38 @@ impl BuiltinHooks {
         block_html: bool,
         ua_fixer: bool,
         notify_on_complete: bool,
+        media_guard: bool,
     ) -> Self {
         Self {
             auto_concurrency,
             block_html,
             ua_fixer,
             notify_on_complete,
+            media_guard,
+            converter_present: false,
+            converter_installed: false,
             notify: None,
         }
     }
 
-    /// 四个行为全开（`notify` 仍需另挂，否则完成通知发不出去）。
+    /// 五个行为全开（`notify` 仍需另挂，否则通知发不出去）。
     pub fn all_enabled() -> Self {
-        Self::from_flags(true, true, true, true)
+        Self::from_flags(true, true, true, true, true)
+    }
+
+    /// 告诉守卫「转换插件在不在」。链式写法方便 GUI 一行构造。
+    pub fn with_converter(mut self, present: bool) -> Self {
+        self.converter_present = present;
+        if present {
+            self.converter_installed = true;
+        }
+        self
+    }
+
+    /// 告诉守卫「转换插件装了没有（不管放没放行）」。
+    pub fn with_converter_installed(mut self, installed: bool) -> Self {
+        self.converter_installed = installed;
+        self
     }
 
     /// 挂上通知出口。链式写法方便 GUI 侧一行构造。
@@ -140,8 +176,7 @@ fn host_of(url: &str) -> String {
 /// 原 JS 只分两档（`>= 1 MB` 显示 `x.x MB`，否则显示 `N 字节`，见
 /// `plugins/notify-on-complete/main.js:4-6`），这里补上 KB/GB —— 与
 /// `adl-app` 的 `human_size` 同格式，界面各处对数就不会出现两种写法。
-pub fn human_size(n: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+pub fn human_size(n: u64) -> String {    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = n as f64;
     let mut i = 0;
     while v >= 1024.0 && i < UNITS.len() - 1 {
@@ -227,7 +262,56 @@ impl Hooks for BuiltinHooks {
                 f("下载完成", &body);
             }
         }
+        // 媒体守卫：下下来的东西还得再加工一道，却没有能加工的插件。
+        //
+        // 这两种文件"下载成功"和"能看"是两件事：`.m3u8` 落盘只是几百字节的
+        // 播放列表，`.m4s` 是 B 站 dash 的视频分轨（没有声音）。用户
+        // m37230 直接问了"没装 ffmpeg 插件是不是会出问题" —— 是，而且
+        // 界面上完全看不出来，所以这里必须主动说一句（用户 m37250 选了
+        // 「内置一个小检测 + 提示去装」，不往本体里塞 33 MB 的 ffmpeg）。
+        if self.media_guard && !self.converter_present {
+            if let Some(what) = needs_converter(&c.path) {
+                if let Some(f) = &self.notify {
+                    // 装了没放行 / 压根没装，是两件事：前者点一下「允许」
+                    // 就行，后者得先去市场。混成一句"还差一步"等于让人猜。
+                    let body = if self.converter_installed {
+                        format!(
+                            "{}（{}）\n{}。转换插件装好了但还没放行——在这条任务上点「转 MP4」，弹窗里点「允许」就行。",
+                            c.path.display(),
+                            human_size(c.total),
+                            what
+                        )
+                    } else {
+                        format!(
+                            "{}（{}）\n{}。到「插件」页的插件市场装「媒体转换」，装好后在这条任务上点「转 MP4」。",
+                            c.path.display(),
+                            human_size(c.total),
+                            what
+                        )
+                    };
+                    f("还差一步才能用", &body);
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+/// 这个文件下下来之后是否还需要转换插件加工一道，需要的话返回一句人话原因。
+///
+/// 只认两种确凿的：`.m3u8`（播放列表，里面是分段地址，本身不是视频）与
+/// `.m4s`（B 站 dash 分轨，只有画面）。别去猜 `.ts`/`.mp4` ——
+/// 那些下完就能用，多嘴只会变成新的误报（超时那次教训，用户 m34428）。
+fn needs_converter(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "m3u8" => Some("这是播放列表，不是视频文件本身，直接打不开"),
+        "m4s" => Some("这是分开的视频轨，没有声音"),
+        _ => None,
     }
 }
 
@@ -251,7 +335,7 @@ mod tests {
     }
 
     fn concurrency_only() -> BuiltinHooks {
-        BuiltinHooks::from_flags(true, false, false, false)
+        BuiltinHooks::from_flags(true, false, false, false, false)
     }
 
     #[test]
@@ -293,7 +377,7 @@ mod tests {
 
     #[test]
     fn auto_concurrency_off_by_default_flag() {
-        let h = BuiltinHooks::from_flags(false, false, false, false);
+        let h = BuiltinHooks::from_flags(false, false, false, false, false);
         let mut p = plan_for("https://github.com/a.zip", 32);
         h.on_plan(&mut p).unwrap();
         assert_eq!(p.concurrency, 32, "关掉后不该动 plan");
@@ -301,7 +385,7 @@ mod tests {
 
     #[test]
     fn block_html_denies_html_body() {
-        let h = BuiltinHooks::from_flags(false, true, false, false);
+        let h = BuiltinHooks::from_flags(false, true, false, false, false);
 
         let v = h.on_response(0, 200, Some("text/html; charset=utf-8")).unwrap();
         assert!(matches!(v, ResponseVerdict::Deny { .. }), "200 + text/html 应拒绝");
@@ -322,7 +406,7 @@ mod tests {
 
     #[test]
     fn ua_fixer_sets_browser_ua_on_resolve_and_plan() {
-        let h = BuiltinHooks::from_flags(false, false, true, false);
+        let h = BuiltinHooks::from_flags(false, false, true, false, false);
 
         let cands = h.on_resolve("https://example.com/f.bin").unwrap();
         assert_eq!(cands.len(), 1);
@@ -335,7 +419,7 @@ mod tests {
         assert_eq!(p.user_agent, BROWSER_UA);
 
         // 关掉时不碰 UA，走 trait 默认（on_resolve 只回一个原样候选）
-        let off = BuiltinHooks::from_flags(false, false, false, false);
+        let off = BuiltinHooks::from_flags(false, false, false, false, false);
         let cands = off.on_resolve("https://example.com/f.bin").unwrap();
         assert!(cands[0].user_agent.is_none());
     }
@@ -344,7 +428,7 @@ mod tests {
     fn notify_on_complete_reports_path_and_size() {
         let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let s = sink.clone();
-        let h = BuiltinHooks::from_flags(false, false, false, true).with_notify(Arc::new(
+        let h = BuiltinHooks::from_flags(false, false, false, true, false).with_notify(Arc::new(
             move |title: &str, body: &str| {
                 s.lock().unwrap().push(format!("{title}|{body}"));
             },
@@ -367,7 +451,7 @@ mod tests {
         assert!(got[0].contains("5.0 MB"), "大小格式要对：{}", got[0]);
 
         // 关掉后不该发
-        let quiet = BuiltinHooks::from_flags(false, false, false, false);
+        let quiet = BuiltinHooks::from_flags(false, false, false, false, false);
         quiet
             .on_complete(&Completed {
                 path: std::path::PathBuf::from("x"),
@@ -380,8 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_ua_is_byte_exact() {
-        // 常量是用 `\` 折行写的，折行处必须正好留一个空格 —— 少/多一个空格
+    fn browser_ua_is_byte_exact() {        // 常量是用 `\` 折行写的，折行处必须正好留一个空格 —— 少/多一个空格
         // 在 UA 白名单站点上就是"能不能下"的区别，所以逐字节钉死。
         // 这里故意用 `concat!` 拼接，避免断言自己也被同一个折行规则带偏。
         assert_eq!(
@@ -416,5 +499,107 @@ mod tests {
         // 四个行为都不在 onBeforeRequest 上，默认实现必须放行
         let h = BuiltinHooks::all_enabled();
         assert_eq!(h.on_before_request(0, 0, 1023).unwrap(), Verdict::Allow);
+    }
+
+    /// 媒体守卫只在那两种"下下来也用不了"的扩展名上说话。
+    ///
+    /// 它靠的是"转换插件在不在"这个外部事实，所以三种组合都要验：
+    /// 缺插件 + 该提醒 → 说；插件在 → 闭嘴；不需要转换的扩展名 → 闭嘴。
+    #[test]
+    fn media_guard_speaks_only_when_converter_missing() {
+        use std::path::PathBuf;
+
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = sink.clone();
+        let guard_missing =
+            BuiltinHooks::from_flags(false, false, false, false, true).with_notify(Arc::new(
+                move |title: &str, body: &str| {
+                    s.lock().unwrap().push(format!("{title}|{body}"));
+                },
+            ));
+
+        // 缺插件 + .m3u8 → 提醒
+        guard_missing
+            .on_complete(&Completed {
+                path: PathBuf::from("E:\\dl\\playlist.m3u8"),
+                total: 412,
+                sha256: None,
+                url: String::new(),
+            })
+            .unwrap();
+        // 缺插件 + .m4s（B 站视频轨）→ 提醒，且正文点出"没有声音"
+        guard_missing
+            .on_complete(&Completed {
+                path: PathBuf::from("E:\\dl\\video.m4s"),
+                total: 25_914_546,
+                sha256: None,
+                url: String::new(),
+            })
+            .unwrap();
+        // 缺插件但下的是普通文件 → 不吭声
+        guard_missing
+            .on_complete(&Completed {
+                path: PathBuf::from("E:\\dl\\a.zip"),
+                total: 10,
+                sha256: None,
+                url: String::new(),
+            })
+            .unwrap();
+
+        let got: Vec<String> = sink.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "只有 .m3u8/.m4s 该提醒：{got:?}");
+        assert!(got[0].contains("playlist.m3u8") && got[0].contains("播放列表"));
+        assert!(got[1].contains("video.m4s") && got[1].contains("没有声音"));
+        assert!(
+            got[0].contains("插件市场"),
+            "要告诉用户去哪儿补这一步：{}",
+            got[0]
+        );
+
+        // 插件装上了 → 一句话都不说
+        let sink2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let s2 = sink2.clone();
+        let guard_present =
+            BuiltinHooks::from_flags(false, false, false, false, true)
+                .with_converter(true)
+                .with_notify(Arc::new(move |t: &str, b: &str| {
+                    s2.lock().unwrap().push(format!("{t}|{b}"));
+                }));
+        guard_present
+            .on_complete(&Completed {
+                path: PathBuf::from("E:\\dl\\playlist.m3u8"),
+                total: 412,
+                sha256: None,
+                url: String::new(),
+            })
+            .unwrap();
+        assert!(sink2.lock().unwrap().is_empty(), "装好插件后不该再骚扰");
+
+        // 守卫本身关掉 → 也不说
+        let sink3: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let s3 = sink3.clone();
+        let off = BuiltinHooks::from_flags(false, false, false, false, false).with_notify(
+            Arc::new(move |t: &str, b: &str| {
+                s3.lock().unwrap().push(format!("{t}|{b}"));
+            }),
+        );
+        off.on_complete(&Completed {
+            path: PathBuf::from("E:\\dl\\playlist.m3u8"),
+            total: 412,
+            sha256: None,
+            url: String::new(),
+        })
+        .unwrap();
+        assert!(sink3.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn needs_converter_matches_only_playlist_and_dash_video() {
+        use std::path::Path;
+        assert!(needs_converter(Path::new("a.m3u8")).is_some());
+        assert!(needs_converter(Path::new("A.M4S")).is_some(), "扩展名大小写不敏感");
+        assert!(needs_converter(Path::new("a.mp4")).is_none());
+        assert!(needs_converter(Path::new("a.ts")).is_none());
+        assert!(needs_converter(Path::new("noext")).is_none());
     }
 }

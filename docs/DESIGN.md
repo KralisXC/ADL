@@ -4780,7 +4780,118 @@ chrome.declarativeNetRequest.updateDynamicRules({
 `Referer` / `Origin` / `Cookie` 都是 forbidden header，只有 `declarativeNetRequest`
 能改。** 这条适用于所有防盗链的 CDN，不止 B 站。
 
-### 13.45 待续
+### 13.45 没有转换插件时，至少要说清楚差哪一步
+
+用户 m37230 直接问了：「如果我们没安装这个 ffmpeg 的插件我们下载 b 站那些视频还有
+m3u8 应该会出问题的吧？这个有治法吗？」答案是**会**，而且此前界面上完全看不出来：
+
+- `.m3u8` 下下来只是几百字节的**播放列表文本**，双击打不开；
+- B 站 dash 下的是**纯视频轨**（`.m4s` / 无声 mp4），能播但没有声音。
+
+用户 m37250 定了调子：「一些简单的内置没事但是我不想让软件太臃肿」——所以
+**不把 33 MB 的 ffmpeg 塞进本体**（那是「自带一个转换器」的方案，被否）。
+用户 m37291 选了 A + D：内置一个小检测 + 明确提示 + 一键跳去装。
+
+#### 13.45.1 守卫是内置插件，不是散落在引擎里的 if
+
+新增第五条内置插件 `com.adl.media-guard`（`crates/adl-builtin/src/plugins.rs` 的
+`CATALOG`），`fixed: false` / `enabled_by_default: true` / `hooks: ["onComplete"]`。
+它落在「内置插件 · 可调整」组，用户可以关掉，但不用装、不占体积（纯 Rust 判断
+扩展名）。执行体在 `crates/adl-builtin/src/hooks.rs`：
+
+```rust
+fn needs_converter(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "m3u8" => Some("这是播放列表，不是视频文件本身，直接打不开"),
+        "m4s" => Some("这是分开的视频轨，没有声音"),
+        _ => None,
+    }
+}
+```
+
+只认这两种扩展名：`.ts`（HLS 分片，装不装插件都放不了）、`.mp4`（可能本来就完好）
+都不猜。`onComplete` 尾部判 `media_guard && !converter_present` 才说话。
+
+#### 13.45.2 「装了没放行」和「压根没装」是两件事
+
+第一版只有 `converter_present: bool`，用户看到的是同一句「还差一步」。可是:
+
+- 没装 → 该去市场装；
+- 装了、但安全模式下没放行 → 该点一次「允许」，去市场等于让他装第二遍。
+
+所以拆成两个字段：`converter_present`（装了**且**放行 / 信任模式）、
+`converter_installed`（装了没有）。`build_hooks`（`crates/adl-gui/src/main.rs`）里
+一次算好：
+
+```rust
+let converter_present = plugins.contains(HLS_PLUGIN)
+    && (cfg.mode_trusted() || plugins.is_granted(HLS_PLUGIN));
+let converter_installed = plugins.contains(HLS_PLUGIN);
+```
+
+🔴 `a && b || c` 会按 `(a && b) || c` 结合 —— 信任模式下插件**没装**也会判成
+"在"，必须写括号。`PluginHooks::contains` 是为此新加的（问的是"真正加载进来
+的那一份"，不是磁盘上有没有目录：用户关掉插件，守卫就该重新开口）。
+
+#### 13.45.3 黄条画在「新建下载」窗，不画在任务里
+
+任务已经下完了才提示「还得转一下」，用户已经困惑过一次。提示要出现在**他要下
+这个文件的那一刻**——`crates/adl-gui/src/addwin.rs` 里判：
+
+```rust
+let wants_converter = {
+    let path = w.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    path.ends_with(".m3u8") || !w.audio.trim().is_empty()
+};
+```
+
+`w.audio` 非空就是 B 站 dash（扩展把音频轨一起传过来了，见 §13.44.2）。
+
+#### 13.45.4 三条把界面弄坏的坑（都实测踩过）
+
+1. 🔴 **不能用 `horizontal_wrapped` 再套 `right_to_left`**：换行时右边那段会被排到
+   **下一行的行首**，按钮直接压在第二行文字上（第一版「去插件市场…」糊在
+   「插件后，在这条任务上点…」上面）。必须给文字块一个算好的定宽（`text_w =
+   available_width - btn_w - 8`），按钮才有自己的位置。
+2. 🔴 **正文必须压成一行**（约 25 个汉字以内）：正文折成两行，黄条高度就超过
+   `BAR_EXTRA_H = 66.0`，底部「开始下载」被挤出窗口（实测过一次）。所以正文只
+   说"为什么打不开"，下一步动作交给按钮文案（「去插件市场…」/「去插件页…」）。
+3. 🔴 **窗口高度是按需发的**：`AddWin.size_for` 从 `bool` 改成 `f32`（记"上次设
+   成多少"），`want_h = 档位高度 + 有黄条时 BAR_EXTRA_H`，只在**变化那一帧**发
+   `ViewportCommand::InnerSize`。`with_max_inner_size` 同步放到 `MAX_H`，否则
+   黄条一出窗口就被夹回去。
+
+#### 13.45.5 「去插件市场」不能只改 tab
+
+市场页的自动拉取挂在 `plugins.rs` 的
+
+```rust
+let enter_market = t == PluginsTab::Market && self.plugins_tab != t;
+```
+
+——它判的是「用户点了分段控件、而且和上一次不同」。黄条直接把
+`self.plugins_tab` 设成 `Market`，那一帧判定等于"没有切换"，**清单永远不拉**，
+界面停在「还没有清单」（实测截图就是这个）。所以黄条那条路要自己发起：
+
+```rust
+if self.market_rx.is_none() && self.market_entries.is_empty() {
+    self.market_note = None;
+    self.market_rx = Some(market::start_fetch(&self.gui, self.market_url.clone()));
+}
+```
+
+已经有清单（用户之前逛过）就不重拉，省一次 GitHub 请求。同理「去插件页放行」
+送去 `PluginsTab::Installed` 并把 `plugin_snapshot_at` 拨老，强制重扫一次。
+
+#### 13.45.6 复用教训
+
+**「下完才发现用不了」是最难补救的一类提示。** 凡是"下载产物需要二次加工才能
+用"的情形（HLS 播放列表、dash 分轨、分卷压缩包、需要密码的加密包），都应该在
+**新建下载**这一步就把话说清楚，而不是等到完成回调里补一条消息。完成回调那条
+也要留着（用户可能从命令行/浏览器批量丢进来，没走弹窗）。
+
+### 13.46 待续
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
   交叉编译也不能替代：`eframe` 的 glow/wgpu 后端要链接平台图形库。
