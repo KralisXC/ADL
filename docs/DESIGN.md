@@ -5141,7 +5141,50 @@ DNR 的 `requestDomains: ["bilivideo.com","bilivideo.cn","mountaintoys.cn"]`、
 - 复用教训：**"虚拟滚动"不是换个 API 就完了**——坐标系、分组标题、内容总高，
   三样都要在预扫里一次算清，才不会"某些滚动位置是空的"。
 
-### 13.50 待续
+### 13.50 交付物：一次打包四样东西（2026-12-04）
+
+用户 m40483：「你清理一下项目其他的东西，让后重新弄一个浏览器插件zip和软件exe放文件夹，
+我准备上传浏览器插件了」—— 要的不是"随时能编出来"，而是**一个可以直接拿走的目录**。
+
+#### 13.50.1 目录形状
+
+`dist/ADL-0.2.5/` 四样平铺，不带子目录：
+
+| 文件 | 大小 | 用途 |
+|---|---|---|
+| `adl-gui.exe` | 11,564,064 | 图形界面本体（已签名，`FileVersion 0.2.5.0`） |
+| `adl.exe` | 3,414,560 | 命令行（同一份源码、同一张证书） |
+| `adl-browser-bridge-0.4.9.zip` | 39,974 | 浏览器扩展包，**zip 根目录直接是 manifest.json**，不能有外层文件夹，否则商店/开发者模式都认不出 |
+| `ADL-Setup-0.2.5.exe` | 30,007,288 | 安装包（内部同样签名，`FileVersion 0.2.5`） |
+
+#### 13.50.2 三个必须记住的坑
+
+1. **构建 release 前先清掉三个环境变量**：`CARGO_TARGET_DIR` / `CARGO_PROFILE_RELEASE_LTO` /
+   `CARGO_PROFILE_RELEASE_STRIP`。开发时为了快把它们设成 `probe\eguiprobe\target` + 关 LTO，
+   忘了清就会得到 14.1 MB 的调试式产物，而不是 11.0 MB 的发行版。
+2. **自签名 + 时间戳 ⇒ 同一份源码每次编出来的 sha256 都不同**。这次 `adl-gui.exe` 是
+   `82292e38…`，已发布 asset 是 `f267d965…`，大小一致、签名都 `Valid`。所以
+   "重编一遍能复现 Release 字节"是错的；要逐字节相同只能直接复用 Release 里的文件。
+3. **`cap.ps1` 依赖 `probe\shot.cs`，别顺手删 `probe` 里的 .cs/.ps1**。这次清理把 `shot.cs`
+   删掉了，截图立刻报 `Add-Type : Cannot bind parameter 'Path' … does not exist`。
+   已改成用 `cap2.cs`（`[Cap2]::Shot(outPath, pid, delayMs)`：设 DPI 感知 → 前置窗口 →
+   抓窗口矩形），少一个依赖。
+
+#### 13.50.3 清理的边界
+
+按"能不能再生成"划一刀，而不是按"看起来像不像是垃圾"：
+
+- **删**：`target/`（2.5 GB 构建缓存）、`probe/eguiprobe`（5.0 GB 快速构建目录）、
+  隔离 Edge 的 profile（`edge-bh*` 共 1.2 GB）、测试样本与产物（`probe\data`、`hlsg`、
+  `hlsout`、`mtest`、`burst-*`）、`dist\stage`、以及第三方参考源码
+  （`PowerShell-master` 65.9 MB、`6.43.18_0`）。合计约 8.5 GB。
+- **留**：`probe/` 里那十来个自己写的 C#/PS1 工具（截图、点击、列窗口）、
+  `probe/adl-index-priv.pem`（**扩展索引签名私钥，删了就再也签不出能被客户端接受的 index.json**）、
+  `certs/`（代码签名 pfx）、`scripts/`、`docs/`、`installer/`。
+- 复用教训：**清理前先给每个待删目录做一次 `Resolve-Path` 前缀校验**（必须 `E:\ADL\` 开头），
+  再删；否则一条写错的 `Remove-Item` 就是不可逆的事故。
+
+### 13.51 待续
 
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。
