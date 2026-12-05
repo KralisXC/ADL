@@ -736,6 +736,21 @@ fn spawn_auto_actions(
                 .collect()
         })
         .unwrap_or_default();
+    // 这条任务可能带了"配套音频轨"（音视频分离的站点）。
+    //
+    // 🔴 它决定了下面那把自动开关该不该拦：音视频分离的下载，落盘的那条
+    // 只是**视频轨**，单独放着就是一段没声音的画面。合并音轨不是"顺手转个
+    // 格式"，是让这次下载变得能看 —— 所以不能因为「自动转换」默认关着就
+    // 悄悄跳过，那等于把下载做坏（用户 m40900：装了转换插件，下下来还是
+    // 只有画面没有声音）。
+    let audio = {
+        let tasks = gui.tasks.lock().unwrap();
+        tasks
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.audio.clone())
+            .unwrap_or_default()
+    };
     let mut jobs: Vec<(String, String, String)> = Vec::new();
     for a in arr {
         let ext_list = a
@@ -758,7 +773,9 @@ fn spawn_auto_actions(
             continue;
         };
         if let Some(on) = auto_switch.get(plugin) {
-            if !on {
+            // 有配套音频轨的这一单不受"自动转换"开关管（见上面 `audio` 的注释）：
+            // 开关关着只该让"顺手转个格式"不发生，不该让成品缺声音。
+            if !on && audio.is_empty() {
                 continue;
             }
         }
@@ -835,16 +852,7 @@ fn spawn_auto_actions(
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    // 这条任务可能带了"配套音频轨"（音视频分离）。插件拿它
-    // 用 ffmpeg 拉下来、`-c copy` 合进同一个 mp4；没有就是空串。
-    let audio = {
-        let tasks = gui.tasks.lock().unwrap();
-        tasks
-            .iter()
-            .find(|t| t.id == id)
-            .and_then(|t| t.audio.clone())
-            .unwrap_or_default()
-    };
+    // `audio` 在上面就算好了（那把自动开关的放行判据要用它）。
     let payload = json!({
         "taskId": id,
         "url": url,
