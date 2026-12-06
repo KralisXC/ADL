@@ -825,10 +825,28 @@ fn spawn_auto_actions(
                     // `risk_explain` 自己已经带了句号，这里先削掉再接下一句，
                     // 否则界面上会出现「…这台机器。。下载已经完成…」。
                     let head = why.trim_end_matches(|c: char| c == '。' || c == '.');
+                    // 大标题先说这次要干什么（用户 m41095：光说"要权限"没人
+                    // 知道是干嘛用的）。有配套音频轨的那一单，落盘只是视频轨，
+                    // 合并才是让这次下载变得能看 —— 标题就直说这件事。
+                    let title = if audio.is_empty() {
+                        a.get("label")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("处理这个文件")
+                            .to_string()
+                    } else {
+                        "把音轨接上，做成能播的视频".to_string()
+                    };
+                    let what = std::path::Path::new(&r.path)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "这个文件".to_string());
                     q.push(crate::GrantReq {
                         plugin: plugin.to_string(),
                         name: pname,
-                        why: format!("{head}。下载已经完成了，要现在让它处理这个文件吗？"),
+                        title,
+                        what,
+                        why: format!("{head}。"),
                         action: action.to_string(),
                         task_id: id,
                     });

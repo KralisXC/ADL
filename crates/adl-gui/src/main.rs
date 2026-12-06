@@ -554,6 +554,13 @@ struct GrantAsk {
     plugin: String,
     /// 显示给人看的插件名（不是 id）
     name: String,
+    /// 大标题：这次到底要干什么，一句人话。
+    ///
+    /// 用户 m41095：「这个权限不知道是干什么的…我觉得可以加一个大标题写是要干什么」。
+    /// 光说"它要跑外部程序"没法让人判断该不该点允许 —— 得先说是为了哪件事。
+    title: String,
+    /// 这句话里要处理的具体对象（文件名），没有就给空串。
+    what: String,
     /// 它想要什么能力，人话（来自 manifest 的 `risk_explain`）
     why: String,
     /// 确认之后接的动作
@@ -567,6 +574,10 @@ struct GrantAsk {
 pub(crate) struct GrantReq {
     pub(crate) plugin: String,
     pub(crate) name: String,
+    /// 大标题：这次要干什么（见 `GrantAsk::title`）。
+    pub(crate) title: String,
+    /// 要处理的具体文件（显示用，可为空）。
+    pub(crate) what: String,
     pub(crate) why: String,
     pub(crate) action: String,
     pub(crate) task_id: u64,
@@ -1341,7 +1352,16 @@ impl App {
     }
 
     /// 拼一个「要危险能力」的确认框，`then` 是用户点「允许」之后接着做的事。
-    fn grant_prompt(&self, plugin: &str, then: GrantThen) -> GrantAsk {
+    ///
+    /// `title` 是这次要干什么（大标题），`what` 是具体对象（文件名之类）——
+    /// 用户 m41095：「这个权限不知道是干什么的…我觉得可以加一个大标题写是要干什么」。
+    fn grant_prompt(
+        &self,
+        plugin: &str,
+        title: String,
+        what: String,
+        then: GrantThen,
+    ) -> GrantAsk {
         let entry = self
             .plugin_snapshot
             .get("all")
@@ -1364,15 +1384,73 @@ impl App {
         GrantAsk {
             plugin: plugin.to_string(),
             name,
+            title,
+            what,
             why,
             then,
         }
     }
 
+    /// 插件在 `[[ui.actions]]` 里声明的中文名（`label`），找不到返回 `None`。
+    fn action_label(&self, plugin: &str, action: &str) -> Option<String> {
+        self.plugin_snapshot
+            .get("actions")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|a| {
+                        a.get("plugin").and_then(|v| v.as_str()) == Some(plugin)
+                            && a.get("id").and_then(|v| v.as_str()) == Some(action)
+                    })
+                    .and_then(|a| a.get("label"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+    }
+
+    /// 「作用于某个任务的动作」这次到底在干什么 —— `(大标题, 文件名)`。
+    ///
+    /// 有配套音频轨的那一单，标题直接说人话：用户此刻最需要知道的是
+    /// "这条下载还缺声音"，而不是插件叫什么名字。
+    fn task_action_words(&self, plugin: &str, action: &str, id: u64) -> (String, String) {
+        let name = snapshot(&self.gui)
+            .into_iter()
+            .find(|t| t.id == id)
+            .map(|t| display_name(&t))
+            .unwrap_or_default();
+        let has_audio = self
+            .gui
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.audio.clone())
+            .map(|a| !a.trim().is_empty())
+            .unwrap_or(false);
+        let title = if has_audio {
+            "把音轨接上，做成能播的视频".to_string()
+        } else {
+            self.action_label(plugin, action)
+                .unwrap_or_else(|| "处理这个文件".to_string())
+        };
+        let what = if name.trim().is_empty() {
+            "这个文件".to_string()
+        } else {
+            name
+        };
+        (title, what)
+    }
+
     fn run_action(&mut self, plugin: &str, action: &str) {
         if self.needs_grant(plugin) {
+            let title = self
+                .action_label(plugin, action)
+                .unwrap_or_else(|| "运行这个插件动作".to_string());
             let ask = self.grant_prompt(
                 plugin,
+                title,
+                String::new(),
                 GrantThen::Action {
                     action: action.to_string(),
                 },
@@ -1403,6 +1481,8 @@ impl App {
         if self.needs_grant(plugin) {
             let ask = self.grant_prompt(
                 plugin,
+                format!("运行命令：{command}"),
+                String::new(),
                 GrantThen::Command {
                     command: command.to_string(),
                 },
@@ -1439,8 +1519,11 @@ impl App {
     /// 结果从 `pending_notices` 回来，走的是和后台下载任务同一条通道。
     fn run_task_action(&mut self, plugin: &str, action: &str, id: u64) {
         if self.needs_grant(plugin) {
+            let (title, what) = self.task_action_words(plugin, action, id);
             let ask = self.grant_prompt(
                 plugin,
+                title,
+                what,
                 GrantThen::TaskAction {
                     action: action.to_string(),
                     task_id: id,
@@ -2288,6 +2371,8 @@ impl eframe::App for App {
             self.grant_ask = Some(GrantAsk {
                 plugin: g.plugin,
                 name: g.name,
+                title: g.title,
+                what: g.what,
                 why: g.why,
                 then: GrantThen::TaskAction {
                     action: g.action,
@@ -4101,14 +4186,20 @@ impl App {
                 ui.set_opacity(a);
                 ui.set_width(440.0);
                 if let Some(ask) = self.grant_ask.as_ref() {
-                    adl_ui::widgets::section_title(
-                        ui,
-                        &format!("允许「{}」运行吗？", ask.name),
-                    );
+                    // 大标题先说这次要干什么（用户 m41095）。
+                    adl_ui::widgets::section_title(ui, &ask.title);
+                    if !ask.what.trim().is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(&ask.what)
+                                .size(12.5)
+                                .color(pal().muted),
+                        );
+                    }
                     ui.add_space(10.0);
                     adl_ui::widgets::hint(
                         ui,
-                        "这个动作需要运行程序或读写文件，默认是不允许的。",
+                        &format!("要让「{}」来做这件事，它需要下面这些能力：", ask.name),
                     );
                     ui.add_space(6.0);
                     // 它想要什么，说人话（manifest 里的 risk_explain）。

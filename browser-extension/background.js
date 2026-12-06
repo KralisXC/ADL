@@ -577,8 +577,15 @@ async function ensureRefererRule() {
  * 用户 m36047 的「能拿到最高就拿最高，拿不到就降级」就是靠这个自然达成的，
  * 不需要我们猜。
  */
-function pickTrack(list) {
-  if (!Array.isArray(list) || list.length === 0) return null;
+/**
+ * 按"画质优先、编码次之"排好序，取前 `limit` 个候选。
+ *
+ * 以前只取第 1 个（`pickTrack` 的单条版本），它挂了就得等下一轮全新
+ * `playurl` 才有新地址 —— 而每一轮都要一次接口往返，这就是"解析很慢"
+ * （用户 m41095）的主要来源。一次拿几个候选并发探，命中率立刻不一样。
+ */
+function rankTracks(list, limit) {
+  if (!Array.isArray(list) || list.length === 0) return [];
   const rank = (c) => {
     const s = String(c || "").toLowerCase();
     if (s.indexOf("avc1") === 0) return 0;
@@ -592,18 +599,53 @@ function pickTrack(list) {
     if (d !== 0) return d;
     return (b.bandwidth | 0) - (a.bandwidth | 0);
   });
-  const x = sorted[0];
-  // `baseUrl`（新版）与 `base_url`（老版）都出现过，取到哪个用哪个。
-  const url = x.baseUrl || x.base_url;
-  if (!url) return null;
-  return {
-    url,
-    id: x.id | 0,
-    codecs: x.codecs || "",
-    width: x.width | 0,
-    height: x.height | 0,
-    bandwidth: x.bandwidth | 0,
-  };
+  const out = [];
+  const seen = new Set();
+  for (const x of sorted) {
+    // `baseUrl`（新版）与 `base_url`（老版）都出现过，取到哪个用哪个。
+    const url = x.baseUrl || x.base_url;
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      url,
+      id: x.id | 0,
+      codecs: x.codecs || "",
+      width: x.width | 0,
+      height: x.height | 0,
+      bandwidth: x.bandwidth | 0,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * 并发探一批候选，**第一个满足 `ok(状态码)` 的立刻返回**（不等奖最慢的那个）。
+ *
+ * 视频轨要 206、音频轨 200 也算，所以判据由调用方给。全都不行返回 null。
+ * `probeTrack` 自己吞异常返回 0，这里不会 reject。
+ */
+function firstReachable(cands, ok) {
+  if (!cands.length) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let left = cands.length;
+    let done = false;
+    cands.forEach((c) => {
+      probeTrack(c.url).then((st) => {
+        if (done) return;
+        if (ok(st)) {
+          done = true;
+          resolve(c);
+          return;
+        }
+        left -= 1;
+        if (left === 0) {
+          done = true;
+          resolve(null);
+        }
+      });
+    });
+  });
 }
 
 /** BV 号 → { url, audio, out, size, quality }。拿不到就抛错，由调用方报告。 */
@@ -639,7 +681,7 @@ async function resolveMediaOnce(bvid) {
   let lastErr = "";
   let bestV = null;
   let bestA = null;
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 6; i++) {
     if (bestV && bestA) break;
     const play = await siteApi(
       `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
@@ -650,16 +692,17 @@ async function resolveMediaOnce(bvid) {
       // 付费/大会员专享、地区限制之类，换多少个 CDN 都没用，直接报。
       throw new Error("这条视频没有给出可下载的分轨地址（可能需要大会员或受地区限制）");
     }
-    if (!bestV) {
-      const v = pickTrack(dash.video);
-      // 视频轨必须 206（ADL 分片下载要 Range），200 的节点要到也用不了。
-      if (v && (await probeTrack(v.url)) === 206) bestV = v;
-    }
-    if (!bestA) {
-      const a = pickTrack(dash.audio);
-      // 音频轨交给 ffmpeg 整段拉，200 也行。
-      if (a && (await probeTrack(a.url)) > 0) bestA = a;
-    }
+    // 一次拿前几个候选（同画质不同编码 / 同画质不同节点），并发探、谁先通
+    // 用谁 —— 而不是"只看第 1 条，挂了等下一轮"。视频轨必须 206（ADL 分片
+    // 下载要 Range），音频轨交给 ffmpeg 整段拉，200 也行。
+    const vCands = bestV ? [] : rankTracks(dash.video, 4);
+    const aCands = bestA ? [] : rankTracks(dash.audio, 3);
+    const [v, a] = await Promise.all([
+      firstReachable(vCands, (st) => st === 206),
+      firstReachable(aCands, (st) => st > 0),
+    ]);
+    if (!bestV && v) bestV = v;
+    if (!bestA && a) bestA = a;
     if (bestV && bestA) break;
     lastErr = `CDN 节点都连不上（已试 ${i + 1} 个）`;
   }
