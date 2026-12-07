@@ -430,7 +430,7 @@ impl App {
         // 在闭包里写配置容易死锁（同一把 Mutex 重复 lock）。
         let mut toggle: Option<(String, bool)> = None;
         // 卸载同理：先记下 id，卡片全部画完再动配置和磁盘。
-        let mut uninstall: Option<String> = None;
+        let mut uninstall: Option<(String, String, String)> = None;
 
         // 分三组显示（用户 m30554 / m30651：「内置的也把可调整和不可调整的分开，
         // 就如同已安装插件与内置插件那样，只是再加一个细分」）：
@@ -518,6 +518,15 @@ impl App {
                 // 权限是"声明"，不等于授权：safe 模式下 Transform 类 hook 不生效，
                 // 所以同时显示"声明了几个"和"当前生效几个"。
                 let perms = permission_labels(p.get("permissions"));
+                // 已经打过卸载标记、等下次启动删目录的那些（用户 m43272）。
+                let pending_gone = self
+                    .gui
+                    .cfg
+                    .lock()
+                    .unwrap()
+                    .pending_uninstall
+                    .iter()
+                    .any(|x| x == id);
 
                 adl_ui::widgets::card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -540,7 +549,11 @@ impl App {
                             );
                         }
                         ui.add_space(6.0);
-                        if !enabled {
+                        if pending_gone {
+                            // 标记打上了但还没删：不显示「已停用」，那会让人以为
+                            // 是自己关的。单独一个徽章说明"等重启"。
+                            adl_ui::widgets::badge(ui, "待卸载", pal().warn);
+                        } else if !enabled {
                             adl_ui::widgets::badge(ui, "已停用", pal().muted);
                         } else if trusted {
                             adl_ui::widgets::badge(ui, "信任模式", pal().warn);
@@ -629,21 +642,36 @@ impl App {
 
                     // 卸载：只对用户自己装的插件开放（内置的删了程序就残了）。
                     // 点下去**不会立刻删目录** —— 用户 m15179 明确要求等重启，
-                    // 怕它此刻还在跑。这里只打标记，下次启动统一清。
+                    // 怕它此刻还在跑；m43272 又补了一句「卸载后给标记但是不关闭
+                    // 插件，反正我们都是重启后自动卸载的」。所以这里只弹确认框，
+                    // 确认后打标记，插件照常跑完这一轮。
                     if can_toggle {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .small_button("卸载…")
-                                .on_hover_text("立刻停用，下次启动 ADL 时删除插件目录")
-                                .clicked()
-                            {
-                                uninstall = Some(id.to_string());
+                            if pending_gone {
+                                adl_ui::widgets::hint(
+                                    ui,
+                                    "已打上卸载标记，重启 ADL 后目录会被删除。",
+                                );
+                            } else {
+                                if ui
+                                    .small_button("卸载…")
+                                    .on_hover_text("打上卸载标记，下次启动 ADL 时删除插件目录")
+                                    .clicked()
+                                {
+                                    let dir = p
+                                        .get("dir")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    uninstall =
+                                        Some((id.to_string(), name.to_string(), dir));
+                                }
+                                adl_ui::widgets::hint(
+                                    ui,
+                                    "卸载后不再加载，插件目录会在下次启动时删除。",
+                                );
                             }
-                            adl_ui::widgets::hint(
-                                ui,
-                                "卸载后立即停用，插件目录会在下次启动时删除。",
-                            );
                         });
                     }
 
@@ -676,29 +704,10 @@ impl App {
             }
         }
 
-        // 卸载：立刻停用 + 记进 `pending_uninstall`，磁盘等下次启动再动。
-        if let Some(id) = uninstall {
-            let mut cfg = self.gui.cfg.lock().unwrap();
-            // 停用 + 记标记：停用让它这一轮就不再跑，标记让下次启动删目录。
-            cfg.plugins
-                .insert(id.clone(), adl_app::config::PluginCfg { enabled: false });
-            if !cfg.pending_uninstall.iter().any(|x| x == &id) {
-                cfg.pending_uninstall.push(id.clone());
-            }
-            if let Err(e) = cfg.save() {
-                drop(cfg);
-                self.set_status(format!("保存卸载标记失败: {e}"), true);
-            } else {
-                let new_cfg = cfg.clone();
-                drop(cfg);
-                // 重建 hooks：这个插件从这一刻起就不在进程里了。
-                *self.gui.hooks.lock().unwrap() = build_hooks(&new_cfg);
-                self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
-                self.set_status(
-                    format!("已卸载插件 {id}（目录将在下次启动时删除）"),
-                    false,
-                );
-            }
+        // 卸载：只弹确认框。真正的标记在确认之后（`show_uninstall_modal`），
+        // 这里不动配置 —— 用户 m43272 要的是"点卸载先确认"。
+        if let Some((id, name, dir)) = uninstall {
+            self.uninstall_ask = Some(UninstallAsk { id, name, dir });
         }
             }
             PluginsTab::Market => {

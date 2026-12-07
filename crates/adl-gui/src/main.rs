@@ -352,6 +352,8 @@ struct App {
     del_ask: Option<DeleteAsk>,
     // 插件要危险能力时的确认弹窗（None = 不显示；用户 m32088）
     grant_ask: Option<GrantAsk>,
+    // 卸载插件确认弹窗（None = 不显示；用户 m43272）
+    uninstall_ask: Option<UninstallAsk>,
     // 提示
     status: Option<(String, bool, Instant)>,
     // 插件 UI 缓存
@@ -539,6 +541,20 @@ struct DeleteAsk {
     delete_files: bool,
     /// 是否记住这次选择
     remember: bool,
+}
+
+/// 卸载插件前的确认。
+///
+/// 用户 m43272：「点卸载的确认弹窗」—— 卸载是不可逆的（目录会被删掉），
+/// 但**不会立刻生效**：点确认只是打标记，插件照常跑完这一轮，下次启动
+/// 才删目录（同一条消息：「卸载后给标记但是不关闭插件，反正我们都是
+/// 重启后自动卸载的」）。
+struct UninstallAsk {
+    id: String,
+    /// 显示用的人类可读名（不是 id）
+    name: String,
+    /// 插件目录，弹窗里给用户看一眼到底要删哪儿
+    dir: String,
 }
 
 /// 批量删除前的确认（多选管理，用户 m25107：「没有任务列表的多选管理」）。
@@ -845,6 +861,10 @@ impl App {
         // 要求就是"等整个软件重启后再删"。这里是启动路径，插件还没加载，
         // 删起来安全。
         run_pending_uninstall(&gui);
+        // 用户自己删了插件目录（在资源管理器里直接删），配置里那条开关记录
+        // 会留下来，插件市场就一直把它算成「已安装」、再也不给安装按钮
+        // （用户 m43272：「删除插件后重启还是已安装的 bug」）。启动时对一遍账。
+        prune_missing_plugins(&gui);
 
         // ADL_TAB 仅用于开发/截图脚本直达某个页面，不写进文档：
         //   home | tasks | plugins | notices | terminal | settings | add | plugin:<pluginId>:<pageId>
@@ -934,6 +954,7 @@ impl App {
             close_ask: None,
             del_ask: None,
             grant_ask: None,
+            uninstall_ask: None,
             status: None,
             plugin_snapshot: json!({}),
             plugin_snapshot_at: Instant::now() - Duration::from_secs(3600),
@@ -1958,6 +1979,15 @@ impl eframe::App for App {
                     self.closing = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                "restart" => {
+                    // 退出并重启（用户 m43272）。和设置页"改了要重启"走同一条
+                    // 路：`restart_on_exit` 由 `on_exit` 消费，在进程真正退出
+                    // 之后再拉起新的一份 —— 先拉的话新进程会撞上还没释放的
+                    // 单实例锁（那个坑在自动更新里踩过）。
+                    self.closing = true;
+                    self.restart_on_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 _ => {}
             }
         }
@@ -2625,6 +2655,8 @@ impl eframe::App for App {
             4
         } else if self.grant_ask.is_some() {
             5
+        } else if self.uninstall_ask.is_some() {
+            6
         } else {
             0
         };
@@ -2654,6 +2686,11 @@ impl eframe::App for App {
         // 插件要危险能力：单次确认（用户 m32088 / m32176）
         if self.grant_ask.is_some() {
             self.show_grant_modal(&ctx);
+        }
+
+        // 卸载插件确认（用户 m43272）
+        if self.uninstall_ask.is_some() {
+            self.show_uninstall_modal(&ctx);
         }
 
         // 上次没正常退出：问要不要继续用安全启动（用户 m42187）
@@ -4407,6 +4444,93 @@ impl App {
             }
             GrantThen::Command { command } => self.do_run_command(&ask.plugin, &command),
         }
+    }
+
+    /// 卸载插件前的确认框（用户 m43272：「点卸载的确认弹窗」）。
+    ///
+    /// 确认之后**只打标记**：写进 `cfg.pending_uninstall`，插件这一轮照常
+    /// 跑完（用户同一条消息：「卸载后给标记但是不关闭插件，反正我们都是
+    /// 重启后自动卸载的」）。目录由下次启动的 `run_pending_uninstall` 删。
+    fn show_uninstall_modal(&mut self, ctx: &egui::Context) {
+        let mut go = false;
+        let mut cancel = false;
+
+        let a = self.fade.alpha(FADE_SECS);
+        let resp = egui::Modal::new(egui::Id::unique("adl_uninstall_modal"))
+            .frame(fade_frame(ctx, a))
+            .backdrop_color(fade_color(egui::Color32::from_black_alpha(100), a))
+            .show(ctx, |ui| {
+                ui.set_opacity(a);
+                ui.set_width(430.0);
+                adl_ui::widgets::section_title(ui, "卸载插件");
+                ui.add_space(10.0);
+                if let Some(ask) = self.uninstall_ask.as_ref() {
+                    adl_ui::widgets::hint(
+                        ui,
+                        &format!("将卸载「{}」。", ask.name),
+                    );
+                    ui.add_space(6.0);
+                    // 把"到底删哪儿"摆出来：插件目录是用户自己可能放东西的地方，
+                    // 只说"删掉"容易让人以为连配置一起没了。
+                    if !ask.dir.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(&ask.dir)
+                                .font(egui::FontId::monospace(11.5))
+                                .color(pal().muted),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    adl_ui::widgets::hint(
+                        ui,
+                        "确认后只是打上卸载标记，插件这次照常跑完；\
+                         插件目录会在下次启动 ADL 时删除。",
+                    );
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("卸载").clicked() {
+                        go = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if resp.should_close() {
+            cancel = true;
+        }
+        if cancel {
+            self.uninstall_ask = None;
+            return;
+        }
+        if !go {
+            return;
+        }
+        let Some(ask) = self.uninstall_ask.take() else {
+            return;
+        };
+        let id = ask.id;
+
+        // 只写标记，不动 `cfg.plugins` 的开关、也不重建 hooks —— 用户明确
+        // 要"卸载后不关闭插件"。插件会一直跑到这次进程结束，下次启动
+        // `build_hooks` 时它的目录已经没了，自然就不在列表里。
+        let mut cfg = self.gui.cfg.lock().unwrap();
+        if !cfg.pending_uninstall.iter().any(|x| x == &id) {
+            cfg.pending_uninstall.push(id.clone());
+        }
+        if let Err(e) = cfg.save() {
+            drop(cfg);
+            self.set_status(format!("保存卸载标记失败: {e}"), true);
+            return;
+        }
+        drop(cfg);
+        // 快照要刷：卡片上得出现"待卸载"的标记，否则用户不知道标记打上了。
+        self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
+        self.set_status(
+            format!("已标记卸载 {id}（目录将在下次启动时删除）"),
+            false,
+        );
     }
 
     /// 把 `bulk_convert` 里的任务逐个交给插件；已经放行过就不必再弹框。
@@ -7831,22 +7955,81 @@ fn run_pending_uninstall(gui: &Arc<Gui>) {
     };
 
     let mut still: Vec<String> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
     for id in ids {
         // 目录名不一定等于插件 id（manifest 里 id 和文件夹名可以不一样），
         // 所以扫一遍目录、按各自的 plugin.toml 里的 id 匹配。
         let dir = find_plugin_dir(&root, &id).unwrap_or_else(|| root.join(&id));
         if !dir.exists() {
+            // 目录本来就不在了：标记也该清掉，否则它会在 `pending_uninstall`
+            // 里越攒越多，插件市场那边还会一直把它算进「已安装」。
+            gone.push(id);
             continue;
         }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             eprintln!("[plugin] 删除插件目录失败 {}: {e}", dir.display());
             still.push(id);
+        } else {
+            gone.push(id);
         }
     }
 
     let mut cfg = gui.cfg.lock().unwrap();
     cfg.pending_uninstall = still;
+    // 🔴 目录删掉了，`cfg.plugins` 里那条开关记录也必须一起删。
+    //
+    // 插件市场的「已安装」判据是"磁盘上有目录" ∪ `cfg.plugins` 的键。目录
+    // 已经没了、键还留着的话，那一行会永远显示「已安装」、按钮永远不出现
+    // —— 用户 m43272 报的「删除插件后重启还是已安装的」就是这个。
+    for id in &gone {
+        cfg.plugins.remove(id);
+    }
     let _ = cfg.save();
+}
+
+/// 配置里记着、但磁盘上已经没有对应目录的插件，把记录清掉。
+///
+/// 三种情况会留下这种"幽灵记录"：
+///   1. 用户在资源管理器里直接删了插件目录（最常见，也是 m43272 报的那个）；
+///   2. 卸载标记打完、目录删成功了，但写配置那一步失败；
+///   3. 老版本留下的、`cfg.plugins` 里塞过的 id。
+///
+/// 不清的后果是插件市场那一行永远显示「已安装」、安装按钮永远不出现 ——
+/// 因为「已安装」的判据是「磁盘上有目录」∪「`cfg.plugins` 里有键」。
+///
+/// 只清**用户自己装的**（内置插件的 id 不在 `plugins_root` 下，也不该被清）。
+fn prune_missing_plugins(gui: &Arc<Gui>) {
+    let Some(root) = plugins_root() else {
+        return;
+    };
+    let mut cfg = gui.cfg.lock().unwrap();
+    if cfg.plugins.is_empty() {
+        return;
+    }
+    let on_disk: Vec<String> = {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let mut v = Vec::new();
+        for e in rd.flatten() {
+            let mf = e.path().join(adl_plugin::MANIFEST_FILE);
+            if let Ok(m) = adl_plugin::Manifest::load(&mf) {
+                v.push(m.id);
+            }
+        }
+        v
+    };
+    let before = cfg.plugins.len();
+    cfg.plugins.retain(|id, _| {
+        // 内置插件（`com.adl.*`）本来就没有目录，不能按"磁盘上没有"清掉。
+        if adl_builtin::CATALOG.iter().any(|b| b.id == id) {
+            return true;
+        }
+        on_disk.iter().any(|d| d == id)
+    });
+    if cfg.plugins.len() != before {
+        let _ = cfg.save();
+    }
 }
 
 /// 在插件根目录里按 manifest 的 id 找对应文件夹。
@@ -8370,8 +8553,13 @@ fn build_tray() -> (Option<TrayIcon>, String) {
 fn build_tray_inner(use_guid: bool) -> Option<TrayIcon> {
     let menu = Menu::new();
     let show = MenuItem::with_id("show", "显示主界面", true, None);
+    // 用户 m43272：「托盘右键菜单加一个退出并重启的按钮」。
+    // 场景就是插件卸载：标记打上了，但目录要等下次启动才删 —— 与其让用户
+    // 自己去任务管理器结束进程，不如给一个"现在就重启"的入口。
+    let restart = MenuItem::with_id("restart", "退出并重启", true, None);
     let quit = MenuItem::with_id("quit", "退出", true, None);
     let _ = menu.append(&show);
+    let _ = menu.append(&restart);
     let _ = menu.append(&quit);
     let mut b = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
