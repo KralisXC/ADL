@@ -25,6 +25,13 @@ history.json
 /PowerShell-master
 # ffmpeg 二进制（67 MB，只走 Releases 的 zip 包分发，不入库）
 /plugins/com.kralisxc.media-converter/bin/
+# 开发日志与截图：本地保留，不发布
+/docs/DESIGN.md
+/docs/images/
+
+# 第三方插件源码：只从 adl-extensions 的 Releases 分发，本仓库不带
+/plugins/com.kralisxc.media-converter/
+
 # 插件打包产物（走 adl-extensions 的 Releases）
 /dist
 

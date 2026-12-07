@@ -315,7 +315,7 @@ adl.onUiRender(() => ({
 
 > 「固定常开」和「默认开」是两件事：前者界面上连开关都不画，后者只是初始值、用户仍能关。目前只有完成通知可以关。
 
-外部插件在另一个仓库：[**KralisXC/adl-extensions**](https://github.com/KralisXC/adl-extensions)。目前有一个 `com.kralisxc.media-converter`（ffmpeg 无损转封装 / 抽音轨 / m3u8 与 dash 合成 MP4）。
+外部插件在另一个仓库：[**KralisXC/adl-extensions**](https://github.com/KralisXC/adl-extensions)。目前有一个 `com.kralisxc.media-converter`（ffmpeg 无损转封装 / 抽音轨 / m3u8 与 dash 合成 MP4），在本体的「插件」页里直接从插件市场装。
 
 ---
 
@@ -376,7 +376,7 @@ browser-extension/  Edge / Chromium 扩展（MV3）
 plugins/            插件源码（不进安装包，由插件市场分发）
 installer/          Inno Setup 脚本
 scripts/            签名、打安装包、索引签发
-docs/               设计文档、变更清单、截图
+docs/               变更清单
 ```
 
 引擎与界面之间只有三层契约：`Hooks` trait（下载管线上的 9 个观察/拦截/改写点）、`Progress`（进度快照）、`DownloadOptions`（一次下载的全部参数）。插件、内置插件、界面都实现同一套 `Hooks`，所以「内置功能也是插件」不是口号。
@@ -387,7 +387,6 @@ docs/               设计文档、变更清单、截图
 
 | 文档 | 内容 |
 |---|---|
-| [docs/DESIGN.md](docs/DESIGN.md) | 设计文档：架构、引擎、插件系统、UI 契约、浏览器接管、依赖与构建、里程碑、已验证的技术假设、风险清单，以及按小节记录的每一轮改动与踩坑 |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | 变更清单：按时间倒序，一行一条，只写用户能感知的变化 |
 | [browser-extension/README.md](browser-extension/README.md) | 扩展的权限说明、接管策略、消息协议、版本记录 |
 | [plugins/README.md](plugins/README.md) | 插件开发说明 |
