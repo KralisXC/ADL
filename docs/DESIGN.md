@@ -5366,7 +5366,50 @@ struct GrantAsk {
 "需要运行外部程序"是能力描述，用户没法拿它做判断；"把音轨接上，做成能播的视频"
 才是他在做的事。凡是要用户点"允许"的地方，先回答"你正在帮我做哪一步"。
 
-### 13.53 待续
+### 13.53 安装包里不塞插件（2026-12-07）
+
+用户 m41415：
+
+> 其实我们这个exe安装包不用压缩这个plugins这个里面的插件，就是用户自己安装的插件。
+> 把这个插件上传到插件市场就行了到时候让用户自己下就行了。
+
+#### 13.53.1 问题的量级
+
+`plugins\com.kralisxc.media-converter\` 是 68.4 MB，其中 `ffmpeg.exe` 33.5 MB、
+`ffprobe.exe` 33.2 MB、9 个 MinGW 运行时 DLL —— 全是那个插件自己带的。安装包原本
+`Source: "{#StagingDir}\plugins\*"` 整目录打进去，结果一个 11 MB 的程序配了
+**28.6 MB** 的安装包，多出来的体积是给**还没决定要不要转码**的用户预装的转码器。
+
+#### 13.53.2 改法：安装包只带程序，插件交给市场
+
+- `installer/adl.iss` 删掉 `Source: "{#StagingDir}\plugins\*"`，`[Files]` 只留
+  `adl-gui.exe` / `adl.exe` / `LICENSE` / `README.md` / `browser-extension\*`。
+- 新增 `[Dirs]` 一条 `Name: "{app}\plugins"` —— **建空目录**。理由：`load_dir()`
+  读不到目录时只 `eprintln!` 然后返回空列表，不会崩，但插件市场首次安装要往这个
+  路径写东西，父目录不存在就得先 `create_dir_all`；装的时候就建好，后面省一层。
+- `scripts/build-installer.ps1` 的暂存阶段不再 `New-Item ... 'plugins'`、不再拷
+  `plugins\*`，改成一并打印 `browser-extension` 的体积。
+
+体积：**28.6 MB → 6.5 MB**。
+
+#### 13.53.3 顺带碰到的两个坑
+
+1. 🔴 **`build-installer.ps1` 必须带 UTF-8 BOM**。用 `edit` 工具改完这个文件后
+   BOM 丢了（首字节变成 `35 20 65 68` = `# E`），`powershell -File` 就按 GBK 读
+   中文注释，报 `UnexpectedToken` 而完全看不出是编码问题。修法：
+   `[System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($true)))`。
+2. 🔴 **静默装到自定义目录要先杀进程**。`InitializeSetup()` 里 `tasklist` 命中
+   `adl-gui.exe` 会弹 `MsgBox`，`/VERYSILENT` 下这个框没人点 → 安装器退出码 **1**、
+   什么也不装、日志也没有。杀干净再装，`exit=0`。
+
+#### 13.53.4 复用教训
+
+**"顺手装上"和"按需下载"是两种不同的产品承诺。** 装机包里预置一个大依赖，
+等于替用户决定了"你一定会用到它"，而绝大多数人第一次打开只是想下个文件。
+把选择权交回用户，安装包小四倍，插件市场那条链路也顺带被真正用起来 ——
+不然它永远只是个摆设。
+
+### 13.54 待续
 
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。

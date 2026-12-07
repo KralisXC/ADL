@@ -70,7 +70,6 @@ Step '准备暂存目录'
 $stage = Join-Path $root 'dist\stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $stage 'plugins') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'browser-extension') | Out-Null
 
 Copy-Item (Join-Path $rel 'adl-gui.exe') $stage -Force
@@ -78,11 +77,9 @@ Copy-Item (Join-Path $rel 'adl.exe') $stage -Force
 Copy-Item (Join-Path $root 'LICENSE') $stage -Force
 Copy-Item (Join-Path $root 'README.md') $stage -Force
 
-# 插件：整目录拷，但跳过 .git / 笔记之类（用户装的插件不在仓库里，
-# 这里拷的是随程序分发的六个内置/示例插件）。
-Get-ChildItem (Join-Path $root 'plugins') -Directory | ForEach-Object {
-    Copy-Item $_.FullName (Join-Path $stage 'plugins') -Recurse -Force
-}
+# 不带 plugins：扩展插件由用户从插件市场自己装（用户要求，见 docs/DESIGN.md §13.53）。
+# 安装包里一个第三方插件都不塞 —— media-converter 那 68 MB 的 ffmpeg 是它自带的，
+# 跟着安装包走会让下载体积白白翻三倍。
 Copy-Item (Join-Path $root 'browser-extension\*') (Join-Path $stage 'browser-extension') -Recurse -Force
 
 # 打包前把不该发的东西清掉：调试符号、备份、编辑器临时文件。
@@ -94,7 +91,7 @@ $totalMb = ($files | Measure-Object -Sum Length).Sum / 1MB
 Write-Host ("暂存完成：{0} 个文件，{1:N1} MB" -f $files.Count, $totalMb)
 Write-Host ("  adl-gui.exe  {0:N1} MB" -f ((Get-Item (Join-Path $stage 'adl-gui.exe')).Length / 1MB))
 Write-Host ("  adl.exe      {0:N1} MB" -f ((Get-Item (Join-Path $stage 'adl.exe')).Length / 1MB))
-Write-Host ("  plugins      {0:N1} MB（大部分是 media-converter 自带的 ffmpeg）" -f ((Get-ChildItem (Join-Path $stage 'plugins') -Recurse -File | Measure-Object -Sum Length).Sum / 1MB))
+Write-Host ("  browser-extension  {0:N1} KB" -f ((Get-ChildItem (Join-Path $stage 'browser-extension') -Recurse -File | Measure-Object -Sum Length).Sum / 1KB))
 
 # ── 3. 签名 ─────────────────────────────────────────────────────────
 if (-not $NoSign) {

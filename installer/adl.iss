@@ -96,10 +96,19 @@ Source: "{#StagingDir}\adl-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\adl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StagingDir}\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StagingDir}\browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 开发期残留（.pdb / 别的东西）一律不打包 —— 暂存目录是白名单制的，
 ; 见 build-installer.ps1。
+;
+; 安装包里**不带 plugins**：扩展插件一律由用户在「插件」页的插件市场自己装
+; （用户要求，见 docs/DESIGN.md §13.53）。media-converter 那 68 MB 的 ffmpeg
+; 是它自带的，跟着安装包走会让下载体积白白翻三倍。
+
+[Dirs]
+; 只建一个空目录，让安装完就有地方放插件、也让「打开插件目录」能点。
+; 不存在的目录插件加载会静默返回空列表（`load_dir` 读不到就 eprintln 后返回），
+; 建好之后市场首次安装就不必担心父目录不存在。
+Name: "{app}\plugins"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

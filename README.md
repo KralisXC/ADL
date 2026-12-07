@@ -96,6 +96,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 
 安装包顺带写 `adl://` 协议和原生消息宿主注册项，装完立刻能从浏览器拉起；Edge 扩展的强制安装项由 `adl.iss` 里的 `EdgeExtPublished` 开关控制（未上架前设 0，否则只会让 Edge 报错）。
 
+**安装包里不带 `plugins\`** —— 只建一个空的 `{app}\plugins`。第三方插件（包括带 68 MB ffmpeg 的「本地媒体转换」）一律由用户在「插件」页的插件市场自己装。这也是安装包只有 6.5 MB 的原因：程序本体 11 MB，压完就是这么点。
+
 ---
 
 ## 命令行
@@ -365,7 +367,7 @@ crates/
   adl-ui/         自研 egui 组件库：主题令牌、控件、声明式表单、虚拟表格
   adl-gui/        egui 界面 + 本地 HTTP API + 平台集成
 browser-extension/  Edge / Chromium 扩展（MV3）
-plugins/            随包分发的插件
+plugins/            插件源码（不进安装包，由插件市场分发）
 installer/          Inno Setup 脚本
 scripts/            签名、打安装包、索引签发
 docs/               设计文档、变更清单、截图
