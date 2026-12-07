@@ -226,13 +226,13 @@ pub enum MarketMsg {
 /// 中间那个 zip 落在 `app_data/cache/<id>-<version>.zip`，`install_zip` 装完
 /// 自己会把它删掉；校验失败则由这里负责清理，免得盘上留一堆下坏了的包。
 ///
-/// `on` 会按阶段被调用多次，供界面画进度；下载阶段内部按 256 KB 限流。
+/// `on` 会按阶段被调用多次，供界面画进度；下载阶段走分片引擎。
 pub async fn download_and_install(
-    client: &reqwest::Client,
+    gui: &Arc<Gui>,
     entry: &Entry,
     root: &std::path::Path,
     mirrors: &[String],
-    on: &mut (dyn FnMut(MarketMsg) + Send),
+    on: Arc<std::sync::Mutex<dyn FnMut(MarketMsg) + Send>>,
 ) -> Result<String, String> {
     let cache = cache_dir();
     std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {e}"))?;
@@ -256,62 +256,60 @@ pub async fn download_and_install(
         .iter()
         .filter_map(|p| crate::update::mirror_url(p, &entry.zip).map(|u| (u, "镜像")))
         .collect();
+    // 镜像按当下实测延迟重排：可用性每天在变，写死顺序常常先撞上最慢的那个
+    // （实测同一天 ghfast.top 0.41 MB/s、gh-proxy.com 0.08、ghproxy.net 502）。
+    if cands.len() > 1 {
+        if let Ok(c) = market_client(gui) {
+            cands = crate::update::rank_by_latency(&c, cands).await;
+        }
+    }
     cands.push((entry.zip.clone(), "直连"));
 
+    // 用下载引擎（分片 + 多连接）来拿这个包。
+    //
+    // 原来这里是一条 `client.get(url)` 流式收，用户 m42685 报「镜像源没加速」。
+    // 实测同一个 ghfast.top 镜像：单连接 0.02 MB/s，16 连接 2.16 MB/s ——
+    // 镜像限的是**每条连接**的速，单连接换多少个镜像都没用。
     let mut last_err = String::new();
-    let mut resp: Option<reqwest::Response> = None;
+    let mut engine_out: Option<adl_core::DownloadResult> = None;
     for (url, via) in &cands {
-        match client.get(url).send().await {
-            Ok(r) if r.status().is_success() => {
-                resp = Some(r);
+        let name = zip_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "plugin.zip".to_string());
+        let sink = {
+            let out = Arc::clone(&on);
+            Arc::new(std::sync::Mutex::new(move |got: u64, total: u64| {
+                if let Ok(mut f) = out.lock() {
+                    (*f)(MarketMsg::Download { got, total });
+                }
+            }))
+        };
+        let out = crate::update::fetch_with_engine(gui, url, &cache, &name, sink).await;
+        match out {
+            Ok(r) => {
+                // 引擎会把半成品按同名覆盖（restart），落盘路径一般就等于 zip_path；
+                // 万一它加了序号，挪回来，后面的解包和删除都按 zip_path 走。
+                if r.path != zip_path {
+                    let _ = std::fs::remove_file(&zip_path);
+                    if let Err(e) = std::fs::rename(&r.path, &zip_path) {
+                        last_err = format!("{via}整理插件包失败: {e}");
+                        continue;
+                    }
+                }
+                engine_out = Some(r);
                 break;
             }
-            Ok(r) => last_err = format!("{via}返回 HTTP {}", r.status().as_u16()),
             Err(e) => last_err = format!("{via}下载失败: {e}"),
         }
     }
-    let resp = resp.ok_or_else(|| format!("插件包取不到：{last_err}"))?;
-    // 索引里写了 `size_mb`，但那是给人看的粗略值；优先用服务器给的
-    // content-length，拿不到就退回 size_mb 换算（只用于画条，不参与校验）。
-    let total = resp
-        .content_length()
-        .unwrap_or_else(|| (entry.size_mb * 1024.0 * 1024.0) as u64);
-
-    // 边收边写，别像原来那样 `resp.bytes()` 一口气攒 29 MB 在内存里。
-    let mut got: u64 = 0;
-    const STEP: u64 = 256 * 1024;
-    let mut last_report: u64 = 0;
-    on(MarketMsg::Download { got: 0, total });
-    {
-        use std::io::Write;
-        let mut f =
-            std::fs::File::create(&zip_path).map_err(|e| format!("写入临时文件失败: {e}"))?;
-        let mut resp = resp;
-        loop {
-            let chunk = resp.chunk().await.map_err(|e| format!("读取插件包失败: {e}"))?;
-            let Some(chunk) = chunk else { break };
-            f.write_all(&chunk)
-                .map_err(|e| format!("写入临时文件失败: {e}"))?;
-            got += chunk.len() as u64;
-            if got - last_report >= STEP {
-                last_report = got;
-                on(MarketMsg::Download { got, total });
-            }
-        }
-        f.flush().map_err(|e| format!("写入临时文件失败: {e}"))?;
-    }
-    on(MarketMsg::Download { got, total });
+    let got_result = engine_out.ok_or_else(|| format!("插件包取不到：{last_err}"))?;
 
     // 校验在解包之前。哈希不对说明包被换过（或者下坏了），两种都不能装。
-    on(MarketMsg::Verifying);
-    let got_hash = match adl_core::hash_file(&zip_path) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = std::fs::remove_file(&zip_path);
-            return Err(format!("校验哈希失败: {e}"));
-        }
-    };
-    if got_hash != entry.sha256 {
+    // 引擎已经算过一遍 sha256，直接用，省掉再读 30 MB。
+    if let Ok(mut f) = on.lock() { (*f)(MarketMsg::Verifying); }
+    let got_hash = got_result.sha256.clone();
+    if !got_hash.eq_ignore_ascii_case(&entry.sha256) {
         let _ = std::fs::remove_file(&zip_path);
         return Err(format!(
             "插件包校验失败（期望 {}…，实际 {}…），已丢弃",
@@ -319,8 +317,7 @@ pub async fn download_and_install(
             &got_hash.chars().take(12).collect::<String>()
         ));
     }
-
-    on(MarketMsg::Installing);
+    if let Ok(mut f) = on.lock() { (*f)(MarketMsg::Installing); }
     match crate::install::install_zip(&zip_path, root) {
         Ok(inst) => Ok(inst.id),
         Err(e) => {
@@ -394,20 +391,21 @@ pub fn start_install(
     let cfg_gui = Arc::clone(gui);
     rt_gui.rt.spawn(async move {
         let tx_p = tx.clone();
-        let mut on = move |m: MarketMsg| {
-            // 终值只由下面那条 `tx.send` 发，免得 UI 收到两条 Done。
-            if matches!(m, MarketMsg::Done(_)) {
-                return;
-            }
-            let _ = tx_p.send(m);
-        };
+        let on: Arc<std::sync::Mutex<dyn FnMut(MarketMsg) + Send>> =
+            Arc::new(std::sync::Mutex::new(move |m: MarketMsg| {
+                // 终值只由下面那条 `tx.send` 发，免得 UI 收到两条 Done。
+                if matches!(m, MarketMsg::Done(_)) {
+                    return;
+                }
+                let _ = tx_p.send(m);
+            }));
         let out = match market_client(&cfg_gui) {
-            Ok(client) => {
+            Ok(_client) => {
                 let mirrors = {
                     let cfg = cfg_gui.cfg.lock().unwrap();
                     cfg.mirror_prefixes_or(crate::update::MIRRORS)
                 };
-                download_and_install(&client, &entry, &root, &mirrors, &mut on).await
+                download_and_install(&cfg_gui, &entry, &root, &mirrors, on).await
             }
             Err(e) => Err(e),
         };

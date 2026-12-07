@@ -101,6 +101,34 @@ pub(crate) fn plugins_root() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|d| d.join("plugins")))
 }
 
+/// 磁盘上真正装着哪些插件（按 manifest 里的 id，不是目录名）。
+///
+/// 为什么不能只看 `cfg.plugins`：那张表只在用户**手动点开关**时才会写一条
+/// （见 `page_plugins` 里的 `PluginCfg { enabled }`）。从插件市场装完的插件
+/// 没人往表里写，于是市场那一行永远判"没装"，用户能反复点安装、每次都被
+/// "插件目录已存在"拒一次（用户 m42685 报的就是这个）。
+///
+/// 装没装这件事，唯一的真相是**目录里有没有 `plugin.toml`**。
+fn installed_ids(root: Option<&PathBuf>) -> Vec<String> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let manifest = e.path().join(adl_plugin::MANIFEST_FILE);
+        if !manifest.is_file() {
+            continue;
+        }
+        if let Ok(m) = adl_plugin::Manifest::load(&manifest) {
+            out.push(m.id);
+        }
+    }
+    out
+}
+
 /// 补上「已停用」的插件条目。
 ///
 /// 快照里的 `all` 来自**已加载**的插件，而 `build_hooks` 在加载阶段就把停用的
@@ -732,10 +760,18 @@ impl App {
                 } else {
                     // 已经装了的 id：市场行上显示「已安装」、按钮不出现，
                     // 否则用户会反复点、每次都被"目录已存在"拒一次。
+                    //
+                    // 判据是**磁盘上的目录**（`installed_ids`），不是
+                    // `cfg.plugins` —— 后者只在手动拨开关时才写，从市场装完
+                    // 根本不会留痕，于是「装完还能再装」。
                     let installed: Vec<String> = {
+                        let mut v = installed_ids(root.as_ref());
                         let cfg = self.gui.cfg.lock().unwrap();
-                        let mut v: Vec<String> = cfg.plugins.keys().cloned().collect();
-                        v.extend(cfg.pending_uninstall.iter().cloned());
+                        for id in cfg.plugins.keys().chain(cfg.pending_uninstall.iter()) {
+                            if !v.iter().any(|x| x == id) {
+                                v.push(id.clone());
+                            }
+                        }
                         v
                     };
                     let entries = self.market_entries.clone();

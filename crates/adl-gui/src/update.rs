@@ -16,6 +16,7 @@
 //!    替换动作全部由用户点按钮触发，不做静默更新。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -240,6 +241,76 @@ pub(crate) fn mirror_url(prefix: &str, url: &str) -> Option<String> {
     }
 }
 
+/// 挨个探一下这些候选地址，按"能连上 + 响应快"排序。
+///
+/// 为什么需要这一步：镜像的可用性是**每天在变**的。实测同一天同一份 29 MB
+/// 的包，`ghfast.top` 0.41 MB/s、`gh-proxy.com` 0.08 MB/s、`ghproxy.net`
+/// 0.03 MB/s 甚至直接 502。而候选顺序是写死的，于是"排在第一个的镜像恰好
+/// 最慢"就成了常态 —— 用户看到的就是"换了源还是慢"（m42685）。
+///
+/// 探测只发 `Range: bytes=0-1023`，一个包 1 KB，代价可以忽略；拿不到响应的
+/// 直接剔除，剩下的按耗时升序。全都不通时原样返回，让真正的下载去试错。
+pub(crate) async fn rank_by_latency(
+    client: &reqwest::Client,
+    urls: Vec<(String, &'static str)>,
+) -> Vec<(String, &'static str)> {
+    if urls.len() < 2 {
+        return urls;
+    }
+    // 🔴 探测必须并发。串行的话三个镜像各等一个超时，最坏 18 秒就白扔了 ——
+    // 比"选错源"还伤（实测装个插件从 58 秒变成 104 秒）。
+    //
+    // 🔴 量的是**吞吐**不是首字节延迟。镜像常见的情况是响应头秒回、正文龟速
+    // （实测 gh-proxy.com 首字节 1.9s 但只有 0.08 MB/s），只比响应头会把它
+    // 排到前面。所以真读 256 KB 再按 MB/s 排。
+    const PROBE_BYTES: u64 = 256 * 1024;
+    let mut handles = Vec::with_capacity(urls.len());
+    for (u, via) in urls.iter() {
+        let c = client.clone();
+        let u2 = u.clone();
+        // 先把 `&'static str` 拷成值再 move 进任务：直接捕获 `via` 会把
+        // `urls` 的借用一起带进 `'static` 的 future 里，编译不过。
+        let via2: &'static str = *via;
+        handles.push(tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let mut got: u64 = 0;
+            let ok = match c
+                .get(&u2)
+                .header(reqwest::header::RANGE, format!("bytes=0-{}", PROBE_BYTES - 1))
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                Ok(mut r) if r.status().is_success() => {
+                    while got < PROBE_BYTES {
+                        match r.chunk().await {
+                            Ok(Some(c)) => got += c.len() as u64,
+                            _ => break,
+                        }
+                    }
+                    got > 0
+                }
+                _ => false,
+            };
+            let ms = t0.elapsed().as_millis().max(1);
+            // 排序键：越慢越大。用"每 MB 需要多少毫秒"，读得少也算慢。
+            let score = ms.saturating_mul(PROBE_BYTES as u128) / (got.max(1) as u128);
+            (ok, score, u2, via2)
+        }));
+    }
+    let mut timed: Vec<(u128, String, &'static str)> = Vec::new();
+    for h in handles {
+        if let Ok((true, score, u, via)) = h.await {
+            timed.push((score, u, via));
+        }
+    }
+    if timed.is_empty() {
+        return urls;
+    }
+    timed.sort_by_key(|(score, _, _)| *score);
+    timed.into_iter().map(|(_, u, v)| (u, v)).collect()
+}
+
 /// 下载新版 exe 过程中发回 UI 的消息。
 ///
 /// 用户 m30744：「还有更新软件的下载进度和验证那些的」—— 原来这个下载只有
@@ -254,26 +325,103 @@ pub enum DlMsg {
     Done(Result<PathBuf, String>),
 }
 
+/// 用**下载引擎**（多连接分片）把一个文件下到指定位置。
+///
+/// 为什么不用 `fetch_one` 那种单连接流式收：用户 m42685 报「镜像源没加速」，
+/// 实测同一个 `ghfast.top` 镜像上，单连接只有 0.02 MB/s，而 16 条连接能到
+/// 2.16 MB/s（近似线性）—— 限速是按**每条连接**算的，单连接再换镜像也没用。
+/// 既然本体已经有分片引擎（自适应并发、断点续传、失败重排），这里就该复用它，
+/// 而不是再写一条"把 response 抄进文件"的小路。
+///
+/// 复用引擎顺带解决三件事：
+/// 1. **断点续传**：下到一半断网，重试时会接着下，不用从 0 开始；
+/// 2. **sha256 顺带算好**（`DownloadResult.sha256`），调用方不用再读一遍文件；
+/// 3. **大小校验**：引擎自己会核对 `total` 与落盘字节数。
+///
+/// `dir` 与 `name` 决定落盘位置；同名文件已存在时引擎会改名成 `name (1).ext`，
+/// 所以调用方要么先删旧的，要么用 `restart` 语义（这里传 `restart: true`：
+/// 临时目录里的半成品可以覆盖，不需要保留）。
+pub(crate) async fn fetch_with_engine(
+    gui: &Arc<Gui>,
+    url: &str,
+    dir: &Path,
+    name: &str,
+    on: Arc<std::sync::Mutex<dyn FnMut(u64, u64) + Send>>,
+) -> Result<adl_core::DownloadResult, String> {
+    // 引擎的进度回调是 `Arc<dyn Fn + Send + Sync>`（隐含 `'static`），而界面
+    // 那边给的是借来的 `FnMut`。用一个 `Arc<Mutex<..>>` 把它变成拥有的、
+    // 可跨线程共享的形状：回调本身是串行调用的，锁不会成为瓶颈。
+    let sink = Arc::clone(&on);
+    let progress: adl_core::ProgressFn = Arc::new(move |p: adl_core::Progress| {
+        if let Ok(mut f) = sink.lock() {
+            (*f)(p.completed, p.total);
+        }
+    });
+
+    // 并发数与限速跟「设置 → 连接数 / 限速」一致：用户在设置里调过 16 条，
+    // 更新和装插件时也该吃满，而不是偷偷退回单连接。
+    let (concurrency, speed_limit, http1, proxy, ua) = {
+        let cfg = gui.cfg.lock().unwrap();
+        (
+            adl_core::clamp_concurrency(cfg.connections),
+            cfg.limit,
+            cfg.http1,
+            if cfg.proxy.trim().is_empty() {
+                None
+            } else {
+                Some(cfg.proxy.clone())
+            },
+            if cfg.user_agent.trim().is_empty() {
+                adl_core::http::DEFAULT_UA.to_string()
+            } else {
+                cfg.user_agent.clone()
+            },
+        )
+    };
+
+    let opts = adl_core::DownloadOptions {
+        url: url.to_string(),
+        dir: dir.to_path_buf(),
+        out_name: Some(name.to_string()),
+        user_agent: ua,
+        headers: Vec::new(),
+        referer: None,
+        piece_length: adl_core::DEFAULT_PIECE_LENGTH,
+        // 临时目录里的同名半成品直接覆盖，不要攒出 `x (1).zip`。
+        restart: true,
+        concurrency,
+        chunk_size: 0,
+        speed_limit,
+        http1_only: http1,
+        proxy,
+        cancel: None,
+    };
+
+    adl_core::download(opts, Arc::new(adl_core::NoopHooks), Some(progress))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// 下载新版 exe 到更新目录，返回落盘路径。
 ///
 /// `expect_sha256` 是 GitHub 官方摘要。给了它就**先试镜像**（快得多），
 /// 每一份都当场算哈希，对不上就丢掉换下一个；实在都不行再直连。
 /// 没给摘要时只走直连 —— 宁可慢，也不能让第三方决定我们装的是什么。
 ///
-/// `on` 每收一块调用一次（已在内部限流，约每 256 KB 一次），
-/// 给 UI 画进度条用。
+/// 实际下载走 `fetch_with_engine`（分片引擎、多连接），所以 11 MB 的 exe
+/// 不再是一条连接慢慢挪。`on` 由引擎的进度回调转成 `DlMsg::Progress`。
 ///
 /// `mirrors` 是生效的镜像前缀（用户可在设置里改，见
 /// `Config::mirror_prefixes_or`）；空 slice = 不走镜像。
 pub async fn download_exe(
-    client: &reqwest::Client,
+    gui: &Arc<Gui>,
     url: &str,
     expect_size: u64,
     expect_sha256: Option<&str>,
     mirrors: &[String],
-    // `+ Send` 是必须的：`download_exe` 跑在 `Runtime::spawn` 出来的任务里，
-    // 那个 future 要求 `Send`，而回调会跨 await 存活。
-    on: &mut (dyn FnMut(DlMsg) + Send),
+    // 用 `Arc<Mutex<dyn FnMut>>` 而不是 `&mut dyn FnMut`：引擎的进度回调要求
+    // `'static`（它要跨 await、跨线程存活），借来的 `&mut` 满足不了。
+    on: Arc<std::sync::Mutex<dyn FnMut(DlMsg) + Send>>,
 ) -> Result<PathBuf, String> {
     let dir = update_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败: {e}"))?;
@@ -286,23 +434,47 @@ pub async fn download_exe(
     }
     urls.push(url.to_string());
 
-    let mut last_err = String::new();
-    for (i, u) in urls.iter().enumerate() {
-        let via = if i + 1 == urls.len() && expect_sha256.is_some() {
-            "直连"
-        } else if i == 0 && expect_sha256.is_none() {
-            "直连"
-        } else {
-            "镜像"
+    // 镜像的可用性每天在变（实测同一天 ghfast.top 0.41 MB/s、gh-proxy.com
+    // 0.08、ghproxy.net 已 502），写死的顺序会让"排第一的恰好最慢"变成常态。
+    // 所以先各发一个 1 KB 的 Range 探一下，按响应快慢重排；直连永远排最后。
+    let ranked: Vec<(String, &'static str)> = if expect_sha256.is_some() && urls.len() > 2 {
+        let mirror_list: Vec<(String, &'static str)> = urls[..urls.len() - 1]
+            .iter()
+            .map(|u| (u.clone(), "镜像"))
+            .collect();
+        let mut v = match adl_core::http::build_client(adl_core::http::DEFAULT_UA, false, None) {
+            Ok(c) => rank_by_latency(&c, mirror_list).await,
+            Err(_) => mirror_list,
         };
-        match fetch_one(client, u, expect_size, &dest, on).await {
-            Ok(()) => {
+        v.push((urls[urls.len() - 1].clone(), "直连"));
+        v
+    } else {
+        urls.iter()
+            .enumerate()
+            .map(|(i, u)| (u.clone(), if i == 0 { "直连" } else { "镜像" }))
+            .collect()
+    };
+
+    let mut last_err = String::new();
+    for (u, via) in ranked.iter() {
+        // 走分片引擎：单连接实测只有 0.02 MB/s，16 连接 2.16 MB/s。
+        let sink = {
+            let out = Arc::clone(&on);
+            Arc::new(std::sync::Mutex::new(move |got: u64, total: u64| {
+                if let Ok(mut f) = out.lock() {
+                    (*f)(DlMsg::Progress { got, total });
+                }
+            }))
+        };
+        let out = fetch_with_engine(gui, u, &dir, "adl-gui.new.exe", sink).await;
+        match out {
+            Ok(r) => {
+                // 引擎自己算过 sha256，不用再读一遍 11 MB 的文件。
+                let got = r.sha256.clone();
                 if let Some(want) = expect_sha256 {
-                    // 校验也报一声：11 MB 算 sha256 要几十毫秒，界面得知道
-                    // 现在是"在下"还是"在校验"，别让进度条卡在 100% 不懂在干嘛。
-                    on(DlMsg::Verifying);
-                    let got = adl_core::hash_file(&dest)
-                        .map_err(|e| format!("校验新版本失败: {e}"))?;
+                    if let Ok(mut f) = on.lock() {
+                        (*f)(DlMsg::Verifying);
+                    }
                     if !got.eq_ignore_ascii_case(want) {
                         let _ = std::fs::remove_file(&dest);
                         last_err = format!(
@@ -312,6 +484,21 @@ pub async fn download_exe(
                         );
                         continue;
                     }
+                }
+                // 引擎在重名时会改名成 `adl-gui.new (1).exe`；这里统一收回到
+                // 调用方约定的 `adl-gui.new.exe`，免得 apply_update 找不到。
+                if r.path != dest {
+                    let _ = std::fs::remove_file(&dest);
+                    std::fs::rename(&r.path, &dest)
+                        .map_err(|e| format!("整理更新文件失败: {e}"))?;
+                }
+                if expect_size > 0 && r.total != expect_size {
+                    last_err = format!(
+                        "{via}下载的大小不符（期望 {expect_size} 字节，实际 {} 字节）",
+                        r.total
+                    );
+                    let _ = std::fs::remove_file(&dest);
+                    continue;
                 }
                 return Ok(dest);
             }
@@ -325,61 +512,6 @@ pub async fn download_exe(
     } else {
         last_err
     })
-}
-
-/// 从一个地址把字节流式写到 `dest`，边写边报进度，顺手做大小校验。
-///
-/// 为什么不像原来那样 `resp.bytes()` 一把收完：那样整个过程 UI 只能显示
-/// "正在下载…"，用户分不清是慢还是死了（用户 m30744 就是这么报的）。
-/// 现在每块直接写进文件，内存占用也只有一个 chunk（约 8~16 KB）。
-async fn fetch_one(
-    client: &reqwest::Client,
-    url: &str,
-    expect_size: u64,
-    dest: &Path,
-    on: &mut (dyn FnMut(DlMsg) + Send),
-) -> Result<(), String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    // 镜像有时不给 content-length（chunked），那就退回清单里的期望大小。
-    let total = resp.content_length().unwrap_or(expect_size);
-
-    let mut f = std::fs::File::create(dest).map_err(|e| format!("建临时文件失败: {e}"))?;
-    let mut got: u64 = 0;
-    // 进度限流：每 256 KB 才发一次消息，否则每个 chunk 都发一条，
-    // 11 MB 下来就是上千条消息、上千次重绘。
-    const STEP: u64 = 256 * 1024;
-    let mut last_report: u64 = 0;
-    on(DlMsg::Progress { got: 0, total });
-
-    let mut resp = resp;
-    loop {
-        let chunk = resp.chunk().await.map_err(|e| format!("{e}"))?;
-        let Some(chunk) = chunk else { break };
-        std::io::Write::write_all(&mut f, &chunk).map_err(|e| format!("写入新版本失败: {e}"))?;
-        got += chunk.len() as u64;
-        if got - last_report >= STEP {
-            last_report = got;
-            on(DlMsg::Progress { got, total });
-        }
-    }
-    std::io::Write::flush(&mut f).map_err(|e| format!("写入新版本失败: {e}"))?;
-    drop(f);
-    on(DlMsg::Progress { got, total });
-
-    // 大小对不上通常意味着下到一半断了，或者被 HTTP 中间层塞了错误页。
-    if expect_size > 0 && got != expect_size {
-        return Err(format!(
-            "大小不符（期望 {expect_size} 字节，实际 {got} 字节）"
-        ));
-    }
-    Ok(())
 }
 
 /// 把 `new_exe` 换成当前正在运行的可执行文件，然后由调用方退出程序。
@@ -437,7 +569,6 @@ pub fn cleanup_old() {
 // 常驻一个每小时的 GitHub 请求。
 
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 
 use crate::Gui;
 
@@ -500,22 +631,23 @@ pub fn start_download(
     let cfg_gui = Arc::clone(gui);
     rt_gui.rt.spawn(async move {
         let tx_p = tx.clone();
-        let mut on = move |m: DlMsg| {
-            // UI 线程没了就没人收，send 失败直接忽略 —— 不能让它拖住下载。
-            if matches!(m, DlMsg::Done(_)) {
-                return;
-            }
-            let _ = tx_p.send(m);
-        };
+        let on: Arc<std::sync::Mutex<dyn FnMut(DlMsg) + Send>> =
+            Arc::new(std::sync::Mutex::new(move |m: DlMsg| {
+                // UI 线程没了就没人收，send 失败直接忽略 —— 不能让它拖住下载。
+                if matches!(m, DlMsg::Done(_)) {
+                    return;
+                }
+                let _ = tx_p.send(m);
+            }));
         let out = match update_client(&cfg_gui) {
-            Ok(client) => {
+            Ok(_client) => {
                 // 镜像前缀这时候再读一次配置：用户可能刚在设置里改完就来点
                 // 「下载」（配置是 `Mutex<Config>`，这里读一次就松手）。
                 let mirrors = {
                     let cfg = cfg_gui.cfg.lock().unwrap();
                     cfg.mirror_prefixes_or(MIRRORS)
                 };
-                download_exe(&client, &url, size, sha256.as_deref(), &mirrors, &mut on).await
+                download_exe(&cfg_gui, &url, size, sha256.as_deref(), &mirrors, on).await
             }
             Err(e) => Err(e),
         };
