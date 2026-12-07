@@ -15,6 +15,7 @@
 
 mod addwin;
 mod api_server;
+mod boot;
 mod hooks_all;
 mod install;
 mod logfile;
@@ -324,6 +325,21 @@ struct App {
     /// 界面缩放倍率 —— 草稿值。`0.0` = 跟随系统（用户 m32132：
     /// 「就是类似 win 的那种缩放的」）。
     s_ui_zoom: f32,
+    /// 渲染后端 —— 草稿值：`false` = 正常模式（glow），`true` = 安全启动（wgpu）。
+    ///
+    /// 用户 m42187：「正常就 glow，如果卡死崩溃了就 wgpu」＋ m42209：
+    /// 「设置里面添加一个可选的设置，改了保存后直接重启这个软件就行了」。
+    s_renderer_safe: bool,
+    /// 正在等这一帧画完就重启（设置页改了渲染后端）。
+    ///
+    /// 不能当场 `Command::spawn` + `exit`：那样会跳过存任务表、销毁托盘，
+    /// 而且新进程可能抢在单实例锁释放之前启动。统一走"置位 → 下一帧发 Close
+    /// → 正常退出路径里重启"。
+    restart_pending: bool,
+    /// 退出流程里要拉起新进程（和 `restart_pending` 配对，由 `on_exit` 消费）。
+    restart_on_exit: bool,
+    /// 「上次没正常退出，要不要继续安全启动」的询问框是否还挂着。
+    safe_boot_ask: bool,
     // 限速显示单位（"auto" 或固定单位）
     limit_unit: String,
     // 侧栏收起
@@ -813,6 +829,7 @@ impl App {
         resume: Arc<AtomicBool>,
         tray: Option<TrayIcon>,
         tray_status: String,
+        recovered: bool,
     ) -> Self {
         install_cjk_font(&cc.egui_ctx);
         // 主题令牌与全局 Visuals 全部由 adl-ui 提供：这里不再手工赋值颜色，
@@ -901,6 +918,12 @@ impl App {
             },
             s_delete_files: cfg.delete_files_choice,
             s_ui_zoom: cfg.ui_zoom,
+            // 草稿按"实际会用什么"初始化，而不是按配置里那个字符串：
+            // 配置是 "" 时实际用 glow，草稿就该显示"正常模式"被选中。
+            s_renderer_safe: cfg.renderer_choice() == "wgpu",
+            restart_pending: false,
+            restart_on_exit: false,
+            safe_boot_ask: recovered,
             limit_unit: if cfg.limit_unit.trim().is_empty() {
                 "auto".to_string()
             } else {
@@ -1119,7 +1142,13 @@ impl App {
             },
             // 界面缩放：0 = 跟随系统，别的值按倍率叠加在系统缩放之上。
             "ui_zoom": self.s_ui_zoom,
+            // 渲染后端：true = 安全启动（wgpu），false = 正常模式（glow）。
+            "renderer": if self.s_renderer_safe { "wgpu" } else { "" },
         });
+        // 渲染后端改了要重启才生效 —— 先记住"改没改"，保存流程末尾据此决定
+        // 是弹一句提示还是直接重启（用户 m42209：「改了保存后直接重启这个
+        // 软件就行了」）。
+        let renderer_changed = self.s_renderer_safe != (self.gui.cfg.lock().unwrap().renderer_choice() == "wgpu");
         match set_settings(&self.gui, &args) {
             Ok(_) => {
                 // 自启动真正的动作在注册表里，配置项只是个记录。写失败
@@ -1143,6 +1172,13 @@ impl App {
                     };
                 }
                 self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
+                if renderer_changed {
+                    // 用户 m42209：「改了保存后直接重启这个软件就行了」。
+                    // 后端是 `run_native` 之前定的，改配置不重启等于没改，
+                    // 所以这里不再多问一句 —— 配置已经落盘，下一帧发 Close
+                    // 让 `fn ui` 走一遍正常退出（存任务表、销毁托盘）。
+                    self.restart_pending = true;
+                }
             }
             Err(e) => self.set_status(e, true),
         }
@@ -1182,6 +1218,7 @@ impl App {
         };
         self.s_delete_files = cfg.delete_files_choice;
         self.s_ui_zoom = cfg.ui_zoom;
+        self.s_renderer_safe = cfg.renderer_choice() == "wgpu";
         self.limit_unit = if cfg.limit_unit.trim().is_empty() {
             "auto".to_string()
         } else {
@@ -1293,6 +1330,11 @@ impl App {
         // 浮点比较：都是 0.0 / 都夹到 1.0 的两种情况要视为相同，否则
         // 跟随系统时永远显示"已更改 1 项"。
         if (self.s_ui_zoom.max(0.0) - cfg.ui_zoom.max(0.0)).abs() > 0.001 {
+            n += 1;
+        }
+        // 渲染后端跟"实际会用哪个"比：配置里是 "" 而草稿是正常模式时，
+        // 两者都是 glow，不该显示"已更改"。
+        if self.s_renderer_safe != (cfg.renderer_choice() == "wgpu") {
             n += 1;
         }
         n
@@ -1731,6 +1773,18 @@ fn zoom_label(z: f32) -> String {
     }
 }
 
+/// 渲染后端的人类可读标签。
+///
+/// 传进来的是 `Config::renderer_choice()` 的返回值（`"glow"` / `"wgpu"`），
+/// 不是配置里那个可能为空的字符串 —— 设置页要显示的是"现在实际在用哪个"。
+fn renderer_label(choice: &str) -> &'static str {
+    if choice == "wgpu" {
+        "安全启动（wgpu）"
+    } else {
+        "正常模式（省内存）"
+    }
+}
+
 /// 侧栏左右内边距，必须与 `sidebar_frame()` 的 `Margin::symmetric(12, 14)`
 /// 保持一致：面板内的可用宽度已经是 `sidebar_w - 2*PAD`，内容再按
 /// `sidebar_w` 定宽就会溢出 24px，导航项的右侧圆角正好被面板裁平。
@@ -1781,6 +1835,24 @@ impl eframe::App for App {
             c.b() as f32 / 255.0,
             1.0,
         ]
+    }
+
+    /// 退出收尾：清掉"我正在运行"的标记，需要的话再拉起一个新进程。
+    ///
+    /// 两件事必须在这里做，别处都不对：
+    /// - **删标记**：只有走到这一步才说明是正常退出。崩溃 / 被结束根本不会
+    ///   进这个函数，标记就留着，下次启动据此判定"上次没走完"（`boot` 模块）。
+    /// - **重启**：设置页改了渲染后端时，配置已经落盘，但后端是
+    ///   `run_native` 之前定的，只能换一个进程才生效。放这里而不是保存那一帧，
+    ///   是因为那时任务表还没存、托盘还没销毁，直接 spawn 会丢状态。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        boot::clear_crash_flag();
+        if self.restart_on_exit {
+            self.restart_on_exit = false;
+            if let Err(e) = boot::restart_self() {
+                logfile::log(&format!("[boot] 重启失败: {e}"));
+            }
+        }
     }
 
     /// 不画界面的那一遍：窗口最小化 / 被完全遮挡时 eframe 只调这个，
@@ -1967,6 +2039,17 @@ impl eframe::App for App {
         // 只调 `App::logic`、根本不调这个函数（`epi_integration.rs`），
         // 事件放在这里就等于"最小化时双击托盘毫无反应"（用户 m23462 报的
         // 就是这个）。现在统一由 `logic()` 每帧调一次。
+
+        // 设置页刚把渲染后端改掉了：走正常退出路径，退出去之后由
+        // `on_exit` 拉起新进程。
+        //
+        // 不在这里直接 spawn：`fn ui` 还在画这一帧，任务表也还没落盘。
+        if self.restart_pending {
+            self.restart_pending = false;
+            self.restart_on_exit = true;
+            self.closing = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // Ctrl+K：跳到终端页（不再是浮层命令面板）。
         //
@@ -2571,6 +2654,11 @@ impl eframe::App for App {
         // 插件要危险能力：单次确认（用户 m32088 / m32176）
         if self.grant_ask.is_some() {
             self.show_grant_modal(&ctx);
+        }
+
+        // 上次没正常退出：问要不要继续用安全启动（用户 m42187）
+        if self.safe_boot_ask {
+            self.show_safe_boot_modal(&ctx);
         }
 
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -4587,8 +4675,87 @@ impl App {
         }
     }
 
-    /// 主页：四个统计卡片 + 下载热力图（周 / 月 / 年）。
+    /// 上次没正常退出 → 问一句"要不要就这么用安全启动"。
     ///
+    /// 用户 m42187：「如果用户选使用 glow 启动（小内存，正常启动）我们就重新
+    /// 使用 glow 启动，如果选安全启动那就使用 wgpu 启动（大内存但是安全不卡）」。
+    ///
+    /// 三个出口：
+    /// - 「用正常模式启动」：配置写回 glow 并重启。用户可能只是自己把进程
+    ///   杀了（任务管理器、关机），未必真崩过 —— 这条路必须留着。
+    /// - 「继续安全启动」：配置写 `wgpu`，重启进安全模式。之后就不再问了
+    ///   （已经在 wgpu 上还崩的话，`main` 里不会判成 recovered）。
+    /// - 右上角叉 / Esc：等同"继续安全启动"，但不改配置 —— 本次已经跑在
+    ///   wgpu 上了，下次启动重新按配置（glow）来，等于"这次先这么用着"。
+    fn show_safe_boot_modal(&mut self, ctx: &egui::Context) {
+        let mut pick: Option<&str> = None;
+        let a = self.fade.alpha(FADE_SECS);
+        let resp = egui::Modal::new(egui::Id::unique("adl_safe_boot"))
+            .frame(fade_frame(ctx, a))
+            .backdrop_color(fade_color(egui::Color32::from_black_alpha(100), a))
+            .show(ctx, |ui| {
+                ui.set_opacity(a);
+                ui.set_width(430.0);
+                adl_ui::widgets::section_title(ui, "上次没有正常退出");
+                ui.add_space(10.0);
+                adl_ui::widgets::hint(
+                    ui,
+                    "软件上一次可能是卡住或崩溃了。这次已经用「安全启动」起来 —— \
+                     它换了一套渲染方式，内存多占两百多兆，但不会因为显卡驱动崩掉。",
+                );
+                ui.add_space(8.0);
+                adl_ui::widgets::hint(
+                    ui,
+                    "正常模式下内存只要七十多兆。要是刚才只是你自己关掉了进程，\
+                     那就回正常模式；真卡死过，就留着安全启动。",
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("用正常模式启动（省内存）").clicked() {
+                        pick = Some("glow");
+                    }
+                    if ui.button("继续安全启动").clicked() {
+                        pick = Some("wgpu");
+                    }
+                });
+            });
+
+        let dismissed = resp.should_close();
+        match pick {
+            Some("glow") => {
+                self.safe_boot_ask = false;
+                self.s_renderer_safe = false;
+                // 直接写配置，不走设置页那套草稿：用户点的是"现在就换回来"。
+                let args = json!({ "renderer": "" });
+                match set_settings(&self.gui, &args) {
+                    Ok(_) => {
+                        self.restart_pending = true;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => self.set_status(e, true),
+                }
+            }
+            Some("wgpu") => {
+                self.safe_boot_ask = false;
+                self.s_renderer_safe = true;
+                let args = json!({ "renderer": "wgpu" });
+                match set_settings(&self.gui, &args) {
+                    Ok(_) => {
+                        self.restart_pending = true;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => self.set_status(e, true),
+                }
+            }
+            _ if dismissed => {
+                // 叉掉 = "这次先这么用着"，不动配置。
+                self.safe_boot_ask = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// 主页：四个统计卡片 + 下载热力图（周 / 月 / 年）。
     /// 数据源是 `history.json` 的 `started_unix`，所以只统计"走完整个流程"
     /// 的任务（包括失败的）—— 中断后没记账的不在内，这与任务列表口径一致。
     fn page_home(&mut self, ui: &mut egui::Ui) {
@@ -4994,6 +5161,7 @@ impl App {
             was_update_api,
             was_mirrors,
             was_market_url,
+            was_renderer,
         ) = {
             let cfg = self.gui.cfg.lock().unwrap();
             (
@@ -5025,6 +5193,9 @@ impl App {
                 cfg.update_api.clone(),
                 cfg.mirror_prefixes.join("\n"),
                 cfg.market_url.clone(),
+                // 原值取"实际会用哪个"而不是配置里那个字符串：配置是 "" 时
+                // 实际是 glow，草稿显示正常模式，两者不该判成"已更改"。
+                cfg.renderer_choice().to_string(),
             )
         };
         // 自启动的"原值"不取配置，取注册表实际状态（任务管理器关掉后
@@ -5762,6 +5933,44 @@ impl App {
                 "「跟随系统」= 系统缩放多少就多少（Windows 里 150% 时界面自然变大）。\
                  手动倍率是在系统缩放**之上**再乘一次，所以系统 150% + 这里 150% 会是 225%。",
             );
+        });
+
+        // ── 渲染后端 ──
+        // 用户 m42151：「如果卡死崩溃了就 wgpu，顺便问用户是否继续使用安全启动？」
+        // ＋ m42187：「正常就 glow，如果卡死崩溃了就 wgpu」＋ m42209：
+        // 「设置里面添加一个可选的设置，改了保存后直接重启这个软件就行了」。
+        //
+        // 两档，不做第三个"跟随系统"：后端是二选一的技术选择，中间没有可跟的
+        // 东西；默认就是正常模式（省内存），崩溃检测会自动把人送到安全启动。
+        ui.add_space(10.0);
+        adl_ui::widgets::card(ui, |ui| {
+            let dirty = self.s_renderer_safe != (was_renderer == "wgpu");
+            dirty_title(ui, "渲染后端", dirty);
+            ui.add_space(5.0);
+            let opts: [(u64, &str); 2] = [(0, "正常模式（省内存）"), (1, "安全启动（wgpu）")];
+            let cur = if self.s_renderer_safe { 1u64 } else { 0u64 };
+            if let Some(v) = adl_ui::widgets::segmented(ui, "renderer", cur, &opts) {
+                self.s_renderer_safe = v == 1;
+            }
+            if dirty {
+                adl_ui::widgets::hint_was(
+                    ui,
+                    &format!("原：{}", renderer_label(&was_renderer)),
+                );
+            }
+            ui.add_space(5.0);
+            adl_ui::widgets::hint(
+                ui,
+                "正常模式内存约 75 MB；安全启动约 280 MB（多出来的是显卡驱动的 DX12 那套）。\
+                 改这一项保存后会直接重启软件 —— 渲染方式是启动时定的，不重启换不了。",
+            );
+            if self.gui.cfg.lock().unwrap().renderer_from_env() {
+                ui.add_space(4.0);
+                adl_ui::widgets::hint_was(
+                    ui,
+                    "当前由环境变量 ADL_RENDERER 决定，这里的设置不会生效。",
+                );
+            }
         });
 
         // 底部不再放「保存设置」——它已经固定到页面顶部了（见 `settings_bar`）。
@@ -7846,6 +8055,8 @@ fn settings_json(cfg: &Config) -> Value {
             Some(b) => json!(b),
         },
         "ui_zoom": cfg.ui_zoom,
+        "renderer": cfg.renderer,
+        "renderer_choice": cfg.renderer_choice(),
     })
 }
 
@@ -7968,6 +8179,14 @@ fn set_settings(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
     if let Some(z) = args.get("ui_zoom").and_then(|x| x.as_f64()) {
         let z = z as f32;
         cfg.ui_zoom = if !z.is_finite() || z <= 0.0 { 0.0 } else { z.clamp(0.5, 3.0) };
+    }
+    // 渲染后端：`""`/`"glow"` = 正常模式，`"wgpu"`/`"vulkan"` = 安全启动。
+    // 认不出来的值一律存成空串 —— 一个拼写错误不该把软件永久卡在安全模式。
+    if let Some(r) = args.get("renderer").and_then(|x| x.as_str()) {
+        cfg.renderer = match r.trim().to_ascii_lowercase().as_str() {
+            "wgpu" | "vulkan" => "wgpu".to_string(),
+            _ => String::new(),
+        };
     }
     cfg.save().map_err(|e| format!("保存配置失败: {e}"))?;
     let snapshot = settings_json(&cfg);
@@ -8248,6 +8467,21 @@ fn main() -> eframe::Result {
 
     let cfg = Config::load();
 
+    // 上次是不是没走完退出流程（崩溃 / 被结束 / 卡死后强杀）。
+    //
+    // 用户 m42187 定的规矩：正常用 glow（省内存），一旦崩过就先用 wgpu 起来、
+    // 再问用户要不要就这么继续用。所以这里拿到标记之后**只在本来打算用
+    // glow 时**才切安全模式 —— 用户已经在用 wgpu 了还崩，再问一遍没有意义。
+    let crashed = boot::take_crash_flag();
+    let recovered = crashed && cfg.renderer_choice() != "wgpu";
+    if crashed {
+        logfile::log(if recovered {
+            "[boot] 上次没有正常退出，本次先进安全模式（wgpu）"
+        } else {
+            "[boot] 上次没有正常退出，但当前已在安全模式，照常启动"
+        });
+    }
+
     // adl:// 协议：浏览器扩展靠它把 ADL 拉起来（用户 m24107）。
     // 写失败了不影响使用，只是"没开 ADL 时点下载不会自动拉起"，说一声就行。
     if !platform::url_scheme_registered() {
@@ -8399,44 +8633,29 @@ fn main() -> eframe::Result {
         platform::spawn_wakeup_listener(move || w.store(true, Ordering::SeqCst));
     }
 
-    // 渲染后端选择：Windows 默认 wgpu(DX12)，其它平台和 `ADL_RENDERER=glow`
-    // 走 glow(OpenGL)；`ADL_RENDERER=vulkan` 等价于 wgpu 且强制 WGPU_BACKEND=vulkan。
+    // 渲染后端选择：正常模式 glow（省内存）/ 安全启动 wgpu（DX12，内存大但不卡）。
     //
-    // 🔴 为什么 Windows 不再默认 glow：本机 Intel 核显的 OpenGL 驱动
-    // (`ig11icd64.dll` 31.0.101.2125) 会以 `c0000005` 访问违例随机崩掉整个进程
-    // —— 事件日志里 11/27 和 12/02 各一次，表现就是窗口卡住、"程序未响应"，
-    // 然后进程消失（用户 m35151）。同一台机器换 wgpu + DX12 后连续导航压测
-    // 稳定，内存也不涨。glow 留作显式回退口子（某些旧显卡/Linux 上更稳）。
-    let renderer = match std::env::var("ADL_RENDERER")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" => {
-            if cfg!(windows) {
-                if std::env::var_os("WGPU_BACKEND").is_none() {
-                    std::env::set_var("WGPU_BACKEND", "dx12");
-                }
-                eframe::Renderer::Wgpu
-            } else {
-                eframe::Renderer::Glow
-            }
+    // 🔴 用户 m42151 / m42187 定的策略：
+    // - **默认 glow**。同一份界面 glow 私有工作集 75 MB，wgpu 282 MB，差的
+    //   那 200 MB 全是 Intel DX12 驱动 DLL（`igc64.dll` 55.6 MB、
+    //   `igd12dxva64.dll` 48.9 MB …），不是我们的代码。
+    // - **崩过一次就自动上 wgpu**，并在界面上问用户要不要继续（见
+    //   `boot::take_crash_flag` 与 `App::show_safe_boot_modal`）。
+    //   原因：glow 走的 `ig11icd64.dll`（31.0.101.2125）会以 `c0000005`
+    //   访问违例随机崩掉整个进程，表现是窗口卡住、"程序未响应"然后进程消失
+    //   （用户 m35151，事件日志 11/27 与 12/02 各一次）。
+    // - `ADL_RENDERER` 环境变量仍然优先，排查问题不必改配置。
+    let choice = cfg.renderer_choice();
+    let renderer = if choice == "wgpu" {
+        // 实测：本机 wgpu 自动选后端会优先拿到 Vulkan，而 Intel Vulkan 驱动在
+        // 远程/无独显会话下 swapchain 会在数秒内静默崩溃；DX12 稳定。所以
+        // 未显式指定 WGPU_BACKEND 时，Windows 上默认走 dx12。
+        if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+            std::env::set_var("WGPU_BACKEND", "dx12");
         }
-        "glow" => eframe::Renderer::Glow,
-        "wgpu" => {
-            // 实测：本机 wgpu 自动选后端会优先拿到 Vulkan，而 Intel Vulkan 驱动在
-            // 远程/无独显会话下 swapchain 会在数秒内静默崩溃；DX12 稳定。所以
-            // 未显式指定 WGPU_BACKEND 时，Windows 上默认走 dx12。
-            if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
-                std::env::set_var("WGPU_BACKEND", "dx12");
-            }
-            eframe::Renderer::Wgpu
-        }
-        "vulkan" => {
-            std::env::set_var("WGPU_BACKEND", "vulkan");
-            eframe::Renderer::Wgpu
-        }
-        _ => eframe::Renderer::Glow,
+        eframe::Renderer::Wgpu
+    } else {
+        eframe::Renderer::Glow
     };
     eprintln!("[gui] 渲染后端: {:?}", renderer);
 
@@ -8480,6 +8699,7 @@ fn main() -> eframe::Result {
                 resume,
                 tray,
                 tray_status,
+                recovered,
             )))
         }),
     )

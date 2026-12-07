@@ -179,11 +179,11 @@ mod tests {
         }
     }
 
-    /// 没装任何用户插件时，内置四个行为照常工作。
+    /// 没装任何用户插件时，内置行为照常工作。
     #[test]
     fn builtin_still_works_without_plugins() {
         let h = GuiHooks::new(
-            BuiltinHooks::from_flags(true, true, false, false),
+            BuiltinHooks::from_flags(true, true, false, false, false),
             Arc::new(PluginHooks::new(Vec::new())),
         );
 
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn disabled_builtin_stays_quiet() {
         let h = GuiHooks::new(
-            BuiltinHooks::from_flags(false, false, false, false),
+            BuiltinHooks::from_flags(false, false, false, false, false),
             Arc::new(PluginHooks::new(Vec::new())),
         );
         let mut p = plan("https://github.com/a.zip", 32);

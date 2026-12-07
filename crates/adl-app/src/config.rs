@@ -320,6 +320,58 @@ pub struct Config {
     /// 而 `native_pixels_per_point` 只能由后端写入、改不了。想要"绝对值"就得
     /// 自己除以系统缩放，可那个值在多显示器切换时会变，反而更难解释。
     pub ui_zoom: f32,
+    /// 渲染后端：`""`（默认，跟着平台默认走）/ `glow` / `wgpu`。
+    ///
+    /// 用户 m42151：「如果卡死崩溃了就 wgpu，顺便问用户是否继续使用安全启动？
+    /// 如果用户选使用 glow 启动（小内存，正常启动）我们就重新使用 glow 启动，
+    /// 如果选安全启动那就使用 wgpu 启动（大内存但是安全不卡）」。
+    ///
+    /// 三个值各自的含义：
+    /// - `""`：Windows 上 glow（省内存），其它平台也是 glow。
+    /// - `"glow"`：OpenGL。私有工作集约 75 MB，但 Intel 核显的 OpenGL 驱动
+    ///   (`ig11icd64.dll`) 会随机 `c0000005` 崩掉整个进程。
+    /// - `"wgpu"`：DX12。私有工作集约 282 MB（大头是 Intel 的 DX12 驱动 DLL），
+    ///   但那条路在本机连续压测稳定。
+    ///
+    /// 环境变量 `ADL_RENDERER` 仍然优先于这个值 —— 排查问题时不必改配置。
+    pub renderer: String,
+}
+
+impl Config {
+    /// 实际该用哪个渲染后端，把环境变量、配置、平台默认三者的优先级收在一处。
+    ///
+    /// 返回值只可能是 `"glow"` 或 `"wgpu"`：
+    /// - `ADL_RENDERER` 认识的值（含 `vulkan` → `wgpu`）直接说了算；
+    /// - 否则看 `self.renderer`；
+    /// - 都没有就 `glow`（省内存的那一档）。
+    pub fn renderer_choice(&self) -> &'static str {
+        let env = std::env::var("ADL_RENDERER")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match env.trim() {
+            "glow" => return "glow",
+            "wgpu" | "vulkan" => return "wgpu",
+            _ => {}
+        }
+        match self.renderer.trim().to_ascii_lowercase().as_str() {
+            "wgpu" | "vulkan" => "wgpu",
+            _ => "glow",
+        }
+    }
+
+    /// `renderer_choice` 是不是被环境变量顶掉了。
+    ///
+    /// 设置页要据此提示一句"当前由 ADL_RENDERER 决定" —— 否则用户改了设置、
+    /// 重启、发现没变，会以为设置坏了。
+    pub fn renderer_from_env(&self) -> bool {
+        matches!(
+            std::env::var("ADL_RENDERER")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .trim(),
+            "glow" | "wgpu" | "vulkan"
+        )
+    }
 }
 
 impl Default for Config {
@@ -365,6 +417,7 @@ impl Default for Config {
             auto_clean_completed: true,
             auto_clean_minutes: 30,
             ui_zoom: 0.0,
+            renderer: String::new(),
         }
     }
 }
@@ -655,6 +708,10 @@ auto_clean_minutes = 30
 # 界面缩放倍率。0 = 跟随系统（系统调到 125%/150% 时界面自然跟着放大）。
 # 填 1.15 / 1.5 这种 = 在系统缩放**之上**再乘一次。
 ui_zoom = 0.0
+
+# 渲染后端。"" = 正常模式（glow / OpenGL，省内存）；"wgpu" = 安全启动（DX12，内存大但不卡）。
+# 软件崩溃或卡死过一次，下次启动会自动切到 "wgpu" 并问你要不要继续用它。
+renderer = ""
 "#;
 
 #[cfg(test)]
@@ -693,6 +750,31 @@ mod tests {
         assert_eq!(c.ui_zoom, 0.0);
         // 0 = 跟随系统，交给 egui 时必须是 1.0（否则整个界面缩成 0）。
         assert_eq!(c.zoom_factor(), 1.0);
+        assert!(c.renderer.is_empty());
+    }
+
+    /// 渲染后端的三个来源要按优先级排队：环境变量 > 配置 > 默认 glow。
+    ///
+    /// 环境变量这一支在测试里改不了（`std::env::set_var` 是进程级的，会和
+    /// 别的测试抢），所以只在环境里没有 `ADL_RENDERER` 时跑这几条断言。
+    #[test]
+    fn renderer_choice_falls_back_to_glow() {
+        let mut c = Config::default();
+        if c.renderer_from_env() {
+            return;
+        }
+        // 空串 = 正常模式，省内存那一档。
+        assert_eq!(c.renderer_choice(), "glow");
+        // 手写错的值也当正常模式，不能让一个拼写错误把软件卡在安全启动里。
+        c.renderer = "dx11".into();
+        assert_eq!(c.renderer_choice(), "glow");
+        c.renderer = "wgpu".into();
+        assert_eq!(c.renderer_choice(), "wgpu");
+        // 老文档里写的是 vulkan，同一个后端，别让它悄悄退回 glow。
+        c.renderer = "Vulkan".into();
+        assert_eq!(c.renderer_choice(), "wgpu");
+        c.renderer = " glow ".into();
+        assert_eq!(c.renderer_choice(), "glow");
     }
 
     #[test]

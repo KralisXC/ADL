@@ -5468,7 +5468,84 @@ struct GrantAsk {
 而那天用户手上只有一个连不上的程序。把它们和并发数、UA 放在同一张设置页里，
 不是功能，是留一条退路。
 
-### 13.55 待续
+### 13.55 渲染后端交出来：默认省内存，崩了自动进安全启动（2026-12-07）
+
+#### 13.55.1 为什么要把默认改回 glow
+
+用户 m42099 问「为什么打开 GUI 就 287 MB」。实测同一份二进制、同一台机器（Intel Iris Plus 核显）：
+
+| 后端 | 任务管理器「内存」 | 关键 DLL |
+|---|---|---|
+| wgpu / DX12 | 282 MB | `igc64.dll` 55.6 + `igd12dxva64.dll` 48.9 + `igd12um64icl.dll` 10.3 + D3D 运行时 14.5 |
+| glow / OpenGL | 75.5 MB | `igc64.dll` 55.6 + `ig11icd64.dll` 17.1 |
+
+差的那 200 MB 是 Intel 的 DX12 驱动套件，不是我们的代码 —— 任何 DX12 程序在这台机器上都会拉进来。不是泄漏：glow 启动后 0/15/30 秒为 143.7/145.4/147.1 MB（含共享页），wgpu 稳定 322 MB 不涨。
+
+之前默认 wgpu 的唯一理由是 §13.41 记的那次崩溃：glow 走的 `ig11icd64.dll`（31.0.101.2125）会偶发 `0xc0000005` 访问违例，表现为窗口「程序未响应」后进程消失。用户 m42187 定的方案是**两者都要**：平时用省内存的 glow，真崩了才自动升到 wgpu，并让用户自己决定留不留。
+
+#### 13.55.2 崩溃检测：一个标记文件，不是猜
+
+`crates/adl-gui/src/boot.rs`：
+
+```rust
+fn marker_path() -> PathBuf            // app_data_dir()/boot.lock
+pub fn take_crash_flag() -> bool       // 存在 = 上次没正常退出；读完后立刻重写（内容是 pid）
+pub fn clear_crash_flag()              // 正常退出时删
+pub fn restart_self() -> Result<(), String>
+```
+
+- 标记在 `data/` 而不是 `%TEMP%`：本机 `%TEMP%` 对 Rust 进程是拒绝访问（Os error 5），而且 `data/` 本来就是"这个安装的运行状态"该待的地方。
+- `take_crash_flag()` **读完就重写**，而不是等退出时创建：这样启动到一半再崩，下次仍然算崩过。
+- `clear_crash_flag()` 挂在 `eframe::App::on_exit`。🔴 eframe 0.37 的签名带参数：`fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>)` —— 少写一个参数是 `E0050`（需要 2 个参数）。
+- `main()` 里判断：`let crashed = boot::take_crash_flag(); let recovered = crashed && cfg.renderer_choice() != "wgpu";` —— 已经在安全模式里就不重复提示。
+
+#### 13.55.3 配置项与"保存即重启"
+
+`Config` 新增 `renderer: String`（`""` = 正常 / `"wgpu"` = 安全启动），配套两个方法：
+
+```rust
+pub fn renderer_choice(&self) -> &'static str   // ADL_RENDERER > self.renderer > "glow"
+pub fn renderer_from_env(&self) -> bool          // 设置页据此提示"当前由环境变量决定"
+```
+
+`renderer_choice()` 里认不出的值一律当正常模式 —— 拼写错误不该变成永久安全模式。
+
+设置页「渲染后端」用 `segmented(ui, "renderer", cur, &[(0,"正常模式（省内存）"),(1,"安全启动（wgpu）")])`，走的是和界面缩放同一套草稿 + 「已更改 N 项」+ 黄字「原：…」。
+
+**保存后重启**分两步，不能在 `do_save_settings` 里直接 spawn：
+
+1. 保存时比对 `self.s_renderer_safe != (cfg.renderer_choice() == "wgpu")`，变了就置 `self.restart_pending = true`；
+2. `fn ui` 开头看到 `restart_pending` 才 `restart_on_exit = true; closing = true; ctx.send_viewport_cmd(ViewportCommand::Close)`；
+3. `on_exit` 里 `clear_crash_flag()` 之后若 `restart_on_exit` 才 `restart_self()`。
+
+理由：`restart_self()` 要先 `platform::release_single_instance()` 再 spawn，而此刻旧进程还握着锁和窗口；在保存那一帧直接 spawn，新进程会撞上单实例锁（这正是 §13.2 记的"更新后程序消失"同一个坑）。走"关窗 → on_exit → spawn"这条现成路径，锁和标记的顺序天然是对的。`--wait-lock` 参数仍然传，留给 15 秒内还没退干净的情况。
+
+#### 13.55.4 询问框
+
+`fn show_safe_boot_modal`：`egui::Modal` + `fade_frame`/`fade_color`，宽 430，标题「上次没有正常退出」，两段说明后两个按钮：
+
+- 「用正常模式启动（省内存）」→ `set_settings({"renderer": ""})` + `restart_pending = true`；
+- 「继续安全启动」→ `set_settings({"renderer": "wgpu"})` + `restart_pending = true`；
+- 叉 / Esc（`resp.should_close()`）→ 只关框，不动配置 —— "这次先这么用着"。
+
+#### 13.55.5 实测
+
+隔离目录 `E:\ADL\probe\sbtest\`（`LOCALAPPDATA` 指向其 `data\`）：
+
+1. 首次启动 → `data\boot.lock` 出现，内容为 pid；
+2. 设置页点「安全启动（wgpu）」→ 顶部「已更改 1 项」、卡片带「已修改」、黄字「原：正常模式（省内存）」；
+3. 点「保存设置」→ 软件自己重启（新 pid），`config.toml` 落 `renderer = "wgpu"`；
+4. 手改回 `renderer = ""` 后 `Terminate` 硬杀 → `boot.lock` 留下；
+5. 再启动 → `startup.log` 出现 `[boot] 上次没有正常退出，本次先进安全模式（wgpu）`，主页弹出询问框；
+6. 点「继续安全启动」→ 重启，`config.toml` 保持 `renderer = "wgpu"`。
+
+#### 13.55.6 复用教训
+
+- **"内存大"要拆开看**：任务管理器那个数字里有一大半是显卡驱动的 DLL 映像。不查 `$p.Modules | Sort-Object ModuleMemorySize` 就只会怀疑自己泄漏。
+- **崩溃恢复不要靠猜**：标记文件 + `on_exit` 清除，比"上次退出码"可靠（进程被杀根本没有退出码可看）。
+- **改启动参数要重启，就得走正常关闭路径**：直接 `Command::spawn` 新进程会撞单实例锁，而"发 Close → on_exit 里 spawn"复用了更新流程里已经验证过的顺序。
+
+### 13.56 待续
 
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。

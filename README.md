@@ -129,15 +129,17 @@ adl config [--init]             # 查看/生成配置文件
 
 `adl-gui.exe` 是纯 Rust 原生界面（`eframe`/`egui`），同时编入两套渲染后端：
 
-| 后端 | 选择方式 | 说明 |
-|---|---|---|
-| wgpu | 默认（Windows 上强制 `WGPU_BACKEND=dx12`） | DX12 / Vulkan / Metal |
-| glow | `ADL_RENDERER=glow` | OpenGL，远程桌面/老核显兜底 |
-| vulkan | `ADL_RENDERER=vulkan` | 强制 `WGPU_BACKEND=vulkan` |
+| 后端 | 选择方式 | 内存 | 说明 |
+|---|---|---|---|
+| glow | 默认（设置页「渲染后端」= 正常模式） | 约 75 MB | OpenGL |
+| wgpu | 设置页「渲染后端」= 安全启动，或 `ADL_RENDERER=wgpu` | 约 280 MB | Windows 上强制 `WGPU_BACKEND=dx12`；多出来的是显卡驱动的 DX12 那套 |
+| vulkan | `ADL_RENDERER=vulkan` | 约 280 MB | 强制 `WGPU_BACKEND=vulkan` |
 
 窗口默认 1040×700，最小 1000×640（再小会把任务工具条右侧的按钮压掉）。
 
-> 默认走 wgpu 是因为 Intel 核显的 OpenGL 驱动（`ig11icd64.dll`）会偶发访问冲突，表现为窗口「程序未响应」。glow 保留作退路。
+渲染方式只能在启动时定，所以设置页改完「渲染后端」保存会直接重启软件。默认选 glow 是因为它省内存；代价是 Intel 核显的 OpenGL 驱动（`ig11icd64.dll`）会偶发访问冲突，表现为窗口「程序未响应」。
+
+> **安全启动**：程序在 `data/boot.lock` 留一个运行标记，正常退出时删掉。下次启动如果发现标记还在，说明上次是崩溃/被杀掉的，这一次强制用 wgpu 起来，并弹框问用户「用正常模式启动（省内存）」还是「继续安全启动」。`ADL_RENDERER` 环境变量优先于设置页。
 
 ### 页面
 
