@@ -342,6 +342,10 @@ auto_start = false
 show_on_auto_start = false        # 开机自启时是否露界面
 market_url = ""                   # 空 = 官方扩展中心索引
 
+# ── 换源（设置页「换源」卡）──
+update_api = ""                   # 空 = api.github.com；只填 API 端点，填网页地址会被 406
+mirror_prefixes = []              # 空 = 内置三个镜像；按顺序试，以 / 结尾
+
 # ── 浏览器接管 ──
 browser_port = 17800              # 首选端口，被占就顺延
 browser_send_cookies = true

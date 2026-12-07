@@ -231,6 +231,7 @@ pub async fn download_and_install(
     client: &reqwest::Client,
     entry: &Entry,
     root: &std::path::Path,
+    mirrors: &[String],
     on: &mut (dyn FnMut(MarketMsg) + Send),
 ) -> Result<String, String> {
     let cache = cache_dir();
@@ -251,7 +252,7 @@ pub async fn download_and_install(
     // 为什么这里敢走镜像：`entry.sha256` 来自**已经验签的** `index.json`
     // （见 `fetch_index`，ed25519 签过），不是明文，也不是镜像给的。
     // 所以镜像能改字节但改不了哈希，对不上就丢弃换下一个源。
-    let mut cands: Vec<(String, &'static str)> = crate::update::MIRRORS
+    let mut cands: Vec<(String, &'static str)> = mirrors
         .iter()
         .filter_map(|p| crate::update::mirror_url(p, &entry.zip).map(|u| (u, "镜像")))
         .collect();
@@ -401,7 +402,13 @@ pub fn start_install(
             let _ = tx_p.send(m);
         };
         let out = match market_client(&cfg_gui) {
-            Ok(client) => download_and_install(&client, &entry, &root, &mut on).await,
+            Ok(client) => {
+                let mirrors = {
+                    let cfg = cfg_gui.cfg.lock().unwrap();
+                    cfg.mirror_prefixes_or(crate::update::MIRRORS)
+                };
+                download_and_install(&client, &entry, &root, &mirrors, &mut on).await
+            }
             Err(e) => Err(e),
         };
         let _ = tx.send(MarketMsg::Done(out));

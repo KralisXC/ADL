@@ -240,6 +240,22 @@ pub struct Config {
     /// 之所以做成可配置：官方源是 GitHub raw，国内直连经常抽风；用户
     /// 换成镜像或自己 fork 的仓库时不用改代码。
     pub market_url: String,
+    /// 自动更新的接口地址（GitHub Releases API）。空 = 用内置官方源。
+    ///
+    /// 用户 m41579：「自动更新地址也可以换源」—— 官方 api.github.com 在国内
+    /// 常被限速，换成自己的反代 / 代理网关时不用改代码。
+    ///
+    /// 必须是 **API** 端点（`.../releases/latest`），不是网页地址：网页端点
+    /// 会被 GitHub 回 406（见 `update::DEFAULT_RELEASES_API` 的注释）。
+    pub update_api: String,
+    /// 下载加速镜像的前缀列表（每个都以 `/` 结尾），按顺序试。
+    ///
+    /// 空 = 用内置的三个（`update::MIRRORS`）。用户 m41579：「这个换源就是
+    /// 更改下载的加速那些的」—— 镜像挂了或想用自己搭的，在这里改。
+    ///
+    /// 🔴 只在**能验哈希**时才用镜像（更新包用 GitHub 官方 digest、插件包用
+    /// 已验签的 `index.json` 里的 sha256）；不能验的函数不接受这个参数。
+    pub mirror_prefixes: Vec<String>,
     /// 浏览器接管：ADL 本地 API 的**首选**端口。
     ///
     /// 只是个起点，不是硬性要求：用户 m26072 要求「本地接口的话就自动吧，
@@ -338,6 +354,8 @@ impl Default for Config {
             auto_start: false,
             show_on_auto_start: false,
             market_url: String::new(),
+            update_api: String::new(),
+            mirror_prefixes: Vec::new(),
             browser_port: 17800,
             browser_send_cookies: true,
             browser_min_mb: 0,
@@ -406,6 +424,32 @@ impl Config {
             .get(id)
             .map(|p| p.enabled)
             .unwrap_or(default)
+    }
+
+    /// 生效的镜像前缀列表。
+    ///
+    /// 配置里没写（或写了但全是空行）时回退到传入的内置默认值 —— 默认值
+    /// 定义在 GUI 侧（`update::MIRRORS`），这里只负责"用户改过没有"。
+    ///
+    /// 顺手做三件小事：去空白、去掉不以 `/` 结尾的（`prefix + url` 拼起来
+    /// 会粘在一起变成 `https://a.comhttps://github.com/...`）、去重。
+    pub fn mirror_prefixes_or(&self, fallback: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in &self.mirror_prefixes {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            // 缺尾斜杠是手打时最常见的一处错，补上比报错友好。
+            let p = if p.ends_with('/') { p.to_string() } else { format!("{p}/") };
+            if !out.iter().any(|x| x == &p) {
+                out.push(p);
+            }
+        }
+        if out.is_empty() {
+            out = fallback.iter().map(|s| (*s).to_string()).collect();
+        }
+        out
     }
 
     pub fn dir_path(&self) -> PathBuf {
@@ -571,6 +615,20 @@ show_on_auto_start = false
 # 官方源走 GitHub raw，连不上时可以换成镜像或自己 fork 的仓库。
 market_url = ""
 
+# 自动更新的接口地址（GitHub Releases API）。留空 = 用内置官方源：
+#   https://api.github.com/repos/KralisXC/ADL/releases/latest
+# 只能填 API 端点；填网页地址（.../releases/latest）会被 GitHub 回 406。
+update_api = ""
+
+# 下载加速镜像前缀，一行一个，按顺序试。留空 = 用内置的三个：
+#   https://gh-proxy.com/
+#   https://ghfast.top/
+#   https://ghproxy.net/
+# 只对 github.com 的下载地址生效，且只在能用哈希验证时才走（更新包比对
+# GitHub 官方 digest，插件包比对 index.json 里签过名的 sha256）。
+# 例：mirror_prefixes = ["https://gh-proxy.com/"]
+mirror_prefixes = []
+
 # ── 浏览器接管 ────────────────────────────────────────────────
 # 浏览器扩展自己只有一个「接管开关」，其余行为都在这里调。
 #
@@ -622,6 +680,8 @@ mod tests {
         assert!(!c.auto_start);
         assert!(!c.show_on_auto_start);
         assert!(c.market_url.is_empty());
+        assert!(c.update_api.is_empty());
+        assert!(c.mirror_prefixes.is_empty());
         assert_eq!(c.browser_port, 17800);
         assert!(c.browser_send_cookies);
         assert_eq!(c.browser_min_mb, 0);
@@ -672,6 +732,27 @@ mod tests {
         assert_eq!(c.zoom_factor(), 0.5);
         c.ui_zoom = 1.25;
         assert_eq!(c.zoom_factor(), 1.25);
+    }
+
+    /// 镜像前缀的三条规矩：留空回退内置、缺尾斜杠补上、重复的只留一份。
+    #[test]
+    fn mirror_prefixes_fall_back_and_normalize() {
+        const FALLBACK: &[&str] = &["https://a.example/", "https://b.example/"];
+        let mut c = Config::default();
+        // 没配过 → 用内置那套
+        assert_eq!(c.mirror_prefixes_or(FALLBACK), vec![
+            "https://a.example/".to_string(),
+            "https://b.example/".to_string()
+        ]);
+        // 配了但全是空行 → 仍然回退（不能变成"一个镜像都没有"）
+        c.mirror_prefixes = vec!["".into(), "   ".into()];
+        assert_eq!(c.mirror_prefixes_or(FALLBACK).len(), 2);
+        // 手打缺尾斜杠要补：否则 `prefix + url` 拼出 `https://x.comhttps://...`
+        c.mirror_prefixes = vec!["  https://mine.example ".into(), "https://mine.example/".into()];
+        assert_eq!(c.mirror_prefixes_or(FALLBACK), vec!["https://mine.example/".to_string()]);
+        // 填了就完全替换内置列表，不是"追加"
+        c.mirror_prefixes = vec!["https://only.example/".into()];
+        assert_eq!(c.mirror_prefixes_or(FALLBACK), vec!["https://only.example/".to_string()]);
     }
 
     #[test]

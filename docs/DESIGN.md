@@ -5409,7 +5409,66 @@ struct GrantAsk {
 把选择权交回用户，安装包小四倍，插件市场那条链路也顺带被真正用起来 ——
 不然它永远只是个摆设。
 
-### 13.54 待续
+### 13.54 换源：把三个写死的地址交出来（2026-12-07）
+
+用户 m41579：「插件中心的换源没地方改，你在设置添加一下……这个换源就是更改
+下载的加速那些的（自动更新地址也可以换源）」。
+
+#### 13.54.1 三个地址，一处改
+
+| 项 | 原来 | 现在 |
+|---|---|---|
+| 自动更新接口 | `update::DEFAULT_RELEASES_API` 常量 | `Config.update_api`，空 = 常量 |
+| 下载加速镜像 | `update::MIRRORS` 常量，`download_exe` 直接读 | `Config.mirror_prefixes`，空 = 常量 |
+| 插件市场索引 | `Config.market_url` 已有，但**设置页没有输入框** | 同一张「换源」卡 |
+
+前两个是真的写死：`update::MIRRORS` 是 `&[&str]`，`market::download_and_install`
+与 `update::download_exe` 都直接遍历它。国内直连 GitHub 只有 12 KB/s，镜像
+是可用性的前提，但镜像会挂 —— 挂的时候只能等作者发新版本，这就是问题。
+
+#### 13.54.2 镜像列表的规范化放在 `Config` 里
+
+`Config::mirror_prefixes_or(fallback)` 干四件事：`trim`、丢空行、**缺尾斜杠
+自动补 `/`**、去重；结果为空才回退 `fallback`。
+
+补斜杠不是洁癖：`mirror_url(prefix, url)` 是 `format!("{prefix}{url}")`，
+少了斜杠会拼出 `https://a.comhttps://github.com/...` —— 一个语法合法但永远
+连不上的地址，报错还长得像"镜像挂了"。
+
+规范化放在 `Config` 而不是调用点，是因为三个调用点（`update::start_download`、
+`market::start_install`、将来的新调用方）都应该拿到同一个形状的列表。
+
+#### 13.54.3 多行输入框的坑
+
+加速镜像是多行（一行一个），用 `TextEdit::multiline`。自动化测试时踩到：
+
+- `SendKeys` 打 ASCII 字母会被**中文输入法**吞进候选窗（实测输入 `https`
+  变成「偷偷爬上」）；
+- 多行 `TextEdit` 里 `Ctrl+A` 注入偶尔不生效，表现为"追加"而不是"替换"。
+
+结论：注入文本一律走 `keybd_event`（`VkKeyScanW` 取虚拟键），清空用
+`End` + 连续退格，多行内容用剪贴板 `Ctrl+V`。这套工具在
+`E:\ADL\probe\scr.cs`（`[Scr]::TypeAscii` / `ClearByBackspace` / `Paste`）。
+
+#### 13.54.4 保存链路
+
+三处地址都是草稿字段（`s_update_api` / `s_mirrors` / `s_market_url`），
+走和并发、限速一样的「改了 → 显示已更改 N 项 → 点保存才落盘」。
+`do_save_settings` 里 `s_mirrors` 先按行拆、去空、再进 `json!`；
+`set_settings` 侧再 `trim` 一次（外部 API 调用方可能不干净）。
+
+`market_url` 保存后必须同步 `App.market_url`（启动时算的那个快照），
+否则插件页还拿旧地址去拉 —— 而空串要翻译成 `market::DEFAULT_INDEX_URL`，
+这个翻译只在 `App::new` 里做过一次。
+
+#### 13.54.5 复用教训
+
+**凡是"用户装不到东西时唯一的出路"的地址，都不能是常量。** 镜像、索引、
+更新接口都属于这一类：它们坏掉的那天，恰恰是用户最需要换掉它们的那天，
+而那天用户手上只有一个连不上的程序。把它们和并发数、UA 放在同一张设置页里，
+不是功能，是留一条退路。
+
+### 13.55 待续
 
 
 - macOS / Linux 的**真机**构建验证仍未做（本机只有 Windows；M 芯片 Mac 无法在本机测）。

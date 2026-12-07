@@ -289,6 +289,13 @@ struct App {
     s_max_tasks: u64,
     // 启动时检查更新 —— 草稿值
     s_check_update: bool,
+    /// 自动更新的接口地址 —— 草稿值。空 = 用内置官方源（用户 m41579：
+    /// 「自动更新地址也可以换源」）。
+    s_update_api: String,
+    /// 下载加速镜像前缀，多行文本一行一个 —— 草稿值。空 = 用内置那三个。
+    s_mirrors: String,
+    /// 插件市场索引地址 —— 草稿值。空 = 用内置官方源。
+    s_market_url: String,
     // 开机自启动 —— 草稿值。真相在注册表里（用户可能用任务管理器的
     // 「启动」页关掉它，那种工具只删注册表、不改我们的配置），
     // 所以这个值每次都从 `platform::auto_start_enabled()` 读回来。
@@ -875,6 +882,9 @@ impl App {
             s_mode: if cfg.mode_trusted() { "trusted".into() } else { "safe".into() },
             s_max_tasks: cfg.max_concurrent_tasks as u64,
             s_check_update: cfg.check_update,
+            s_update_api: cfg.update_api.clone(),
+            s_mirrors: cfg.mirror_prefixes.join("\n"),
+            s_market_url: cfg.market_url.clone(),
             // 自启动以注册表为准，不信配置：用户可能在任务管理器的「启动」
             // 页把它关了，那种操作只删注册表项、不会改 config.toml。
             s_auto_start: platform::auto_start_enabled(),
@@ -1082,6 +1092,16 @@ impl App {
             // 下面几项以前是"一改就落盘"，现在和别的设置一样走草稿
             "max_concurrent_tasks": self.s_max_tasks,
             "check_update": self.s_check_update,
+            // 换源三项（用户 m41579）：自动更新接口、下载加速镜像前缀、
+            // 插件市场索引。空串/空列表都表示"回到内置默认"。
+            "update_api": self.s_update_api,
+            "mirror_prefixes": self
+                .s_mirrors
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>(),
+            "market_url": self.s_market_url,
             "auto_start": self.s_auto_start,
             "show_on_auto_start": self.s_show_on_boot,
             "close_action": self.s_close_action,
@@ -1112,6 +1132,16 @@ impl App {
                 }
                 // 队列上限可能被调大了，立刻看一眼有没有空位可以补。
                 queue_fn::pump_queue(&self.gui);
+                // 市场索引地址可能刚被改过 —— 这里同步"当前实际用的 URL"，
+                // 否则插件页还会拿旧地址去拉（`App.market_url` 是启动时算的）。
+                {
+                    let cfg = self.gui.cfg.lock().unwrap();
+                    self.market_url = if cfg.market_url.trim().is_empty() {
+                        market::DEFAULT_INDEX_URL.to_string()
+                    } else {
+                        cfg.market_url.clone()
+                    };
+                }
                 self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
             }
             Err(e) => self.set_status(e, true),
@@ -1133,6 +1163,9 @@ impl App {
         };
         self.s_max_tasks = cfg.max_concurrent_tasks as u64;
         self.s_check_update = cfg.check_update;
+        self.s_update_api = cfg.update_api.clone();
+        self.s_mirrors = cfg.mirror_prefixes.join("\n");
+        self.s_market_url = cfg.market_url.clone();
         // 「取消」把自启动也退回注册表的当前实际状态（不是配置里的值）：
         // 用户改了开关但没保存，取消就该回到"现在真的会怎样"。
         self.s_auto_start = platform::auto_start_enabled();
@@ -1204,6 +1237,28 @@ impl App {
             n += 1;
         }
         if self.s_check_update != cfg.check_update {
+            n += 1;
+        }
+        if self.s_update_api.trim() != cfg.update_api.trim() {
+            n += 1;
+        }
+        // 镜像按"有效行"比：多敲几个空行、行尾多个空格不该算改动。
+        let draft_mirrors: Vec<&str> = self
+            .s_mirrors
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let saved_mirrors: Vec<&str> = cfg
+            .mirror_prefixes
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if draft_mirrors != saved_mirrors {
+            n += 1;
+        }
+        if self.s_market_url.trim() != cfg.market_url.trim() {
             n += 1;
         }
         // 自启动跟**注册表实际状态**比，不跟配置比：任务管理器里关掉自启动
@@ -4936,6 +4991,9 @@ impl App {
             was_show_on_boot,
             was_delete_files,
             was_ui_zoom,
+            was_update_api,
+            was_mirrors,
+            was_market_url,
         ) = {
             let cfg = self.gui.cfg.lock().unwrap();
             (
@@ -4964,6 +5022,9 @@ impl App {
                 cfg.show_on_auto_start,
                 cfg.delete_files_choice,
                 cfg.ui_zoom,
+                cfg.update_api.clone(),
+                cfg.mirror_prefixes.join("\n"),
+                cfg.market_url.clone(),
             )
         };
         // 自启动的"原值"不取配置，取注册表实际状态（任务管理器关掉后
@@ -4974,6 +5035,22 @@ impl App {
         let was_dir = (self.s_dir.trim() != was_dir.trim()).then_some(was_dir);
         let was_proxy = (self.s_proxy.trim() != was_proxy.trim()).then_some(was_proxy);
         let was_ua = (self.s_ua.trim() != was_ua.trim()).then_some(was_ua);
+        // 换源那三个地址既要判"脏没脏"又要显示"原：…"，所以原值单独留一份
+        // 纯字符串 —— 上面那种 `then_some` 的写法会把它变成 `Option`。
+        let saved_update_api = was_update_api;
+        let saved_market_url = was_market_url;
+        let was_mirrors = (self
+            .s_mirrors
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            != was_mirrors
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>())
+        .then_some(was_mirrors);
 
         // ── 并发：只给档位，不给自由输入 ──
         // 用户要求"最大值 + 固定 1/2/4/8/16/32/64，本质还是自适应"：
@@ -5146,6 +5223,119 @@ impl App {
                 _ => {}
             }
         }
+
+        ui.add_space(10.0);
+
+        // ── 换源（用户 m41579）──
+        // 「插件中心的换源没地方改」：市场索引地址早在 `Config` 里，但设置页
+        // 一直没有输入框，插件页的「换源…」按钮只是跳到这里干瞪眼。顺手把
+        // 另外两个同类的地址也放进来：自动更新接口、下载加速镜像。
+        ui.add_space(12.0);
+        let mirrors_dirty = was_mirrors.is_some();
+        let rest_dirty = self.s_update_api.trim() != saved_update_api.trim()
+            || self.s_market_url.trim() != saved_market_url.trim();
+        adl_ui::widgets::card(ui, |ui| {
+            dirty_title(ui, "换源", mirrors_dirty || rest_dirty);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(116.0, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let label = "更新接口";
+                        if self.s_update_api.trim() != saved_update_api.trim() {
+                            ui.label(egui::RichText::new(label).strong().color(pal().accent));
+                        } else {
+                            ui.label(label);
+                        }
+                    },
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s_update_api)
+                        .hint_text("留空 = 内置的 api.github.com")
+                        .desired_width((ui.available_width() - 8.0).max(200.0)),
+                );
+            });
+            ui.add_space(2.0);
+            adl_ui::widgets::hint(
+                ui,
+                "只填 API 端点（…/releases/latest）。填网页地址会被 GitHub 回 406。",
+            );
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(116.0, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let label = "市场索引";
+                        if self.s_market_url.trim() != saved_market_url.trim() {
+                            ui.label(egui::RichText::new(label).strong().color(pal().accent));
+                        } else {
+                            ui.label(label);
+                        }
+                    },
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s_market_url)
+                        .hint_text("留空 = 内置的 adl-extensions 官方源")
+                        .desired_width((ui.available_width() - 8.0).max(200.0)),
+                );
+            });
+            ui.add_space(2.0);
+            adl_ui::widgets::hint(
+                ui,
+                "插件市场拉的是这里的 index.json。换镜像或自己的 fork 时改这一项。",
+            );
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(116.0, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let label = "加速镜像";
+                        if mirrors_dirty {
+                            ui.label(egui::RichText::new(label).strong().color(pal().accent));
+                        } else {
+                            ui.label(label);
+                        }
+                    },
+                );
+                // 一行一个，多行输入。
+                ui.vertical(|ui| {
+                    let w = (ui.available_width() - 8.0).max(200.0);
+                    ui.add_sized(
+                        [w, 62.0],
+                        egui::TextEdit::multiline(&mut self.s_mirrors)
+                            .hint_text("留空 = 内置的三个镜像")
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if let Some(orig) = &was_mirrors {
+                        let shown = if orig.trim().is_empty() {
+                            "内置的三个".to_string()
+                        } else {
+                            orig.replace('\n', " · ")
+                        };
+                        adl_ui::widgets::hint_was(ui, &format!("原：{shown}"));
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            adl_ui::widgets::hint(
+                ui,
+                "一行一个，按顺序试，以 / 结尾。只对 github.com 的下载地址生效，\
+                 而且只在能用哈希验证时才走（更新包比对官方摘要，插件包比对签过名的 sha256）。",
+            );
+            ui.add_space(6.0);
+            if ui.button("填回内置镜像").clicked() {
+                self.s_mirrors = update::MIRRORS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        });
 
         ui.add_space(10.0);
         let mode_opts: [(&str, &str); 2] = [
@@ -7639,6 +7829,9 @@ fn settings_json(cfg: &Config) -> Value {
         "user_agent": cfg.user_agent,
         "max_concurrent_tasks": cfg.max_concurrent_tasks,
         "check_update": cfg.check_update,
+        "update_api": cfg.update_api,
+        "mirror_prefixes": cfg.mirror_prefixes,
+        "market_url": cfg.market_url,
         "auto_start": cfg.auto_start,
         "show_on_auto_start": cfg.show_on_auto_start,
         "close_action": cfg.close_action,
@@ -7707,6 +7900,22 @@ fn set_settings(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
     }
     if let Some(b) = args.get("check_update").and_then(|x| x.as_bool()) {
         cfg.check_update = b;
+    }
+    // ── 换源（用户 m41579）──
+    // 空串 = 回到内置官方源，这是配置层的约定，不是"清空配置"。
+    if let Some(u) = args.get("update_api").and_then(|x| x.as_str()) {
+        cfg.update_api = u.trim().to_string();
+    }
+    if let Some(arr) = args.get("mirror_prefixes").and_then(|x| x.as_array()) {
+        cfg.mirror_prefixes = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(u) = args.get("market_url").and_then(|x| x.as_str()) {
+        cfg.market_url = u.trim().to_string();
     }
     // 注意：这里只记下用户的意愿，真正的动作（写/删注册表 Run 项）由
     // 调用方 `do_save_settings` 做 —— 因为 `set_settings` 也走命令行/API，

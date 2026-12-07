@@ -216,6 +216,9 @@ fn update_dir() -> PathBuf {
 /// GitHub 的加速镜像前缀，按实测速度排序（2026-11 本机测：gh-proxy.com
 /// 约 5 MB/s，直连 180 秒都下不完一个 11 MB 的 exe）。
 ///
+/// 这是**内置默认值**：用户在设置里填了 `mirror_prefixes` 就整份替换掉，
+/// 没填才用这一套（用户 m41579：「换源就是更改下载的加速那些的」）。
+///
 /// 🔴 **只有拿到 GitHub 官方 digest 才允许走镜像**（见 `download_exe`）。
 /// 镜像站在中间，能改字节也能换成自己的程序；`api.github.com` 给的
 /// `sha256:` 摘要不在镜像的信任链里，两者一对就知道有没有被换。
@@ -259,11 +262,15 @@ pub enum DlMsg {
 ///
 /// `on` 每收一块调用一次（已在内部限流，约每 256 KB 一次），
 /// 给 UI 画进度条用。
+///
+/// `mirrors` 是生效的镜像前缀（用户可在设置里改，见
+/// `Config::mirror_prefixes_or`）；空 slice = 不走镜像。
 pub async fn download_exe(
     client: &reqwest::Client,
     url: &str,
     expect_size: u64,
     expect_sha256: Option<&str>,
+    mirrors: &[String],
     // `+ Send` 是必须的：`download_exe` 跑在 `Runtime::spawn` 出来的任务里，
     // 那个 future 要求 `Send`，而回调会跨 await 存活。
     on: &mut (dyn FnMut(DlMsg) + Send),
@@ -275,7 +282,7 @@ pub async fn download_exe(
     // 候选顺序：能验签时先镜像后直连；不能验签时只有直连。
     let mut urls: Vec<String> = Vec::new();
     if expect_sha256.is_some() {
-        urls.extend(MIRRORS.iter().filter_map(|p| mirror_url(p, url)));
+        urls.extend(mirrors.iter().filter_map(|p| mirror_url(p, url)));
     }
     urls.push(url.to_string());
 
@@ -450,14 +457,20 @@ fn update_client(gui: &Arc<Gui>) -> Result<reqwest::Client, String> {
     adl_core::http::build_client(&ua, cfg.http1, proxy).map_err(|e| format!("建 HTTP 客户端失败: {e}"))
 }
 
-/// 后台查最新版本。地址为空时用 `DEFAULT_RELEASES_API`。
+/// 后台查最新版本。`api` 为空时用配置里的 `update_api`，再为空才用
+/// `DEFAULT_RELEASES_API`（用户 m41579：「自动更新地址也可以换源」）。
 pub fn start_check(gui: &Arc<Gui>, api: String) -> Receiver<Result<ReleaseInfo, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let rt_gui = Arc::clone(gui);
     let cfg_gui = Arc::clone(gui);
     rt_gui.rt.spawn(async move {
         let url = if api.trim().is_empty() {
-            DEFAULT_RELEASES_API.to_string()
+            let from_cfg = cfg_gui.cfg.lock().unwrap().update_api.trim().to_string();
+            if from_cfg.is_empty() {
+                DEFAULT_RELEASES_API.to_string()
+            } else {
+                from_cfg
+            }
         } else {
             api
         };
@@ -496,7 +509,13 @@ pub fn start_download(
         };
         let out = match update_client(&cfg_gui) {
             Ok(client) => {
-                download_exe(&client, &url, size, sha256.as_deref(), &mut on).await
+                // 镜像前缀这时候再读一次配置：用户可能刚在设置里改完就来点
+                // 「下载」（配置是 `Mutex<Config>`，这里读一次就松手）。
+                let mirrors = {
+                    let cfg = cfg_gui.cfg.lock().unwrap();
+                    cfg.mirror_prefixes_or(MIRRORS)
+                };
+                download_exe(&client, &url, size, sha256.as_deref(), &mirrors, &mut on).await
             }
             Err(e) => Err(e),
         };
