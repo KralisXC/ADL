@@ -142,6 +142,37 @@ async function probeBridge(port) {
   }
 }
 
+/**
+ * 把发现端口往上扫一小段，找正在跑的桌面端。
+ *
+ * 为什么需要（用户 m43876）：托盘「退出并重启」时新进程比旧进程先起来，
+ * 那一刻 17800 还被旧进程占着，新进程就顺延到了 17801 —— 而 17800 上的
+ * "发现端口"同样绑不上。等旧进程真退出，17800 就空着了，可桌面端不会回头
+ * 再去绑它。于是扩展只问 17800 时永远问不到，以为 ADL 没开，去"拉起"一个
+ * 已经在跑的实例：主窗口被提到前面，新建下载窗却一个都不出来。
+ *
+ * 桌面端那边已经补了"后台等 17800 空出来"（`watch_discovery_port`），这里
+ * 再扫一段是双保险：哪怕真的落在 17801..17819 上也能找回来。
+ *
+ * 只扫 20 个、每个都指向 127.0.0.1，连不上是立刻失败（毫秒级），不会拖慢。
+ */
+async function scanForBridge(count = 20) {
+  for (let i = 0; i < count; i++) {
+    const p = DISCOVER_PORT + i;
+    const hit = await probeBridge(p);
+    if (hit) {
+      console.log(`[ADL] 在 ${p} 上找到了桌面端`);
+      bridgeCache = { at: nowMs(), base: hit.base, cfg: hit.cfg };
+      tokenCache = null;
+      try {
+        await chrome.storage.local.set({ lastPort: hit.cfg.port || p });
+      } catch (_) {}
+      return bridgeCache;
+    }
+  }
+  return null;
+}
+
 /** 拿桌面端能力 + 真实端口。缓存 30 秒。 */
 async function getBridge({ force = false } = {}) {
   if (!force && bridgeCache && nowMs() - bridgeCache.at < BRIDGE_TTL) {
@@ -163,6 +194,10 @@ async function getBridge({ force = false } = {}) {
       return bridgeCache;
     }
   }
+  // 已知的两个端口都没人应声，再往上扫一段：桌面端可能因为端口竞态落在了
+  // 17801 之后的端口上（见 scanForBridge 的注释）。
+  const scanned = await scanForBridge();
+  if (scanned) return scanned;
   bridgeCache = null;
   return null;
 }

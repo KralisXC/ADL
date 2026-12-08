@@ -83,14 +83,63 @@ pub fn start(gui: Arc<Gui>, port: u16) -> std::io::Result<u16> {
     spawn_listener(listener, gui.clone(), token.clone(), bridge.clone());
     if actual != DEFAULT_PORT {
         match TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
-            Ok(alias) => spawn_listener(alias, gui, token, bridge),
+            Ok(alias) => spawn_listener(alias, gui.clone(), token.clone(), bridge),
             // 端口被别的程序占了不算致命：用户手动把扩展指到真实端口也能用。
-            Err(e) => eprintln!(
-                "[api] {DEFAULT_PORT} 上绑不上发现端口（{e}），扩展需要手动填端口 {actual}"
-            ),
+            Err(e) => {
+                eprintln!("[api] {DEFAULT_PORT} 上暂时绑不上（{e}），后台继续等它空出来");
+                watch_discovery_port(gui, token, bridge);
+            }
         }
     }
     Ok(actual)
+}
+
+/// 在发现端口（17800）上守着：先试一次，绑不上就反复重试，直到它空出来。
+///
+/// 为什么不能"绑不上就算了"（用户 m43876）：
+///
+/// 托盘「退出并重启」时，旧进程还没走完退出流程，新进程就已经起来了
+/// —— `boot::restart_self` 为了让新进程别把自己当"第二个实例"，会**提前
+/// 放开单实例锁**。于是新进程立刻拿到锁、立刻绑端口，而这一刻 17800 还
+/// 握在旧进程手里 → 顺延到 17801，连发现端口也绑不上。等旧进程真退出了，
+/// 17800 才空出来，可这时候没人再去绑它了。
+///
+/// 扩展找 ADL 只会问两个端口：它自己记着的那个、和 17800（`DISCOVER_PORT`）。
+/// 17800 上没人应声 = 它认为 ADL 没开 → 走 native messaging 去"拉起" →
+/// 结果拉起的是那个正在运行的实例、只把主窗口提到前面。用户看到的就是
+/// 「点了下载没反应，只有下载器被置顶，没有新建下载窗」，再重启一次又好了
+/// （那次 17800 本来就空着）。
+///
+/// 还有一层：Windows 上只要这个端口还有 TIME_WAIT 的已连接套接字，重新
+/// bind 就会失败（std 没给监听套接字设 SO_REUSEADDR），而扩展每次接管都会
+/// 留一条连接 —— 所以重启后头几秒绑不上是常态，更要重试而不是放弃。
+fn watch_discovery_port(gui: Arc<Gui>, token: Arc<String>, bridge: BridgeCfg) {
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+    let _ = thread::Builder::new()
+        .name("adl-api-discovery".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + PATIENCE;
+            loop {
+                match TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
+                    Ok(l) => {
+                        eprintln!("[api] {DEFAULT_PORT} 空出来了，发现端口已就位");
+                        spawn_listener(l, gui, token, bridge);
+                        return;
+                    }
+                    Err(e) => {
+                        if std::time::Instant::now() >= deadline {
+                            eprintln!(
+                                "[api] 等了 {} 秒 {DEFAULT_PORT} 仍被占用（{e}），扩展需要手动填端口",
+                                PATIENCE.as_secs()
+                            );
+                            return;
+                        }
+                        thread::sleep(RETRY);
+                    }
+                }
+            }
+        });
 }
 
 /// 从 `preferred` 往上最多试 `PORT_TRIES` 个端口，返回第一个绑成功的监听器。
