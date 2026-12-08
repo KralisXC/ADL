@@ -149,25 +149,62 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExeName} /F >nul 2>&1"; Flags: runhidden waituntilterminated; RunOnceId: "KillAdl"
 
 [Code]
-// 装之前检查一下目标目录里有没有正在跑的 ADL —— AppMutex 已经能拦，
-// 但 AppMutex 只认「本程序的互斥量」，如果有人把 exe 换个名字跑就漏了。
-// 这里再按进程名兜一层，避免覆盖正在使用的二进制。
-function InitializeSetup(): Boolean;
+// ADL 现在还在不在跑？`Exec` 拿 tasklist + find 的退出码当答案。
+function AdlRunning(): Boolean;
 var
   ResultCode: Integer;
 begin
-  Result := True;
+  Result := False;
   if Exec(ExpandConstant('{cmd}'), '/C tasklist /FI "IMAGENAME eq adl-gui.exe" /NH | find /I "adl-gui.exe" >nul 2>&1',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := (ResultCode = 0);
+end;
+
+// 让出 CPU 一小会儿。Inno 的 Pascal Script 没有 Sleep，官方推荐用外部命令
+// 转一圈。🔴 不能用 `timeout`：它在没有控制台的子进程里会立刻报
+// "Input redirection is not supported" 然后返回，等于没等。`ping` 才是
+// 稳的那个（ms 参数这里用不上，固定 1 秒）。
+procedure Nap;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{cmd}'), '/C ping -n 2 127.0.0.1 >nul 2>&1', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// 装之前检查一下目标目录里有没有正在跑的 ADL —— AppMutex 已经能拦，
+// 但 AppMutex 只认「本程序的互斥量」，如果有人把 exe 换个名字跑就漏了。
+// 这里再按进程名兜一层，避免覆盖正在使用的二进制。
+//
+// 🔴 静默安装（自动更新走的就是这条路）绝不能弹框：没人会去点它，
+// 安装程序会永远挂在那儿。而且静默这条路本来就是我们自己拉起来的 ——
+// 调用方在拉起安装包之后就会自己退出，所以**先等它几秒**，等不到才强杀。
+// 顺序很重要：一上来就 taskkill 会把还在落盘配置的进程打断。
+function InitializeSetup(): Boolean;
+var
+  ResultCode, i: Integer;
+begin
+  Result := True;
+  if not AdlRunning() then
+    Exit;
+
+  if WizardSilent then
   begin
-    if ResultCode = 0 then
+    for i := 1 to 12 do
     begin
-      if MsgBox('ADL 正在运行。安装程序需要先把它关掉，继续吗？', mbConfirmation, MB_YESNO) = IDYES then
-        Exec(ExpandConstant('{cmd}'), '/C taskkill /IM adl-gui.exe /F >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
-      else
-        Result := False;
+      Nap;
+      if not AdlRunning() then
+        Exit;
     end;
+    // 十几秒还没退（比如卡在某个对话框上），只能强杀 —— 否则装不进去。
+    Exec(ExpandConstant('{cmd}'), '/C taskkill /IM adl-gui.exe /F >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exit;
   end;
+
+  if MsgBox('ADL 正在运行。安装程序需要先把它关掉，继续吗？', mbConfirmation, MB_YESNO) = IDYES then
+    Exec(ExpandConstant('{cmd}'), '/C taskkill /IM adl-gui.exe /F >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Result := False;
 end;
 
 // 卸载完提示一下 data\ 还在（用户数据，我们故意不删）。
@@ -176,10 +213,11 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     if DirExists(ExpandConstant('{app}\data')) then
-      MsgBox('你的配置、任务列表和日志还留在：' + #13#10 +
-             ExpandConstant('{app}\data') + #13#10#13#10 +
-             '这是有意保留的 —— 重装后能接着用。不需要的话直接删掉这个目录即可。',
-             mbInformation, MB_OK);
+      if not UninstallSilent then
+        MsgBox('你的配置、任务列表和日志还留在：' + #13#10 +
+               ExpandConstant('{app}\data') + #13#10#13#10 +
+               '这是有意保留的 —— 重装后能接着用。不需要的话直接删掉这个目录即可。',
+               mbInformation, MB_OK);
   end;
 end;
 

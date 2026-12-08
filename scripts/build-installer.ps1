@@ -55,8 +55,19 @@ if (-not $NoBuild) {
     # CARGO_PROFILE_* —— 开发时用 probe\eguiprobe\target 那套快速配置，
     # 出安装包用默认的 E:\ADL\target。
     $env:CARGO_TARGET_DIR = $TargetDir
-    & cargo build --release -p adl-gui -p adl-app 2>&1 | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -ne 0) { Fail "cargo build 失败（exit $LASTEXITCODE）" }
+    # 🔴 cargo 把 "Compiling …" 这类进度写 stderr，而 `2>&1 |` 会让 PowerShell
+    # 把它们包成 NativeCommandError；脚本开头是 `$ErrorActionPreference='Stop'`，
+    # 于是**第一行进度就中止整个打包**（看起来像编译失败，其实什么都没错）。
+    # 这一段临时放宽成 Continue，只认 cargo 的退出码。
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & cargo build --release -p adl-gui -p adl-app 2>&1 | ForEach-Object { Write-Host $_ }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if ($code -ne 0) { Fail "cargo build 失败（exit $code）" }
 }
 
 $rel = Join-Path $TargetDir 'release'
@@ -113,8 +124,17 @@ if (-not $NoSign) {
 Step '调用 Inno Setup'
 if (-not (Test-Path $Iscc)) { Fail "找不到 ISCC.exe：$Iscc（用 -Iscc 参数指定）" }
 Write-Host "ISCC：$Iscc"
-& $Iscc (Join-Path $root 'installer\adl.iss') 2>&1 | ForEach-Object { Write-Host $_ }
-if ($LASTEXITCODE -ne 0) { Fail "ISCC 失败（exit $LASTEXITCODE）" }
+# 同 cargo 那一段：ISCC 会把编译日志写 stderr，`2>&1 |` 包成 NativeCommandError
+# 会在 Stop 策略下直接中止。这里同样只认退出码。
+$prev = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & $Iscc (Join-Path $root 'installer\adl.iss') 2>&1 | ForEach-Object { Write-Host $_ }
+    $code = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prev
+}
+if ($code -ne 0) { Fail "ISCC 失败（exit $code）" }
 
 $setup = Join-Path $root "dist\ADL-Setup-$version.exe"
 if (-not (Test-Path $setup)) { Fail "没生成 $setup" }

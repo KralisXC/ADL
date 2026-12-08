@@ -71,11 +71,43 @@ pub struct ReleaseInfo {
     /// 发布页地址（没有可直接替换的 exe 时用它兜底）。
     pub page: String,
     /// `(文件名, 下载地址, 字节数)`。只有 Windows 的 `.exe` 才会被识别成可用。
+    ///
+    /// 这是**旧路线**（直接换 `adl-gui.exe`）用的，只有在 release 没挂安装包
+    /// 时才会用到 —— 见 `setup`。
     pub exe: Option<(String, String, u64)>,
     /// 上面那个 exe 的官方 sha256（小写十六进制）。GitHub 从 2024 年起在
     /// assets 里给 `digest`，但老 release 可能没有 —— 那时只能直连、
     /// 不准走镜像。
     pub exe_sha256: Option<String>,
+    /// `(文件名, 下载地址, 字节数)`：Inno Setup 打出来的安装包
+    /// （`ADL-Setup-x.y.z.exe`）。
+    ///
+    /// 用户 m44168：「到时候我们也是这种，直接使用这个iss的exe安装包更新吧」
+    /// —— 有这个就优先用它：安装包知道该放哪儿、该写哪些注册表、该建
+    /// `plugins\` 空目录，比我们自己"改个名再拷过去"完整得多。
+    pub setup: Option<(String, String, u64)>,
+    /// 安装包的官方 sha256，语义同 `exe_sha256`。
+    pub setup_sha256: Option<String>,
+}
+
+impl ReleaseInfo {
+    /// 这次更新到底该下哪个文件。
+    ///
+    /// 顺序：安装包 → `adl-gui.exe`。返回 `(文件名, 地址, 字节数, sha256)`；
+    /// 两个都没有就是 `None`（调用方退化成"打开发布页"）。
+    pub fn asset(&self) -> Option<(&str, &str, u64, Option<&str>)> {
+        if let Some((n, u, s)) = &self.setup {
+            return Some((n.as_str(), u.as_str(), *s, self.setup_sha256.as_deref()));
+        }
+        self.exe
+            .as_ref()
+            .map(|(n, u, s)| (n.as_str(), u.as_str(), *s, self.exe_sha256.as_deref()))
+    }
+
+    /// 这个更新是不是一个安装包（而不是裸 exe）。
+    pub fn is_setup(&self) -> bool {
+        self.setup.is_some()
+    }
 }
 
 /// 解析 GitHub 的 release JSON。
@@ -89,13 +121,20 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
     if version.is_empty() {
         return Err("发布信息里没有 tag_name".to_string());
     }
-    // 挑 Windows 可执行文件。
+    // 挑安装包，再挑裸 exe。
     //
     // 🔴 优先精确匹配 `adl-gui.exe`：release 里还会挂 `ADL-Setup-x.y.z.exe`
     // （安装包），两个都以 `.exe` 结尾，只按后缀找的话拿到哪个取决于 GitHub
     // 返回 asset 的顺序 —— 万一把安装包当成新版本，用户点"立即更新"后原地
     // 替换出来的 exe 会是个安装器，程序再也起不来。
     let name_is = |a: &&RawAsset, want: &str| a.name.eq_ignore_ascii_case(want);
+    // 安装包：名字里带 `setup` 且以 `.exe` 结尾（`ADL-Setup-0.3.1.exe`）。
+    // 大小写都认，用户自己改名成别的也无所谓 —— 只要不是 `adl-gui.exe`。
+    let is_setup = |a: &&RawAsset| {
+        let n = a.name.to_ascii_lowercase();
+        n.ends_with(".exe") && n.contains("setup")
+    };
+    let picked_setup = raw.assets.iter().find(is_setup);
     let picked = raw
         .assets
         .iter()
@@ -103,19 +142,24 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
         .or_else(|| {
             raw.assets.iter().find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".exe") && !n.starts_with("adl-setup")
+                n.ends_with(".exe") && !n.contains("setup")
             })
         });
-    let exe = picked.map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
     // `digest` 形如 `sha256:3a0fb5…`；不是 sha256 的一律当没有（GitHub 以后
     // 可能加别的算法，那时我们宁可不走镜像）。
-    let exe_sha256 = picked.and_then(|a| {
-        a.digest
-            .as_deref()
-            .and_then(|d| d.strip_prefix("sha256:"))
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-    });
+    let sha_of = |a: Option<&RawAsset>| {
+        a.and_then(|a| {
+            a.digest
+                .as_deref()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+    };
+    let exe = picked.map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
+    let exe_sha256 = sha_of(picked);
+    let setup = picked_setup.map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
+    let setup_sha256 = sha_of(picked_setup);
     Ok(ReleaseInfo {
         version,
         title: if raw.name.is_empty() {
@@ -127,6 +171,8 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
         page: raw.html_url,
         exe,
         exe_sha256,
+        setup,
+        setup_sha256,
     })
 }
 
@@ -425,7 +471,17 @@ pub async fn download_exe(
 ) -> Result<PathBuf, String> {
     let dir = update_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败: {e}"))?;
-    let dest = dir.join("adl-gui.new.exe");
+    // 落盘名跟着真实文件名走：安装包叫 `ADL-Setup-0.3.1.exe` 就存成那个名字，
+    // 裸 exe 仍是 `adl-gui.new.exe`。`apply_update` / `run_setup` 靠扩展名和
+    // 文件名判断该怎么处理，混用会变成"拿安装包去替换 adl-gui.exe"。
+    let name = url
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.split('?').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("adl-gui.new.exe")
+        .to_string();
+    let dest = dir.join(&name);
 
     // 候选顺序：能验签时先镜像后直连；不能验签时只有直连。
     let mut urls: Vec<String> = Vec::new();
@@ -466,7 +522,7 @@ pub async fn download_exe(
                 }
             }))
         };
-        let out = fetch_with_engine(gui, u, &dir, "adl-gui.new.exe", sink).await;
+        let out = fetch_with_engine(gui, u, &dir, &name, sink).await;
         match out {
             Ok(r) => {
                 // 引擎自己算过 sha256，不用再读一遍 11 MB 的文件。
@@ -485,12 +541,12 @@ pub async fn download_exe(
                         continue;
                     }
                 }
-                // 引擎在重名时会改名成 `adl-gui.new (1).exe`；这里统一收回到
-                // 调用方约定的 `adl-gui.new.exe`，免得 apply_update 找不到。
+                // 引擎在重名时会改名成 `xxx (1).exe`；这里统一收回到
+                // `dest`，免得调用方按原文件名找不到。
                 if r.path != dest {
                     let _ = std::fs::remove_file(&dest);
                     std::fs::rename(&r.path, &dest)
-                        .map_err(|e| format!("整理更新文件失败: {e}"))?;
+                        .map_err(|e| format!("整理下载文件失败: {e}"))?;
                 }
                 if expect_size > 0 && r.total != expect_size {
                     last_err = format!(
@@ -512,6 +568,92 @@ pub async fn download_exe(
     } else {
         last_err
     })
+}
+
+/// 拉起安装包，由调用方随后退出程序。
+///
+/// 用户 m44168：「到时候我们也是这种，直接使用这个 iss 的 exe 安装包更新吧」。
+/// 相比 `apply_update`（改名 → 拷 exe），走安装包多做对几件事：装到正确目录、
+/// 写 `adl://` 协议、补 `plugins\` 空目录、刷新卸载信息 —— 这些都是裸 exe
+/// 替换做不到的。
+///
+/// 几个参数的理由：
+/// - `/SILENT`：只出进度条，不弹下一步下一步。用户点的是"重启并安装"，
+///   不是要重装一遍。
+/// - `/CLOSEAPPLICATIONS`：万一还有别的副本在跑，交给 Restart Manager 收。
+/// - `/NORESTART`：绝不重启系统。
+/// - `/DIR=<当前 exe 所在目录>`：便携版用户放在别处也原地升级，不会凭空多出
+///   一份装到 `%LOCALAPPDATA%\Programs\ADL` 的副本。装到原目录还有个隐含
+///   好处：`data\` 就在 exe 旁边，用户的配置和任务列表原样还在。
+/// - `/SUPPRESSMSGBOXES`：Inno 自己的对话框走默认答案。
+///
+/// 🔴 **必须先退出、再让安装包动手**（这一条是实测撞出来的）：Inno 的
+/// `AppMutex` 检查发生在初始化阶段，比脚本里的 `InitializeSetup` 还早。
+/// 我们一边占着互斥量一边拉起安装包，安装包就会在"等这个程序退出"上
+/// 一直等（实测挂满 3 分钟，`/SILENT` 也照样等，不弹框）。
+///
+/// 所以这里写一个小的 `.cmd` 放到更新目录里：它先**轮询我们的 PID 直到消失**，
+/// 然后才跑安装包，装完再把新程序拉起来。cmd 活在我们的进程之外，我们退出
+/// 它不受影响。
+pub fn run_setup(setup: &Path) -> Result<PathBuf, String> {
+    let cur = std::env::current_exe().map_err(|e| format!("拿不到当前程序路径: {e}"))?;
+    let dir = cur
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "拿不到当前程序所在目录".to_string())?;
+    let pid = std::process::id();
+
+    #[cfg(windows)]
+    {
+        // 脚本内容都是纯 ASCII 之外只有路径，路径用引号包住即可。
+        // `ping` 当 sleep 用：`timeout` 在无控制台的子进程里会立刻报
+        // "Input redirection is not supported" 并返回，退化成忙等。
+        let script = format!(
+            concat!(
+                "@echo off\r\n",
+                "setlocal\r\n",
+                ":wait\r\n",
+                "tasklist /FI \"PID eq {pid}\" /NH 2>nul | find \"{pid}\" >nul\r\n",
+                "if not errorlevel 1 (\r\n",
+                "  ping -n 2 127.0.0.1 >nul\r\n",
+                "  goto wait\r\n",
+                ")\r\n",
+                "\"{setup}\" /SILENT /CLOSEAPPLICATIONS /NORESTART /SUPPRESSMSGBOXES /DIR=\"{dir}\"\r\n",
+                "if not exist \"{dir}\\adl-gui.exe\" exit /b 1\r\n",
+                // 带上 `--wait-lock`：PID 消失到互斥量真正释放之间还有极短的
+                // 窗口（句柄晚一步关），新进程要是刚好撞上就会把自己当成
+                // "第二个实例"然后退出 —— 表现是更新完程序不见了。
+                "start \"\" \"{dir}\\adl-gui.exe\" --wait-lock\r\n",
+            ),
+            pid = pid,
+            setup = setup.display(),
+            dir = dir.display(),
+        );
+        let script_path = update_dir().join("adl-update.cmd");
+        if let Some(p) = script_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("写更新脚本失败（可以手动双击安装包）: {e}"))?;
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("安装包已下好，但拉起失败（可以手动双击安装）: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(setup)
+            .arg("/SILENT")
+            .arg(format!("/DIR={}", dir.display()))
+            .spawn()
+            .map_err(|e| format!("安装包已下好，但拉起失败: {e}"))?;
+    }
+    Ok(setup.to_path_buf())
 }
 
 /// 把 `new_exe` 换成当前正在运行的可执行文件，然后由调用方退出程序。
@@ -559,6 +701,26 @@ pub fn cleanup_old() {
     old.set_file_name(format!("{name}.old"));
     if old.exists() {
         let _ = std::fs::remove_file(&old);
+    }
+    // 更新目录里的残包也一起清掉。那里只放"这一次"下载下来的安装包/exe，
+    // 而 `update_staged` 只活在内存里 —— 程序一重启它就失效了，留着纯占地方
+    // （安装包 6.8 MB，裸 exe 14 MB）。
+    //
+    // 🔴 只删 `.exe`：`adl-update.cmd` 也在同一个目录里，而 cmd.exe 是**边读
+    // 边执行**批处理的。我们是在它执行到最后一行、刚把我们拉起来之后才跑
+    // 到这里的，这时候把它脚下那份脚本删掉，剩下的收尾行就可能读不出来。
+    // 留一个几百字节的小文件比赌这个安全得多 —— 下次更新会直接覆盖它。
+    if let Ok(entries) = std::fs::read_dir(update_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let is_exe = p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false);
+            if is_exe && p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
 }
 
@@ -728,12 +890,15 @@ mod tests {
         let text = r#"{"tag_name":"v0.3.0","assets":[{"name":"src.tgz","browser_download_url":"u","size":1}]}"#;
         let r = parse_release(text).expect("parse");
         assert!(r.exe.is_none());
+        assert!(r.setup.is_none());
+        assert!(r.asset().is_none());
     }
 
-    /// 安装包也以 `.exe` 结尾。自动更新必须挑 `adl-gui.exe`，不能把
-    /// `ADL-Setup-x.y.z.exe` 当成新版本原地替换（那样程序会变成一个安装器）。
+    /// 安装包也以 `.exe` 结尾，但它是**另一个字段**：`setup`。
+    /// 🔴 不能因为 release 里挂了安装包就把 `adl-gui.exe` 认错 —— 那样
+    /// 自动更新会拿安装器去原地替换本体，程序再也起不来。
     #[test]
-    fn prefers_app_exe_over_installer() {
+    fn separates_installer_from_app_exe() {
         let text = r####"{
             "tag_name": "v0.2.0",
             "assets": [
@@ -743,8 +908,10 @@ mod tests {
         }"####;
         let r = parse_release(text).expect("parse");
         assert_eq!(r.exe.expect("应该有 exe").0, "adl-gui.exe");
+        assert_eq!(r.setup.expect("应该有安装包").0, "ADL-Setup-0.2.0.exe");
 
-        // 只剩安装包时宁可"没有可替换的目标"，也不能挑错。
+        // 只剩安装包：`exe` 为空，但 `setup` 在 —— 自动更新走安装包这条路
+        // 仍然可用（用户 m44168）。
         let text = r####"{
             "tag_name": "v0.2.0",
             "assets": [
@@ -752,7 +919,34 @@ mod tests {
             ]
         }"####;
         let r = parse_release(text).expect("parse");
-        assert!(r.exe.is_none(), "安装包不能当自动更新目标");
+        assert!(r.exe.is_none(), "安装包不能进 exe 字段");
+        assert!(r.is_setup());
+        let (name, _, size, sha) = r.asset().expect("应该挑到安装包");
+        assert_eq!(name, "ADL-Setup-0.2.0.exe");
+        assert_eq!(size, 99);
+        assert!(sha.is_none());
+    }
+
+    /// 有安装包时优先用它 —— 它会把程序、协议注册、`plugins\` 空目录一起装好。
+    #[test]
+    fn prefers_setup_over_bare_exe() {
+        let text = r####"{
+            "tag_name": "v0.3.1",
+            "assets": [
+                {"name": "adl-gui.exe", "browser_download_url": "https://x/app.exe", "size": 1024},
+                {"name": "ADL-Setup-0.3.1.exe", "browser_download_url": "https://x/setup.exe", "size": 99,
+                 "digest": "sha256:3A0FB552A5039BCB1A9551BEE31EEF0BB82A749A5339C63F6C206382F502EB40"}
+            ]
+        }"####;
+        let r = parse_release(text).expect("parse");
+        let (name, url, _, sha) = r.asset().expect("应该挑到安装包");
+        assert_eq!(name, "ADL-Setup-0.3.1.exe");
+        assert_eq!(url, "https://x/setup.exe");
+        // 摘要也要跟着安装包走，不能拿 exe 的那份。
+        assert_eq!(
+            sha,
+            Some("3a0fb552a5039bcb1a9551bee31eef0bb82a749a5339c63f6c206382f502eb40")
+        );
     }
 
     /// GitHub 在 asset 里给 `digest`（`sha256:<hex>`），这是走镜像的唯一

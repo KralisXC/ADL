@@ -5758,7 +5758,9 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if info.exe.is_some() {
+                        // 有安装包就下安装包（用户 m44168）；没有才退回裸 exe。
+                        let is_setup = info.is_setup();
+                        if info.asset().is_some() {
                             let label = if self.update_downloading {
                                 if self.update_verifying {
                                     "正在校验…"
@@ -5767,6 +5769,8 @@ impl App {
                                 }
                             } else if self.update_staged.is_some() {
                                 "已下载"
+                            } else if is_setup {
+                                "下载安装包"
                             } else {
                                 "下载更新"
                             };
@@ -5780,12 +5784,14 @@ impl App {
                                 download_now = true;
                             }
                             if self.update_staged.is_some()
-                                && ui.button("重启并安装").clicked()
+                                && ui
+                                    .button(if is_setup { "重启并安装" } else { "重启并替换" })
+                                    .clicked()
                             {
                                 apply_now = true;
                             }
                         } else {
-                            // 没挂 exe：只能让用户自己去发布页拿包。
+                            // 两个 asset 都没挂：只能让用户自己去发布页拿包。
                             if ui.button("打开发布页").clicked() {
                                 platform::open_in_browser(&info.page);
                             }
@@ -5843,25 +5849,39 @@ impl App {
         }
         if download_now {
             if let Some(info) = &self.update_info {
-                if let Some((_, url, size)) = &info.exe {
+                // 优先装包：安装包才知道该放哪儿、该写哪些注册表
+                // （用户 m44168）。没有安装包时才退回裸 exe。
+                if let Some((_, url, size, sha)) = info.asset() {
                     self.update_downloading = true;
                     self.update_got = 0;
-                    self.update_total = *size;
+                    self.update_total = size;
                     self.update_verifying = false;
                     self.update_dl_rx = Some(update::start_download(
                         &self.gui,
-                        url.clone(),
-                        *size,
-                        info.exe_sha256.clone(),
+                        url.to_string(),
+                        size,
+                        sha.map(|s| s.to_string()),
                     ));
                 }
             }
         }
         if apply_now {
             if let Some(path) = self.update_staged.clone() {
-                match update::swap_and_spawn(&path) {
+                // 安装包与裸 exe 走两条完全不同的路：前者交给 Inno Setup 静默
+                // 安装（它知道目录、注册表、plugins\ 空目录），后者才用"改名
+                // 再拷"那套原地替换（用户 m44168）。
+                let is_setup = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("setup"))
+                    .unwrap_or(false);
+                let res = if is_setup {
+                    update::run_setup(&path)
+                } else {
+                    update::swap_and_spawn(&path)
+                };
+                match res {
                     Ok(_) => {
-                        // 替换成功、新进程已拉起。这里必须走正常退出路径：
+                        // 安装包/新进程已经接管。这里必须走正常退出路径：
                         // 直接 `exit` 会跳过配置落盘，还可能和新进程抢单实例锁。
                         self.closing = true;
                         ui.ctx()
