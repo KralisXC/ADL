@@ -12,6 +12,7 @@ pub mod error;
 pub mod hooks;
 pub mod http;
 pub mod md5;
+pub mod motw;
 pub mod path;
 pub mod probe;
 pub mod segment;
@@ -20,6 +21,7 @@ pub use control::{ControlFile, DEFAULT_PIECE_LENGTH};
 pub use engine::{clamp_concurrency, download, hash_file, DownloadOptions, DownloadResult, ProgressFn};
 pub use error::{AdlError, Result};
 pub use md5::{md5_file, md5_hex};
+pub use motw::mark_of_the_web;
 pub use hooks::{
     Candidate, Completed, DownloadPlan, Hooks, NoopHooks, Progress, ResponseVerdict, RunInfo,
     Verdict,

@@ -497,6 +497,7 @@ pub async fn download(
             sha256: Some(result.sha256.clone()),
             url: url.clone(),
         })?;
+        crate::motw::mark_of_the_web(&result.path, &url);
         return Ok(result);
     }
 
@@ -939,6 +940,11 @@ pub async fn download(
         url: url.clone(),
     })?;
 
+    // 标记「这个文件来自互联网」（DESIGN.md §13.58）。放在 onComplete 之后：
+    // 插件里若有"下载完就改名/挪走"的动作，标记跟着最终文件走；顺序反了会
+    // 在我标记完之后文件已经不在原处。
+    crate::motw::mark_of_the_web(&result.path, &url);
+
     Ok(result)
 }
 
@@ -1281,6 +1287,8 @@ async fn download_unknown_length(
         sha256: Some(result.sha256.clone()),
         url: url.to_string(),
     })?;
+
+    crate::motw::mark_of_the_web(&result.path, url);
 
     Ok(result)
 }

@@ -188,8 +188,9 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
             spawn_auto_actions(&gui2, id, &url, r);
         }
 
-        // 完成 / 失败都记一条消息：状态条 6 秒就没了，用户切走页面就看不到
-        // "那个到底下完没有"。
+        // 完成 / 暂停 / 失败都记一条消息：状态条 6 秒就没了，用户切走页面
+        // 就看不到"那个到底下完没有"。三种结局语气不同：完成是绿的，暂停是
+        // 灰的（用户自己要求的，不是出错了），失败才是红的。
         match &res {
             Ok(r) => {
                 let name = r
@@ -206,6 +207,19 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
                             format_bytes(r.total),
                             start.elapsed().as_secs_f64()
                         ),
+                    ));
+                }
+            }
+            // 🔴 「暂停」走的是同一个 `Err` 分支：引擎按优雅收线返回
+            // `AdlError::Cancelled`，以前这里一律当失败报「下载失败」，
+            // 用户点了暂停却看到一条红消息，以为文件坏了（用户 m44585）。
+            // 现在单列一条，语气按"我做完了你要求的事"写，不报错。
+            Err(adl_core::AdlError::Cancelled) => {
+                if let Ok(mut q) = gui2.pending_notices.lock() {
+                    q.push((
+                        notice::Level::Info,
+                        format!("已暂停：{}", display_name_of_url(&url)),
+                        "进度已经存下来了，点「继续」会从断点接着下。".to_string(),
                     ));
                 }
             }
