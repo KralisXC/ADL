@@ -852,19 +852,33 @@ impl App {
         // 换肤只需改 `adl_ui::Palette`。
         adl_ui::Theme::light().install_and_apply(&cc.egui_ctx);
 
-        let cfg = gui.cfg.lock().unwrap().clone();
-
         // 上次标记"卸载"的插件：这一刻才真正删目录。
         //
         // 为什么不点按钮就删：卸载时插件可能正在跑（onProgress 每 64 KB 调
         // 一次），当场 remove_dir_all 会把它脚下的文件抽走。用户 m15179 的
         // 要求就是"等整个软件重启后再删"。这里是启动路径，插件还没加载，
         // 删起来安全。
+        //
+        // 🔴 必须在读 `cfg` 之前做（用户 m43607：卸载后用托盘「退出并重启」，
+        // 插件页显示还没卸载、插件市场却已经能重新安装）。原因：`main()` 里
+        // `hooks: Mutex::new(build_hooks(&cfg))` 在 `App::new` **之前**就建好了，
+        // 那会儿目录还在、插件被正常加载进 `PluginHooks`。插件页读的是
+        // `plugin_snapshot["all"]`（来自 hooks），插件市场读的是磁盘 + 配置 ——
+        // 目录删掉之后两边就一个说"还在"、一个说"没了"。
+        // 所以顺序必须是：先删目录 → 再重建 hooks → 最后读 cfg。
         run_pending_uninstall(&gui);
         // 用户自己删了插件目录（在资源管理器里直接删），配置里那条开关记录
         // 会留下来，插件市场就一直把它算成「已安装」、再也不给安装按钮
         // （用户 m43272：「删除插件后重启还是已安装的 bug」）。启动时对一遍账。
         prune_missing_plugins(&gui);
+        // 上面两步都可能改动配置（清 pending_uninstall、删插件开关记录），
+        // 也可能删掉插件目录；hooks 必须按**现在的**磁盘状态重建一次。
+        {
+            let cfg_now = gui.cfg.lock().unwrap().clone();
+            *gui.hooks.lock().unwrap() = build_hooks(&cfg_now);
+        }
+
+        let cfg = gui.cfg.lock().unwrap().clone();
 
         // ADL_TAB 仅用于开发/截图脚本直达某个页面，不写进文档：
         //   home | tasks | plugins | notices | terminal | settings | add | plugin:<pluginId>:<pageId>
