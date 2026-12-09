@@ -92,8 +92,8 @@ pub fn spawn_fill(gui: Arc<Gui>, key: String, spec: Value, ua: String) {
     // 顺序不能反：解析插件要联网（`net = true`），safe 模式下一律拒绝。要是在
     // 这里直接开跑，用户只会看到占位窗里一句"插件没有应答"，还得自己去插件页
     // 找开关（用户 m46604 第 4 项要的是**首次点按钮弹一次确认**）。所以先问，
-    // 没放行就把这单塞进 `pending_grant` 让界面弹框，等用户点了允许再走
-    // `GrantThen::Resolve` 回到这里。
+    // 没放行就把这单塞进 `pending_grant` 让界面在占位窗里画一张放行卡片，
+    // 用户点了「允许并继续」之后再回到这里。
     let plugin = {
         match pick_plugin(&gui, &want_plugin, &site) {
             Some(p) => p,
@@ -121,15 +121,46 @@ pub fn spawn_fill(gui: Arc<Gui>, key: String, spec: Value, ua: String) {
                 "cookies": cookies,
                 "referer": referer,
             });
+            // 卡片上给人看的名字：能拿到 manifest 里的显示名就用它，
+            // 拿不到才退回 id（用户 m48055 看到的是「com.kralisxc.site-resolver」，
+            // 那不是个能让人判断"该不该点允许"的名字）。
+            let (shown, explain) = {
+                let snap = hooks.ui_snapshot(&Default::default());
+                let entry = snap
+                    .get("all")
+                    .and_then(|x| x.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|p| p.get("id").and_then(|x| x.as_str()) == Some(plugin.as_str()))
+                    });
+                let name = entry
+                    .and_then(|p| p.get("name"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(plugin.as_str())
+                    .to_string();
+                let why = entry
+                    .and_then(|p| p.get("risk_explain"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(['。', '.'])
+                    .to_string();
+                (name, why)
+            };
             if let Ok(mut q) = gui.pending_grant.lock() {
                 // 同一个 key 只问一次：连点几下不该弹好几个框。
                 if !q.iter().any(|r| r.resolve.as_ref().map(|t| t.0 == key).unwrap_or(false)) {
                     q.push(crate::GrantReq {
                         plugin: plugin.clone(),
-                        name: plugin.clone(),
+                        name: shown,
                         title: "允许「视频站解析」运行吗？".to_string(),
                         what: "从视频页解析出真正能下载的地址".to_string(),
-                        why: "它需要联网去问站点接口。".to_string(),
+                        why: if explain.is_empty() {
+                            "它需要联网去问站点接口。".to_string()
+                        } else {
+                            format!("{explain}。")
+                        },
                         action: RESOLVE_ACTION.to_string(),
                         task_id: 0,
                         resolve: Some((key, spec, ua)),
@@ -162,15 +193,21 @@ pub fn spawn_fill(gui: Arc<Gui>, key: String, spec: Value, ua: String) {
             "userAgent": ua,
         });
         let res = hooks.run_action(&plugin, RESOLVE_ACTION, &payload);
-        let out = finish(&gui, &key, &ua, &referer, res);
-        if !out {
-            gui.resolving.lock().unwrap().remove(&key);
-        }
+        finish(&gui, &key, &ua, &referer, res);
+        // 🔴 不管成功失败都要撤掉这个坑。
+        //
+        // `resolving` 的语义只是"这一单**正在**解析"，用来挡住用户连点几下
+        // 时并发的第二、三条（用户 m38338 就是这么点卡的）。它**不是**"这个
+        // 视频已经解析过"的存档 —— 早先只在失败路径才 remove，于是成功解析
+        // 一次之后这个 key 就永远留在集合里，用户第二次点同一个视频被上面
+        // 的 `set.insert` 直接吞掉：窗口原地转圈、什么都不发生（用户 m49516
+        // 报的"同一视频再解析就解析不出来"）。解析完就忘掉它。
+        gui.resolving.lock().unwrap().remove(&key);
     });
 }
 
-/// 把插件返回的东西翻译成一包预填。返回 true = 已推给界面。
-fn finish(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str, res: Option<Value>) -> bool {
+/// 把插件返回的东西翻译成一包预填。
+fn finish(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str, res: Option<Value>) {
     let Some(v) = res else {
         fill_note(
             gui,
@@ -179,7 +216,7 @@ fn finish(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str, res: Option<Value>
             referer,
             "解析插件没有应答（可能被关掉了，或者它跑挂了）。".to_string(),
         );
-        return true;
+        return;
     };
     // 插件按约定返回 `{ok, url, audio, out, quality}`；也接受 `{error}`。
     let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -190,7 +227,7 @@ fn finish(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str, res: Option<Value>
             .and_then(|x| x.as_str())
             .unwrap_or("插件没有给出可下载的地址");
         fill_note(gui, key, ua, referer, format!("没解析出可下载的地址：{why}"));
-        return true;
+        return;
     }
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     if url.is_empty() {
@@ -201,7 +238,7 @@ fn finish(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str, res: Option<Value>
             referer,
             "插件说解析成功了，却没有给出地址。".to_string(),
         );
-        return true;
+        return;
     }
     let txt = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let quality = txt("quality");
@@ -225,10 +262,9 @@ fn finish(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str, res: Option<Value>
             format!("解析完成：{quality}"),
         );
     }
-    true
 }
 
-/// 用户在放行框上点了「取消」。
+/// 用户在放行卡片上点了「不允许」。
 ///
 /// 占位窗已经摆在屏幕上了，必须给它一句交代，否则它会一直转圈等一个永远
 /// 不会来的地址（用户看到的就是"卡住了"）。顺便把"正在进行"的坑清掉，
@@ -241,7 +277,7 @@ pub fn refuse(gui: &Arc<Gui>, key: &str, ua: &str, referer: &str) {
         ua,
         referer,
         "没有允许解析插件联网，所以这条视频拿不到地址。想下载就再点一次按钮，\
-         在弹框里点「允许并继续」。"
+         在窗口里点「允许并继续」。"
             .to_string(),
     );
 }

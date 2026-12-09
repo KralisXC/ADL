@@ -43,8 +43,10 @@ pub const EXPANDED_H: f32 = 520.0;
 /// 所以必须把这一截加进目标高度里 —— 否则它会把底部的「开始下载」挤出
 /// 可视区，用户看得见提示却点不到按钮。
 pub const BAR_EXTRA_H: f32 = 66.0;
-/// 窗口允许长到的最大高度（展开档 + 黄条）。
-pub const MAX_H: f32 = EXPANDED_H + BAR_EXTRA_H;
+/// 放行卡片占的高度。比黄条高（多一段标题 + 指定对象 + 两个按钮）。
+pub const GRANT_EXTRA_H: f32 = 132.0;
+/// 窗口允许长到的最大高度（展开档 + 高的那条）。
+pub const MAX_H: f32 = EXPANDED_H + GRANT_EXTRA_H;
 
 /// 探测结果（窗口里显示"文件名 + 大小"）。
 #[derive(Debug, Clone, Default)]
@@ -57,6 +59,31 @@ pub struct ProbeOut {
     pub ranges: bool,
     /// 失败原因（只有 `Err` 才有）。
     pub error: Option<String>,
+}
+
+/// 画在一个「新建下载」窗里的放行确认卡片。
+///
+/// 早先放行框是主窗口的模态框（`show_grant_modal`），而这扇窗是另一个独立
+/// OS 窗口 —— 用户看到的是**两扇窗轮流抢置顶**：小窗刚压上来、主窗为了
+/// 弹框又被抬起来，来回闪（用户 m49516）。视频站这条链路的放行请求本来就
+/// 是这扇窗引起的，问题在哪扇窗就在哪扇窗里问，不再来回搬窗口。
+pub struct GrantView {
+    /// 插件显示名
+    pub name: String,
+    /// 大标题：这次要干什么
+    pub title: String,
+    /// 具体对象（文件名/视频名），可为空
+    pub what: String,
+    /// 它要什么能力，人话
+    pub why: String,
+    /// 哪个插件要放行（`hostapi::grant` 按它记）。
+    pub(crate) plugin: String,
+    /// 解析请求的 key —— 放行之后要把这次解析补上，得知道回填哪扇窗。
+    pub(crate) key: String,
+    /// 解析请求的原始参数（放行后重跑要用）。
+    pub(crate) spec: serde_json::Value,
+    /// 解析请求的 UA。
+    pub(crate) ua: String,
 }
 
 /// 一个「新建下载」小窗的全部状态。
@@ -82,15 +109,8 @@ pub struct AddWin {
     pub resolving: bool,
     /// 解析失败/放弃时的一句话（解析成功则为空串）。
     pub note: String,
-    /// 正在等用户在**主窗口**里点「允许并继续」。
-    ///
-    /// 放行框是主窗口的模态框（`show_grant_modal`），而这个下载窗是另一个
-    /// 独立 OS 窗口 —— 用户看到的是一扇窗在原地转圈，弹框却在后面那扇窗里
-    /// （用户 m48055：「这个新建下载一直访问不亮，刚刚我手动点允许才能访问的」）。
-    /// 主窗口那边会同时被提到前面，这里再说一句"去那儿点允许"，两边对上。
-    pub need_grant: bool,
-    /// 该把自己从"置顶"降回去了（主窗口要抬到前面来弹框）。
-    pub demote_now: bool,
+    /// 有值 = 这一帧要在窗里画放行卡片（`GrantView`）。
+    pub grant: Option<GrantView>,
     /// 高级选项手风琴展开没有。
     pub advanced: bool,
     /// 探测进度。
@@ -143,8 +163,7 @@ impl AddWin {
             key: String::new(),
             resolving: false,
             note: String::new(),
-            need_grant: false,
-            demote_now: false,
+            grant: None,
             advanced: false,
             probe: ProbeOut::default(),
             probing: false,
@@ -246,6 +265,10 @@ pub enum WinAction {
     /// 单独立一个动作而不是自己在这里改 `App.tab`：`draw` 是自由函数，
     /// 只借得到 `&mut AddWin`，跳页面要碰 `App`（和其它动作一样由主循环执行）。
     OpenMarket,
+    /// 用户在窗口里的放行卡片上点了「允许并继续」。
+    Allow,
+    /// 用户点了「不允许」。
+    Deny,
 }
 
 /// 在子线程里探测 URL（拿文件名 + 大小）。
@@ -567,12 +590,8 @@ pub fn draw(
     // 「地址还在解析」优先说：那会儿窗口里既没有地址也没有大小，用户第一
     // 反应是"卡住了"，得让他知道后台正在问接口（这类站点要问十来次才拿得到能
     // 下的节点，用户 m38046 就是被这段等待时间问住的）。
-    if w.need_grant {
-        // 放行框在主窗口里，而这扇窗是独立的一扇 —— 不说清楚的话，用户看到的
-        // 只是"这里一直转圈"，完全不知道要去主窗口点一下（用户 m48055）。
-        // 文字必须压成一行：这扇窗是固定高度的卡片，多折一行就把底部按钮
-        // 挤出可视区。
-        adl_ui::widgets::hint_was(ui, "回主窗口点「允许并继续」就能接着解析。");
+    if w.grant.is_some() {
+        // 放行卡片自己会说清楚，这里不再叠一句。
     } else if w.resolving {
         adl_ui::widgets::hint(ui, "正在解析视频地址，稍等一下…");
     } else if !w.note.trim().is_empty() {
@@ -589,6 +608,58 @@ pub fn draw(
                 "服务器不支持分段，只能单连接顺序下载。"
             },
         );
+    }
+
+    // ── 放行卡片：插件要用危险能力，就地在本窗里问 ───────────────
+    //
+    // 早先这一步是主窗口的模态框，而这扇窗是另一个独立 OS 窗口 —— 用户
+    // 看到的是两扇窗轮流抢置顶：小窗刚压上来、主窗为了弹框又被抬起来，
+    // 来回闪（用户 m49516：「我刚刚手动点允许才能访问的」+ 观察到的闪烁）。
+    // 请求本来就是这扇窗引起的，问题在哪扇窗就在哪扇窗里问。
+    if let Some(g) = &w.grant {
+        bar_shown = true;
+        egui::Frame::new()
+            .fill(pal.warn_bg)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(&g.title)
+                        .size(th.text.body)
+                        .strong()
+                        .color(pal.ink),
+                );
+                ui.add_space(2.0);
+                if !g.what.trim().is_empty() {
+                    ui.label(
+                        egui::RichText::new(&g.what)
+                            .size(th.text.small)
+                            .color(pal.muted),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(format!("要让「{}」来做这件事，它需要：", g.name))
+                        .size(th.text.small)
+                        .color(pal.muted),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(&g.why)
+                        .size(th.text.small)
+                        .color(pal.ink),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("允许并继续").clicked() {
+                        action = Some(WinAction::Allow);
+                    }
+                    if ui.button("不允许").clicked() {
+                        action = Some(WinAction::Deny);
+                    }
+                });
+            });
+        ui.add_space(6.0);
     }
 
     // ── 黄条：这单下下来还得再加工，但没人能加工 ─────────────────
@@ -858,7 +929,14 @@ pub fn draw(
     // 现在目标是**算出来的固定值**（写 `size_for` 记住上次设到多少），
     // 每个方向都精确落到目标，**而且只在目标变化的那一帧发命令**
     // （每帧发会让用户手动拖拽失效）。
-    let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H } + if bar_shown { BAR_EXTRA_H } else { 0.0 };
+    let extra = if w.grant.is_some() {
+        GRANT_EXTRA_H
+    } else if bar_shown {
+        BAR_EXTRA_H
+    } else {
+        0.0
+    };
+    let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H } + extra;
     if w.size_for != want_h {
         w.size_for = want_h;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIN_W, want_h)));

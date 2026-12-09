@@ -308,12 +308,6 @@ struct App {
     /// 同一个 key 再来**占位**包（用户确实又点了一次）就把记号清掉 ——
     /// 那是新的意图，不该被上一次的取消挡住。
     add_cancelled: std::collections::HashMap<String, Instant>,
-    /// 下一帧把主窗口抬到前面来（解析等待放行时用）。
-    ///
-    /// 视频页那条链路是"新建下载"独立窗先出来、放行框却画在主窗口里 ——
-    /// 主窗口要是被浏览器或那扇小窗压在后面，用户只看见小窗转圈，
-    /// 根本不知道要回主窗口点「允许并继续」（用户 m48055）。
-    bring_main_forward: bool,
     // 设置表单
     s_dir: String,
     s_conn: u64,
@@ -637,17 +631,6 @@ enum GrantThen {
     TaskAction { action: String, task_id: u64 },
     /// 插件页上的命令
     Command { command: String },
-    /// 浏览器接管送来的一单站点解析：插件还没被放行，用户点「允许并继续」
-    /// 之后要拿这把钥匙去把解析补上。
-    ///
-    /// 带上完整 spec 而不是只带 id：放行之后要重新走一遍 `spawn_fill`，
-    /// 而那时候占位窗可能已经被用户关掉了 —— 由 `add_cancelled` 那套墓碑
-    /// 机制去挡，这里不用管。
-    Resolve {
-        key: String,
-        spec: serde_json::Value,
-        ua: String,
-    },
 }
 
 /// 插件要「危险能力」（跑程序 / 读写文件）时的确认框。
@@ -999,7 +982,6 @@ impl App {
             },
             add_seq: if add_open { 1 } else { 0 },
             add_cancelled: std::collections::HashMap::new(),
-            bring_main_forward: false,
             s_dir: cfg.dir.clone(),
             s_conn: cfg.connections as u64,
             s_limit: cfg.limit,
@@ -2632,7 +2614,59 @@ impl eframe::App for App {
             let mut q = self.gui.pending_grant.lock().unwrap();
             std::mem::take(&mut *q)
         };
-        for g in grants {
+        for mut g in grants {
+            // 站点解析这一类：放行卡片画在**它自己那扇窗**里，不进主窗口模态框。
+            //
+            // 早先是主窗口的模态框，于是两扇窗轮流抢置顶 —— 小窗刚压上来、
+            // 主窗为了弹框又被抬起来，来回闪（用户 m49516）。问题本来就是那扇
+            // 窗引起的，就地在那扇窗里问。
+            if let Some((key, spec, ua)) = g.resolve.take() {
+                let shown = addwin::GrantView {
+                    name: g.name.clone(),
+                    title: g.title.clone(),
+                    what: g.what.clone(),
+                    why: g.why.clone(),
+                    plugin: g.plugin.clone(),
+                    key: key.clone(),
+                    spec: spec.clone(),
+                    ua: ua.clone(),
+                };
+                // 窗可能还没建出来（占位包和这条请求是两次入队，谁先到不保证），
+                // 那就放回队列，下一帧再试。
+                let mut found = None;
+                for w in self.add_wins.iter_mut() {
+                    if w.key.trim() == key.trim() {
+                        found = Some(w);
+                        break;
+                    }
+                }
+                match found {
+                    Some(w) => {
+                        w.grant = Some(shown);
+                        w.focus_until = Some(Instant::now() + TOP_HOLD);
+                        w.demoted = false;
+                        w.reactivated = true;
+                        ctx.request_repaint();
+                    }
+                    None => {
+                        // 窗已经不在了（用户点了取消）：这张卡片没有地方可画，
+                        // 直接丢掉。不丢的话它会每帧回队一次、永远等一扇不会
+                        // 再出现的窗（那扇窗的 key 已经在 `add_cancelled` 里）。
+                        let gone = self
+                            .add_cancelled
+                            .get(key.trim())
+                            .map(|t| t.elapsed() < CANCEL_TTL)
+                            .unwrap_or(false);
+                        if !gone {
+                            if let Ok(mut q) = self.gui.pending_grant.lock() {
+                                g.resolve = Some((key, spec, ua));
+                                q.push(g);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if self.grant_ask.is_some() {
                 // 已经有一个确认框挂着（用户可能正在读），这一条放回队列，
                 // 下一帧再说 —— 覆盖掉前一个等于让用户点了他没看见的事。
@@ -2641,33 +2675,17 @@ impl eframe::App for App {
                 }
                 break;
             }
-            let resolve_key = g.resolve.as_ref().map(|t| t.0.clone());
             self.grant_ask = Some(GrantAsk {
                 plugin: g.plugin,
                 name: g.name,
                 title: g.title,
                 what: g.what,
                 why: g.why,
-                then: match g.resolve {
-                    Some((key, spec, ua)) => GrantThen::Resolve { key, spec, ua },
-                    None => GrantThen::TaskAction {
-                        action: g.action,
-                        task_id: g.task_id,
-                    },
+                then: GrantThen::TaskAction {
+                    action: g.action,
+                    task_id: g.task_id,
                 },
             });
-            // 解析这一类：占位窗是**另一个 OS 窗口**、此刻很可能还压在
-            // 主窗口上面（它出现时抢过置顶 + 焦点），而放行框是主窗口的模态框。
-            // 不管一下的话，用户看到的是一扇窗原地转圈、等了十来秒什么都没发生，
-            // 得自己想起来去主窗口点允许（用户 m48055 就是这么被卡住的）。
-            //
-            // 这里只负责把主窗口抬起来；那扇窗的标记放在下面 prefill 循环**之后**
-            // 统一对账 —— 这一帧窗可能还没建出来（占位包和这条请求是两次入队，
-            // 谁先到不保证），在那里标记会落空（本轮实测就是：框弹了、窗里还是
-            // 只写「正在解析视频地址」）。
-            if resolve_key.is_some() {
-                self.bring_main_forward = true;
-            }
         }
 
         // 浏览器接管送来的"先弹确认"请求：每条开一个独立小窗。
@@ -2745,9 +2763,10 @@ impl eframe::App for App {
                     // 解析失败也算"等完了"：别让它继续转圈。
                     old.resolving = false;
                 }
-                // 有下文了（地址到手 / 明确报错），那句"回主窗口点允许"就该撤掉。
+                // 有下文了（地址到手 / 明确报错），那张"要不要放行"的卡片
+                // 就该撤掉 —— 事情已经有结果了，再问就是多余。
                 if !p.url.trim().is_empty() || !p.note.trim().is_empty() {
-                    old.need_grant = false;
+                    old.grant = None;
                 }
                 // 解析结束（第二包到了）：占位态解除，可以开始下载了。
                 if old.resolving && p.defer && old.url.trim().is_empty() {
@@ -2765,34 +2784,6 @@ impl eframe::App for App {
             self.add_seq += 1;
             self.add_wins.push(addwin::AddWin::from_prefill(id, p));
             ctx.request_repaint();
-        }
-
-        // 放行框对应的那扇窗，标成"等你在主窗口点允许"。
-        //
-        // 必须在 prefill 循环**之后**做：占位包和放行请求是两次入队，谁先
-        // 到不保证。上面创建确认框那一刻窗常常还没建出来，标记会落空 ——
-        // 实测症状就是框弹了、小窗却还写着「正在解析视频地址」，用户不知道
-        // 该去哪儿点（m48055）。
-        //
-        // 每帧按当前挂着的确认框重新对一次账，天然幂等：框关掉之后这里什么
-        // 都不做，窗的文案由 prefill 的地址包/失败包撤掉。
-        if let Some(GrantAsk {
-            then: GrantThen::Resolve { key, .. },
-            ..
-        }) = &self.grant_ask
-        {
-            let k = key.trim().to_string();
-            if !k.is_empty() {
-                for w in self.add_wins.iter_mut() {
-                    if w.key.trim() == k && !w.need_grant {
-                        w.need_grant = true;
-                        // 它出现时抢过置顶和焦点，现在该让开：不然主窗口的
-                        // 模态框正好被这扇窗压住。
-                        w.demote_now = true;
-                        w.focus_until = None;
-                    }
-                }
-            }
         }
 
         // 右下角 toast：4 秒后自己淡出消失，点了跳「消息」页。
@@ -2837,18 +2828,11 @@ impl eframe::App for App {
         }
 
         // 插件要危险能力：单次确认（用户 m32088 / m32176）
+        //
+        // 这里只剩「任务动作」这一类。站点解析的放行卡片画在它自己那扇
+        // 「新建下载」窗里（见 `addwin::GrantView`）—— 曾经也在主窗口弹模态框，
+        // 结果是两扇窗轮流抢置顶、来回闪（用户 m49516）。
         if self.grant_ask.is_some() {
-            // 放行框画在主窗口里。视频页那条链路是「新建下载」独立窗先弹出来
-            // 抢了置顶和焦点，主窗口要是不主动往前站，框就藏在后面 ——
-            // 用户看到的只是小窗原地转圈（用户 m48055）。
-            //
-            // `force_show_main_window` 走 `ShowWindow` + `SetForegroundWindow`
-            // 直连 HWND：`ViewportCommand::Focus` 单独用在这台机器上会被前台锁
-            // 挡掉（M23062 那轮就是这么定下来的）。
-            if self.bring_main_forward {
-                self.bring_main_forward = false;
-                crate::platform::force_show_main_window();
-            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.show_grant_modal(&ctx);
         }
@@ -4580,25 +4564,8 @@ impl App {
             cancel = true;
         }
         if cancel {
-            // 用户不想让它联网：占位窗还挂在屏幕上转圈，得给个说法，
-            // 否则它永远停在"正在解析视频地址"。
-            if let Some(ask) = self.grant_ask.take() {
-                if let GrantThen::Resolve { key, spec, ua } = ask.then {
-                    let referer = spec
-                        .get("referer")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    // 用户点了取消：不能再让窗口挂着"回主窗口点允许"，
-                    // `refuse` 已经会推一包说明进去把它收尾。
-                    for w in self.add_wins.iter_mut() {
-                        if w.key.trim() == key.trim() {
-                            w.need_grant = false;
-                        }
-                    }
-                    resolve::refuse(&self.gui, &key, &ua, &referer);
-                }
-            }
+            // 用户不想让它联网：什么都不做，也不留记录（下次点还会问）。
+            self.grant_ask = None;
             return;
         }
         if !allow {
@@ -4607,17 +4574,7 @@ impl App {
         let Some(ask) = self.grant_ask.take() else {
             return;
         };
-        adl_plugin::hostapi::grant(&ask.plugin);
-        // 放行之后快照里的 `granted` 变了，插件页的徽章要跟着变。
-        self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
-        // 🔴 光刷快照不够：内置钩子里那份「转换插件现在能不能干活」
-        // （`converter_present`）是在 `build_hooks` 时算死的，放行之后不重建
-        // 它就一直停在 false —— 「新建下载」窗的黄条会继续显示「去插件页…」，
-        // 明明刚点过允许。放行一次重建一次，代价可以忽略。
-        {
-            let cfg = self.gui.cfg.lock().unwrap().clone();
-            *self.gui.hooks.lock().unwrap() = build_hooks(&cfg);
-        }
+        self.grant_plugin(&ask.plugin);
         match ask.then {
             GrantThen::Action { action } => self.do_run_action(&ask.plugin, &action),
             GrantThen::TaskAction { action, task_id } => {
@@ -4631,19 +4588,25 @@ impl App {
                 self.pump_bulk_convert();
             }
             GrantThen::Command { command } => self.do_run_command(&ask.plugin, &command),
-            GrantThen::Resolve { key, spec, ua } => {
-                // 用户已经点了允许：那句"回主窗口点允许"立刻撤掉，换回
-                // "正在解析视频地址" —— 否则解析这十来秒里窗口还在指错地方。
-                for w in self.add_wins.iter_mut() {
-                    if w.key.trim() == key.trim() {
-                        w.need_grant = false;
-                        w.resolving = true;
-                    }
-                }
-                // 放行之后立刻重跑解析。`spawn_fill` 自己会再查一次闸，
-                // 这时 `is_granted` 已经是 true，于是直接进解析线程。
-                resolve::spawn_fill(self.gui.clone(), key, spec, ua);
-            }
+        }
+    }
+
+    /// 把一个插件记进本次运行的放行表，并让所有依赖它的派生状态跟上。
+    ///
+    /// 两条放行路径（主窗口的任务动作框、新建下载窗里的解析卡片）共用这一份，
+    /// 免得哪天只改了一边 —— 用户 m38685 那轮就是漏了重建钩子，明明刚点过
+    /// 允许，新建下载窗的黄条还写着"还差一步才能用"。
+    pub(crate) fn grant_plugin(&mut self, plugin: &str) {
+        adl_plugin::hostapi::grant(plugin);
+        // 放行之后快照里的 `granted` 变了，插件页的徽章要跟着变。
+        self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
+        // 🔴 光刷快照不够：内置钩子里那份「转换插件现在能不能干活」
+        // （`converter_present`）是在 `build_hooks` 时算死的，放行之后不重建
+        // 它就一直停在 false —— 「新建下载」窗的黄条会继续显示「去插件页…」，
+        // 明明刚点过允许。放行一次重建一次，代价可以忽略。
+        {
+            let cfg = self.gui.cfg.lock().unwrap().clone();
+            *self.gui.hooks.lock().unwrap() = build_hooks(&cfg);
         }
     }
 
@@ -4813,6 +4776,8 @@ impl App {
         let mut started: Vec<u64> = Vec::new();
         let mut closed: Vec<u64> = Vec::new();
         let mut open_market = false;
+        let mut allowed: Vec<u64> = Vec::new();
+        let mut denied: Vec<u64> = Vec::new();
 
         for w in self.add_wins.iter_mut() {
             let vid = egui::ViewportId::from_hash_of(("adl_add_win", w.id));
@@ -4906,18 +4871,6 @@ impl App {
                 }
             }
 
-            if w.demote_now {
-                // 主窗口要抬到前面来弹放行框：这扇窗必须先让位，否则它那
-                // 600ms 的置顶期还没过，框仍被它压着（用户 m48055 就是这么
-                // 只看见小窗转圈的）。
-                w.demote_now = false;
-                w.demoted = true;
-                ctx.send_viewport_cmd_to(
-                    vid,
-                    egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
-                );
-            }
-
             if want_close {
                 closed.push(w.id);
                 continue;
@@ -4928,8 +4881,62 @@ impl App {
                 // 窗口**不**关：用户可能只是想去看看市场、装完回来接着下。
                 // 跳页本身在主循环里做（这里拿不到 `&mut self`）。
                 Some(addwin::WinAction::OpenMarket) => open_market = true,
+                Some(addwin::WinAction::Allow) => allowed.push(w.id),
+                Some(addwin::WinAction::Deny) => denied.push(w.id),
                 None => {}
             }
+        }
+
+        // 窗里的放行卡片：允许 / 不允许。
+        //
+        // 这两条以前走主窗口的模态框（`GrantThen::Resolve`），结果是两扇窗
+        // 轮流抢置顶来回闪（用户 m49516）。现在卡片就在本窗里，动作也在这里
+        // 就地结清，不再往主窗口搬。
+        for id in allowed {
+            let (plugin, key, spec, ua) = match self
+                .add_wins
+                .iter_mut()
+                .find(|w| w.id == id)
+                .and_then(|w| w.grant.take())
+            {
+                Some(g) => (g.plugin, g.key, g.spec, g.ua),
+                None => continue,
+            };
+            if let Some(w) = self.add_wins.iter_mut().find(|w| w.id == id) {
+                w.resolving = true;
+                w.referer = spec
+                    .get("referer")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            self.grant_plugin(&plugin);
+            // 放行之后立刻重跑解析。`spawn_fill` 自己会再查一次闸，
+            // 这时 `is_granted` 已经是 true，于是直接进解析线程。
+            resolve::spawn_fill(self.gui.clone(), key, spec, ua);
+            ctx.request_repaint();
+        }
+        for id in denied {
+            let (key, spec, ua) = match self
+                .add_wins
+                .iter_mut()
+                .find(|w| w.id == id)
+                .and_then(|w| w.grant.take())
+            {
+                Some(g) => (g.key, g.spec, g.ua),
+                None => continue,
+            };
+            if let Some(w) = self.add_wins.iter_mut().find(|w| w.id == id) {
+                w.resolving = false;
+            }
+            let referer = spec
+                .get("referer")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            // 占位窗还挂在屏幕上，得给它一句交代，否则永远停在"正在解析"。
+            resolve::refuse(&self.gui, &key, &ua, &referer);
+            ctx.request_repaint();
         }
 
         for id in started {
