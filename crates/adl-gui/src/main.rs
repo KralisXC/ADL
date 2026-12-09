@@ -287,6 +287,12 @@ struct App {
     /// 同一个 key 再来**占位**包（用户确实又点了一次）就把记号清掉 ——
     /// 那是新的意图，不该被上一次的取消挡住。
     add_cancelled: std::collections::HashMap<String, Instant>,
+    /// 下一帧把主窗口抬到前面来（解析等待放行时用）。
+    ///
+    /// 视频页那条链路是"新建下载"独立窗先出来、放行框却画在主窗口里 ——
+    /// 主窗口要是被浏览器或那扇小窗压在后面，用户只看见小窗转圈，
+    /// 根本不知道要回主窗口点「允许并继续」（用户 m48055）。
+    bring_main_forward: bool,
     // 设置表单
     s_dir: String,
     s_conn: u64,
@@ -972,6 +978,7 @@ impl App {
             },
             add_seq: if add_open { 1 } else { 0 },
             add_cancelled: std::collections::HashMap::new(),
+            bring_main_forward: false,
             s_dir: cfg.dir.clone(),
             s_conn: cfg.connections as u64,
             s_limit: cfg.limit,
@@ -2613,6 +2620,7 @@ impl eframe::App for App {
                 }
                 break;
             }
+            let resolve_key = g.resolve.as_ref().map(|t| t.0.clone());
             self.grant_ask = Some(GrantAsk {
                 plugin: g.plugin,
                 name: g.name,
@@ -2627,6 +2635,18 @@ impl eframe::App for App {
                     },
                 },
             });
+            // 解析这一类：占位窗是**另一个 OS 窗口**、此刻很可能还压在
+            // 主窗口上面（它出现时抢过置顶 + 焦点），而放行框是主窗口的模态框。
+            // 不管一下的话，用户看到的是一扇窗原地转圈、等了十来秒什么都没发生，
+            // 得自己想起来去主窗口点允许（用户 m48055 就是这么被卡住的）。
+            //
+            // 这里只负责把主窗口抬起来；那扇窗的标记放在下面 prefill 循环**之后**
+            // 统一对账 —— 这一帧窗可能还没建出来（占位包和这条请求是两次入队，
+            // 谁先到不保证），在那里标记会落空（本轮实测就是：框弹了、窗里还是
+            // 只写「正在解析视频地址」）。
+            if resolve_key.is_some() {
+                self.bring_main_forward = true;
+            }
         }
 
         // 浏览器接管送来的"先弹确认"请求：每条开一个独立小窗。
@@ -2704,6 +2724,10 @@ impl eframe::App for App {
                     // 解析失败也算"等完了"：别让它继续转圈。
                     old.resolving = false;
                 }
+                // 有下文了（地址到手 / 明确报错），那句"回主窗口点允许"就该撤掉。
+                if !p.url.trim().is_empty() || !p.note.trim().is_empty() {
+                    old.need_grant = false;
+                }
                 // 解析结束（第二包到了）：占位态解除，可以开始下载了。
                 if old.resolving && p.defer && old.url.trim().is_empty() {
                     old.resolving = true;
@@ -2720,6 +2744,34 @@ impl eframe::App for App {
             self.add_seq += 1;
             self.add_wins.push(addwin::AddWin::from_prefill(id, p));
             ctx.request_repaint();
+        }
+
+        // 放行框对应的那扇窗，标成"等你在主窗口点允许"。
+        //
+        // 必须在 prefill 循环**之后**做：占位包和放行请求是两次入队，谁先
+        // 到不保证。上面创建确认框那一刻窗常常还没建出来，标记会落空 ——
+        // 实测症状就是框弹了、小窗却还写着「正在解析视频地址」，用户不知道
+        // 该去哪儿点（m48055）。
+        //
+        // 每帧按当前挂着的确认框重新对一次账，天然幂等：框关掉之后这里什么
+        // 都不做，窗的文案由 prefill 的地址包/失败包撤掉。
+        if let Some(GrantAsk {
+            then: GrantThen::Resolve { key, .. },
+            ..
+        }) = &self.grant_ask
+        {
+            let k = key.trim().to_string();
+            if !k.is_empty() {
+                for w in self.add_wins.iter_mut() {
+                    if w.key.trim() == k && !w.need_grant {
+                        w.need_grant = true;
+                        // 它出现时抢过置顶和焦点，现在该让开：不然主窗口的
+                        // 模态框正好被这扇窗压住。
+                        w.demote_now = true;
+                        w.focus_until = None;
+                    }
+                }
+            }
         }
 
         // 右下角 toast：4 秒后自己淡出消失，点了跳「消息」页。
@@ -2765,6 +2817,18 @@ impl eframe::App for App {
 
         // 插件要危险能力：单次确认（用户 m32088 / m32176）
         if self.grant_ask.is_some() {
+            // 放行框画在主窗口里。视频页那条链路是「新建下载」独立窗先弹出来
+            // 抢了置顶和焦点，主窗口要是不主动往前站，框就藏在后面 ——
+            // 用户看到的只是小窗原地转圈（用户 m48055）。
+            //
+            // `force_show_main_window` 走 `ShowWindow` + `SetForegroundWindow`
+            // 直连 HWND：`ViewportCommand::Focus` 单独用在这台机器上会被前台锁
+            // 挡掉（M23062 那轮就是这么定下来的）。
+            if self.bring_main_forward {
+                self.bring_main_forward = false;
+                crate::platform::force_show_main_window();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.show_grant_modal(&ctx);
         }
 
@@ -4499,6 +4563,13 @@ impl App {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string();
+                    // 用户点了取消：不能再让窗口挂着"回主窗口点允许"，
+                    // `refuse` 已经会推一包说明进去把它收尾。
+                    for w in self.add_wins.iter_mut() {
+                        if w.key.trim() == key.trim() {
+                            w.need_grant = false;
+                        }
+                    }
                     resolve::refuse(&self.gui, &key, &ua, &referer);
                 }
             }
@@ -4535,6 +4606,14 @@ impl App {
             }
             GrantThen::Command { command } => self.do_run_command(&ask.plugin, &command),
             GrantThen::Resolve { key, spec, ua } => {
+                // 用户已经点了允许：那句"回主窗口点允许"立刻撤掉，换回
+                // "正在解析视频地址" —— 否则解析这十来秒里窗口还在指错地方。
+                for w in self.add_wins.iter_mut() {
+                    if w.key.trim() == key.trim() {
+                        w.need_grant = false;
+                        w.resolving = true;
+                    }
+                }
                 // 放行之后立刻重跑解析。`spawn_fill` 自己会再查一次闸，
                 // 这时 `is_granted` 已经是 true，于是直接进解析线程。
                 resolve::spawn_fill(self.gui.clone(), key, spec, ua);
@@ -4799,6 +4878,18 @@ impl App {
                     ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
                     ctx.request_repaint_after(until - now);
                 }
+            }
+
+            if w.demote_now {
+                // 主窗口要抬到前面来弹放行框：这扇窗必须先让位，否则它那
+                // 600ms 的置顶期还没过，框仍被它压着（用户 m48055 就是这么
+                // 只看见小窗转圈的）。
+                w.demote_now = false;
+                w.demoted = true;
+                ctx.send_viewport_cmd_to(
+                    vid,
+                    egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
+                );
             }
 
             if want_close {

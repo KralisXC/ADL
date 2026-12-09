@@ -82,6 +82,15 @@ pub struct AddWin {
     pub resolving: bool,
     /// 解析失败/放弃时的一句话（解析成功则为空串）。
     pub note: String,
+    /// 正在等用户在**主窗口**里点「允许并继续」。
+    ///
+    /// 放行框是主窗口的模态框（`show_grant_modal`），而这个下载窗是另一个
+    /// 独立 OS 窗口 —— 用户看到的是一扇窗在原地转圈，弹框却在后面那扇窗里
+    /// （用户 m48055：「这个新建下载一直访问不亮，刚刚我手动点允许才能访问的」）。
+    /// 主窗口那边会同时被提到前面，这里再说一句"去那儿点允许"，两边对上。
+    pub need_grant: bool,
+    /// 该把自己从"置顶"降回去了（主窗口要抬到前面来弹框）。
+    pub demote_now: bool,
     /// 高级选项手风琴展开没有。
     pub advanced: bool,
     /// 探测进度。
@@ -134,6 +143,8 @@ impl AddWin {
             key: String::new(),
             resolving: false,
             note: String::new(),
+            need_grant: false,
+            demote_now: false,
             advanced: false,
             probe: ProbeOut::default(),
             probing: false,
@@ -556,7 +567,13 @@ pub fn draw(
     // 「地址还在解析」优先说：那会儿窗口里既没有地址也没有大小，用户第一
     // 反应是"卡住了"，得让他知道后台正在问接口（这类站点要问十来次才拿得到能
     // 下的节点，用户 m38046 就是被这段等待时间问住的）。
-    if w.resolving {
+    if w.need_grant {
+        // 放行框在主窗口里，而这扇窗是独立的一扇 —— 不说清楚的话，用户看到的
+        // 只是"这里一直转圈"，完全不知道要去主窗口点一下（用户 m48055）。
+        // 文字必须压成一行：这扇窗是固定高度的卡片，多折一行就把底部按钮
+        // 挤出可视区。
+        adl_ui::widgets::hint_was(ui, "回主窗口点「允许并继续」就能接着解析。");
+    } else if w.resolving {
         adl_ui::widgets::hint(ui, "正在解析视频地址，稍等一下…");
     } else if !w.note.trim().is_empty() {
         // 解析失败（占位窗被收尾了）：得说清楚，不然窗口一直转圈。

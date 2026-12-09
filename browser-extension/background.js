@@ -562,19 +562,38 @@ async function refreshSites(force = false) {
  *
  * 递过去的是**这个站点自己的**登录凭证，跟 ADL 无关：插件拿它去调接口，
  * 未登录一般只给到 480P/360P，登录了才有更高画质（用户 m36009 要 1080P）。
- * api 没写就跳过 —— 不是每个站点的解析都需要登录。
+ *
+ * 🔴 只按 `api` 的 host 查是拿不到登录态的（用户 m47934 实测：登录了还是 480P）：
+ * 登录 Cookie（`SESSDATA` 等）挂在**主域**上（`.bilibili.com`），而 api 是子域
+ * `api.bilibili.com` —— `chrome.cookies.getAll({domain})` 的语义是"域名等于它
+ * 或是它的子域"，反过来（父域的 Cookie）不会被带出来。
+ *
+ * 所以按 URL 查、并且把 `referer`（主站页面）也查一遍：`{url}` 会带上所有
+ * 对该 URL 生效的 Cookie（含父域那条），两个来源按名字去重合并。
+ * api / referer 都没写就跳过 —— 不是每个站点的解析都需要登录。
  */
 async function cookiesForSite(site) {
   const api = String((site && site.api) || "").trim();
-  if (!api) return "";
-  try {
-    const u = new URL(api);
-    const list = await chrome.cookies.getAll({ domain: u.hostname });
-    if (!list || !list.length) return "";
-    return list.map((c) => c.name + "=" + c.value).join("; ");
-  } catch (_) {
-    return "";
+  const referer = String((site && site.referer) || "").trim();
+  const urls = [];
+  if (api) urls.push(api);
+  if (referer) urls.push(referer);
+  if (!urls.length) return "";
+
+  const byName = new Map();
+  for (const u of urls) {
+    try {
+      const list = await chrome.cookies.getAll({ url: u });
+      for (const c of list || []) {
+        // 同一个名字以先查到的为准（api 优先），后面的只是补漏。
+        if (!byName.has(c.name)) byName.set(c.name, c.value);
+      }
+    } catch (_) {
+      /* 这个源查不到就跳过，另一个源还可能有用 */
+    }
   }
+  if (!byName.size) return "";
+  return [...byName].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
 
