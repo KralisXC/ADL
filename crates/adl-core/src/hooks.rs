@@ -88,6 +88,16 @@ pub struct Progress {
     /// 每条活跃线路的区间与已写字节。为空表示没有在跑的线路，
     /// 插件的 `onProgress` 不消费它（序列化时会跳过）。
     pub runs: Vec<RunInfo>,
+    /// 这个文件最终落在哪儿。
+    ///
+    /// 引擎一完成探测、定好目标名就先报一次（那时文件已经预分配好了），
+    /// 界面据此在**下载过程中**就能"打开所在目录"、删任务时也删得到那个
+    /// 半成品和它的 `.adl`。以前只有下载成功后才由 `DownloadResult` 带出来，
+    /// 于是没下完的任务在界面上没有路径 —— 打开目录是灰的，删任务只删了
+    /// 一条 JSON 记录，磁盘上的 `.adl` 一直留着（用户 m48623）。
+    ///
+    /// 插件的 `onProgress` 不消费它。
+    pub path: Option<std::path::PathBuf>,
 }
 
 /// 完成事件（`onComplete` 的入参）。
@@ -190,6 +200,7 @@ mod tests {
             speed_bps: 3,
             connections: 4,
             runs: Vec::new(),
+            path: None,
         });
         assert!(h
             .on_complete(&Completed {

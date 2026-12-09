@@ -2,7 +2,7 @@
 //!
 //! 安全模型（缺一即漏洞）：
 //!   1. 只绑 127.0.0.1，外部网络不可达；
-//!   2. 会改变状态的接口（/add /probe /check /notify）必须带正确 token；
+//!   2. 会改变状态的接口（/add /check /notify）必须带正确 token；
 //!   3. 校验 Origin：空（MV3 Service Worker 直发不带 Origin）或 chrome-extension://
 //!      / moz-extension:// 才放行；普通网页无法省略 Origin，因此拿不到 token、也调不动。
 //!
@@ -343,7 +343,7 @@ fn handle_conn(
                 (403, json!({"ok": false, "error": "forbidden origin"}).to_string())
             }
         }
-        ("POST", "/add") | ("POST", "/probe") | ("POST", "/notify") | ("GET", "/check") => {
+        ("POST", "/add") | ("POST", "/notify") | ("GET", "/check") => {
             if !origin_allowed(&origin) {
                 (403, json!({"ok": false, "error": "forbidden origin"}).to_string())
             } else if tok != token {
@@ -370,7 +370,8 @@ fn handle_conn(
                     );
                 }
                 (200, json!({"ok": true}).to_string())
-            } else if req.path == "/add" {
+            } else {
+                // 剩下这一条就是 /add（路由那一层已经把它筛出来了）。
                 let v: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
                 // `confirm: true` = 只把参数送进「新建下载」弹窗，等人点确认再开始
                 // （用户 m24756：「接管下载后没有软件弹出来，而是直接静默下载…
@@ -462,11 +463,6 @@ fn handle_conn(
                         Err(e) => (400, json!({"ok": false, "error": e}).to_string()),
                     }
                 }
-            } else {
-                // /probe：最小实现，回显 URL 是否可用（M6 暂不深探）
-                let v: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
-                let url = v.get("url").cloned().unwrap_or(Value::Null);
-                (200, json!({"ok": true, "url": url}).to_string())
             }
         }
         _ => (404, json!({"ok": false, "error": "not found"}).to_string()),

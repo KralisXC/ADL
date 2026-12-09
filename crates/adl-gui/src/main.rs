@@ -191,6 +191,27 @@ struct TaskView {
     stopping: bool,
 }
 
+/// 这条任务该打开哪个目录。
+///
+/// 以前只认 `path.parent()`，而 `path` 要等下载成功才有 —— 于是「打开文件
+/// 所在位置」对正在下载 / 暂停中的任务是灰的，用户明明知道文件就在那儿却
+/// 打不开（用户 m48623）。文件还没落盘时退到下载目录本身，这也正是用户
+/// 想看的那个地方。
+fn task_open_dir(t: &TaskView) -> Option<std::path::PathBuf> {
+    if let Some(p) = t.path.as_ref().filter(|p| !p.is_empty()) {
+        let path = std::path::Path::new(p);
+        return Some(
+            path.parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| path.to_path_buf()),
+        );
+    }
+    t.dir
+        .as_ref()
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 fn snapshot(gui: &Gui) -> Vec<TaskView> {
     gui.tasks
         .lock()
@@ -3582,11 +3603,18 @@ impl App {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("删除…").clicked() {
+                        let has_file = queue_fn::targets_of(
+                            t.path.as_deref(),
+                            t.dir.as_deref(),
+                            &t.url,
+                        )
+                        .iter()
+                        .any(|p| p.exists());
                         self.del_ask = Some(DeleteAsk {
                             id: t.id,
                             name: name.clone(),
-                            has_file: t.path.as_ref().map(|p| !p.is_empty()).unwrap_or(false),
-                            delete_files: t.path.is_some(),
+                            has_file,
+                            delete_files: has_file,
                             remember: false,
                         });
                     }
@@ -4237,11 +4265,7 @@ impl App {
                         .on_hover_text("更多操作");
                     egui::Popup::menu(&more).show(|ui| {
                         ui.set_min_width(180.0);
-                        let has_path = t
-                            .path
-                            .as_ref()
-                            .map(|p| !p.is_empty())
-                            .unwrap_or(false);
+                        let has_path = task_open_dir(t).is_some();
                         if ui
                             .add_enabled(
                                 has_path,
@@ -4298,17 +4322,15 @@ impl App {
         }
         if let Some(id) = open_dir_id {
             // 打开文件所在目录，不打开文件本身 —— 用户想干的是"看一眼""拷走"。
+            // 文件还没落盘（正在下 / 暂停中）就打开下载目录本身。
             if let Some(t) = tasks.iter().find(|t| t.id == id) {
-                if let Some(p) = t.path.as_ref().filter(|p| !p.is_empty()) {
-                    let dir = std::path::Path::new(p)
-                        .parent()
-                        .map(|d| d.to_path_buf())
-                        .unwrap_or_else(|| std::path::PathBuf::from(p));
-                    if let Err(e) = platform::open_path(&dir) {
-                        self.set_status(format!("打开目录失败: {e}"), true);
+                match task_open_dir(t) {
+                    Some(dir) => {
+                        if let Err(e) = platform::open_path(&dir) {
+                            self.set_status(format!("打开目录失败: {e}"), true);
+                        }
                     }
-                } else {
-                    self.set_status("这个任务还没有落盘路径", true);
+                    None => self.set_status("这个任务还没有下载目录", true),
                 }
             }
         }
@@ -4322,11 +4344,15 @@ impl App {
             if let Some(del_files) = remembered {
                 self.do_remove_task(id, del_files);
             } else if let Some(t) = tasks.iter().find(|t| t.id == id) {
+                let has_file =
+                    queue_fn::targets_of(t.path.as_deref(), t.dir.as_deref(), &t.url)
+                        .iter()
+                        .any(|p| p.exists());
                 self.del_ask = Some(DeleteAsk {
                     id,
                     name: display_name(t),
-                    has_file: t.path.as_ref().map(|p| !p.is_empty()).unwrap_or(false),
-                    delete_files: t.path.is_some(),
+                    has_file,
+                    delete_files: has_file,
                     remember: false,
                 });
             }

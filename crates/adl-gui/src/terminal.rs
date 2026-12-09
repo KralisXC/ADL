@@ -724,23 +724,39 @@ impl App {
                     self.term.push(LineKind::Err, "用法：open <id>");
                     return;
                 };
-                let path = snapshot(&self.gui)
-                    .into_iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| t.path);
+                let found = snapshot(&self.gui).into_iter().find(|t| t.id == id);
+                let Some(t) = found else {
+                    self.term.push(LineKind::Err, format!("没有 #{id} 这条任务"));
+                    return;
+                };
+                let path = t.path.clone().filter(|p| !p.is_empty());
                 match path {
+                    // 下完了打开文件所在目录（与右键菜单同一个动作）。
                     Some(p) if std::path::Path::new(&p).exists() => {
-                        match platform::open_path(std::path::Path::new(&p)) {
-                            Ok(_) => self.term.push(LineKind::Out, format!("已打开 {p}")),
+                        let dir = std::path::Path::new(&p)
+                            .parent()
+                            .map(|d| d.to_path_buf())
+                            .unwrap_or_else(|| std::path::PathBuf::from(&p));
+                        match platform::open_path(&dir) {
+                            Ok(_) => self.term.push(LineKind::Out, format!("已打开 {}", dir.display())),
                             Err(e) => self.term.push(LineKind::Err, format!("打开失败：{e}")),
                         }
                     }
-                    Some(p) => self
-                        .term
-                        .push(LineKind::Err, format!("文件还不存在：{p}")),
-                    None => self
-                        .term
-                        .push(LineKind::Err, format!("#{id} 还没落盘")),
+                    // 还没下完 / 已经失败：目录还在就先带用户过去看看，
+                    // 一句话说清文件本身还没有 —— 不能只说"还没落盘"就完了。
+                    _ => match t.dir.as_ref().filter(|d| !d.is_empty()) {
+                        Some(d) if std::path::Path::new(d).exists() => {
+                            match platform::open_path(std::path::Path::new(d)) {
+                                Ok(_) => self
+                                    .term
+                                    .push(LineKind::Out, format!("已打开 {d}（文件还没下完）")),
+                                Err(e) => self.term.push(LineKind::Err, format!("打开失败：{e}")),
+                            }
+                        }
+                        _ => self
+                            .term
+                            .push(LineKind::Err, format!("#{id} 还没落盘，也没有已知目录")),
+                    },
                 }
             }
             "cd" => {

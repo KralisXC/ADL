@@ -173,6 +173,13 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
                         t.speed = p.speed_bps;
                         t.connections = p.connections;
                         t.runs = p.runs.clone();
+                        // 引擎一探测完就把目标路径报上来了（还早于第一个
+                        // 字节落地）。这里趁早记下来：用户在下载过程中点
+                        // 「打开文件所在位置」、或者中途删任务连文件一起删，
+                        // 都要靠它（用户 m48623）。
+                        if let Some(pp) = &p.path {
+                            t.path = Some(pp.to_string_lossy().to_string());
+                        }
                     }
                 }
             }
@@ -609,6 +616,71 @@ pub(crate) fn resume_all(gui: &Arc<Gui>) {
     pump_queue(gui);
 }
 
+/// 删掉这条任务在磁盘上留下的东西：目标文件 + 它的 `.adl` 控制文件。
+///
+/// 🔴 以前这里是 `if let Some(p) = &t.path { … }`，而 `path` 只在**下载成功**
+/// 那一刻才被赋值 —— 于是「删任务 + 连文件一起删」对没下完 / 暂停中 / 失败的
+/// 任务一次都没生效，`.adl` 和那个 trunc 预分配出来的大文件永远留在盘上
+/// （用户 m48623 报的就是这个）。
+///
+/// 现在路径在下载一开始就由引擎报上来（`Progress.path`），但**旧任务**
+/// （老版本存下来的 `tasks.json`）和"探测完就失败"的任务仍然可能没有，
+/// 所以再按下载目录 + URL 兜一层：扫目录里的 `*.adl`，谁的 `url` 对得上
+/// 就认谁 —— 与详情页找控制文件是同一套判据（`main.rs::control_of`）。
+fn delete_task_files(t: &Task) {
+    for target in task_targets(t) {
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(adl_core::ControlFile::path_for(&target));
+    }
+}
+
+/// 猜这条任务在磁盘上的目标路径。可能为空（真的还没落过任何东西）。
+///
+/// 🔴 刻意**不按"猜出来的文件名"直接删**：同名文件完全可能是别的任务的
+/// （`unique_path` 会造出 `x (1).ext`），凭 URL 末段猜一个名字去 `remove_file`
+/// 是在赌，赌错就删了用户别的东西。这里只认两种硬证据：
+/// ① 界面记下的 `path`（引擎报上来的、或老版本成功时存的）；
+/// ② 目录里 `*.adl` 控制文件，其 `url` 与本任务一致（`cf.url == t.url`）。
+/// 没下完的任务一定带着 `.adl`，所以第二种覆盖了"半成品 + 控制文件"这个
+/// 真正要清理的场景（用户 m48623）。
+fn task_targets(t: &Task) -> Vec<PathBuf> {
+    targets_of(t.path.as_deref(), t.dir.as_deref(), &t.url)
+}
+
+/// `task_targets` 的公共实现：路径 / 目录 / URL 三个字段就够判断了，
+/// 好让界面侧的 `TaskView` 复用同一套判据（不复制一份逻辑）。
+pub(crate) fn targets_of(path: Option<&str>, dir: Option<&str>, url: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = path.filter(|p| !p.is_empty()) {
+        push(PathBuf::from(p));
+    }
+    // 目录里真存在 `.adl` 才算数 —— 名字可能被 `unique_path` 改过，也可能
+    // 用了服务端 `Content-Disposition` 给的名字，靠猜是猜不准的。
+    if let Some(dir) = dir.filter(|d| !d.is_empty()).map(PathBuf::from) {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some(adl_core::control::CONTROL_EXT) {
+                    continue;
+                }
+                let data = p.with_extension("");
+                if let Ok(Some(cf)) = adl_core::ControlFile::load(&data) {
+                    if cf.url == url {
+                        push(data);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+
 pub(crate) fn remove_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
     let id = args.get("id").and_then(|x| x.as_u64()).ok_or("缺少 id")?;
     let delete_files = args.get("files").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -617,23 +689,19 @@ pub(crate) fn remove_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String>
         let Some(pos) = tasks.iter().position(|t| t.id == id) else {
             return Err("任务不存在".into());
         };
-        let t = tasks.remove(pos);
+        let mut t = tasks.remove(pos);
         // 删除是"这条我不要了"，不必等它优雅收线；但先把 cancel 置上，
         // 万一 abort 与 worker 的 chunk 边界撞车，引擎也能自己停下来。
         if let Some(c) = &t.cancel {
             c.store(true, Ordering::SeqCst);
         }
-        if let Some(h) = t.handle {
+        // 用 take 而不是直接 move `t.handle`：下面还要读 `t` 去删文件，
+        // 部分移动会让 `&t` 借不出来（E0382）。
+        if let Some(h) = t.handle.take() {
             h.abort();
         }
         if delete_files {
-            if let Some(p) = &t.path {
-                let path = PathBuf::from(p);
-                let _ = std::fs::remove_file(&path);
-                let mut ctl = path.into_os_string();
-                ctl.push(".adl");
-                let _ = std::fs::remove_file(PathBuf::from(ctl));
-            }
+            delete_task_files(&t);
         }
     }
     save_tasks(gui);

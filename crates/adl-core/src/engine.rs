@@ -542,6 +542,13 @@ pub async fn download(
         None
     };
 
+    // 先把"这个文件落在哪儿"报给界面。目标名在探测完就定下来了、文件也
+    // 已经预分配好，但此刻一个字节都还没下 —— 用户完全可能在这时候就想
+    // 打开目录看一眼，或者中途删任务连半成品一起删。以前要等到下载成功
+    // 才由 `DownloadResult` 带出路径，那些情形下界面拿到的都是 `None`
+    // （用户 m48623：目录打不开、`.adl` 删不掉）。
+    emit_progress(&table, total, &speed, 0, &hooks, &on_progress, &target_path);
+
     let (tx, mut rx) = mpsc::unbounded_channel::<WorkerEvent>();
     let ctx = Arc::new(WorkerCtx {
         client: client.clone(),
@@ -611,7 +618,7 @@ pub async fn download(
             // 线路都退干净了：把当前位图落盘，下次续传从"真正写进磁盘的字节"接着走。
             cf.update_from(&table);
             let _ = cf.save(&target_path);
-            emit_progress(&table, total, &speed, 0, &hooks, &on_progress);
+            emit_progress(&table, total, &speed, 0, &hooks, &on_progress, &target_path);
             return Err(AdlError::Cancelled);
         }
 
@@ -694,7 +701,7 @@ pub async fn download(
                             last_any_progress = now;
                         }
                         hard_failures = 0;
-                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress);
+                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
                         if newly > 0 || last_save.elapsed() >= Duration::from_secs(2) {
                             cf.update_from(&table);
                             let _ = cf.save(&target_path);
@@ -719,7 +726,7 @@ pub async fn download(
                         cf.update_from(&table);
                         let _ = cf.save(&target_path);
                         last_save = Instant::now();
-                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress);
+                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
                     }
 
                     WorkerEvent::Stopped { id, token, written } => {
@@ -730,7 +737,7 @@ pub async fn download(
                         cf.update_from(&table);
                         let _ = cf.save(&target_path);
                         last_save = Instant::now();
-                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress);
+                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
                     }
 
                     WorkerEvent::Failed { id, token, error } => {
@@ -859,7 +866,7 @@ pub async fn download(
                     }
                 }
 
-                emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress);
+                emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
                 if last_save.elapsed() >= Duration::from_secs(2) {
                     cf.update_from(&table);
                     let _ = cf.save(&target_path);
@@ -1232,6 +1239,7 @@ async fn download_unknown_length(
                 // 单流路径只有一条线路，区间是"从 0 到已经写了多少"。
                 // 拿不到总长（total == 0）时 end 给 0，界面按"未知总长"处理。
                 runs: Vec::new(),
+                path: Some(target.clone()),
             };
             hooks.on_progress(p.clone());
             if let Some(cb) = &on_progress {
@@ -1296,6 +1304,7 @@ fn emit_progress(
     conns: usize,
     hooks: &Arc<dyn Hooks>,
     cb: &Option<ProgressFn>,
+    target: &std::path::Path,
 ) {
     // 任务详情页要画"哪一段在动"，所以把正在跑的分片区间一并送出去。
     // 只看 Active / Reclaiming：Missing 没在动，Done 已经不需要看了。
@@ -1318,6 +1327,7 @@ fn emit_progress(
         speed_bps: speed.bps(),
         connections: conns as u32,
         runs,
+        path: Some(target.to_path_buf()),
     };
     hooks.on_progress(p.clone());
     if let Some(f) = cb {
