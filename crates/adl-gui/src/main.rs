@@ -24,6 +24,7 @@ mod native_host;
 mod notice;
 mod plugins;
 mod queue_fn;
+mod resolve;
 mod terminal;
 mod update;
 
@@ -138,6 +139,13 @@ pub(crate) struct Gui {
     /// 只能往共享状态里塞，界面每帧取走画（用户 m34152 第 2 条：转码要有
     /// 进度条，不然不知道转了多少、还是卡住了）。
     pub(crate) job_progress: Mutex<std::collections::BTreeMap<String, (f32, String, Instant)>>,
+    /// 正在解析中的占位请求（键是 `Prefill.key`）。
+    ///
+    /// 站点解析要问接口、还要探几个 CDN 节点，几百毫秒到几秒。用户在视频页
+    /// 连点几下按钮时，扩展会发来一包又一包同样 `key` 的请求；这里用它保证
+    /// **同一个 key 只解析一趟**，否则几趟并发互相抢接口和 socket，越点越慢
+    /// （用户 m38338 报过的"多点几次就卡住"就是这类堆积）。
+    pub(crate) resolving: Mutex<std::collections::HashSet<String>>,
 }
 
 /// 一条"交给新建下载弹窗预填"的请求。
@@ -602,6 +610,17 @@ enum GrantThen {
     TaskAction { action: String, task_id: u64 },
     /// 插件页上的命令
     Command { command: String },
+    /// 浏览器接管送来的一单站点解析：插件还没被放行，用户点「允许并继续」
+    /// 之后要拿这把钥匙去把解析补上。
+    ///
+    /// 带上完整 spec 而不是只带 id：放行之后要重新走一遍 `spawn_fill`，
+    /// 而那时候占位窗可能已经被用户关掉了 —— 由 `add_cancelled` 那套墓碑
+    /// 机制去挡，这里不用管。
+    Resolve {
+        key: String,
+        spec: serde_json::Value,
+        ua: String,
+    },
 }
 
 /// 插件要「危险能力」（跑程序 / 读写文件）时的确认框。
@@ -641,6 +660,9 @@ pub(crate) struct GrantReq {
     pub(crate) why: String,
     pub(crate) action: String,
     pub(crate) task_id: u64,
+    /// 有值 = 这一单是「站点解析」等放行，放行后要把解析补上（见
+    /// `GrantThen::Resolve`）。动作类请求这里是 `None`。
+    pub(crate) resolve: Option<(String, serde_json::Value, String)>,
 }
 
 /// 起一个线程去弹系统的「选择文件夹」对话框，立刻返回收结果的 channel。
@@ -2597,9 +2619,12 @@ impl eframe::App for App {
                 title: g.title,
                 what: g.what,
                 why: g.why,
-                then: GrantThen::TaskAction {
-                    action: g.action,
-                    task_id: g.task_id,
+                then: match g.resolve {
+                    Some((key, spec, ua)) => GrantThen::Resolve { key, spec, ua },
+                    None => GrantThen::TaskAction {
+                        action: g.action,
+                        task_id: g.task_id,
+                    },
                 },
             });
         }
@@ -4465,7 +4490,18 @@ impl App {
             cancel = true;
         }
         if cancel {
-            self.grant_ask = None;
+            // 用户不想让它联网：占位窗还挂在屏幕上转圈，得给个说法，
+            // 否则它永远停在"正在解析视频地址"。
+            if let Some(ask) = self.grant_ask.take() {
+                if let GrantThen::Resolve { key, spec, ua } = ask.then {
+                    let referer = spec
+                        .get("referer")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    resolve::refuse(&self.gui, &key, &ua, &referer);
+                }
+            }
             return;
         }
         if !allow {
@@ -4498,6 +4534,11 @@ impl App {
                 self.pump_bulk_convert();
             }
             GrantThen::Command { command } => self.do_run_command(&ask.plugin, &command),
+            GrantThen::Resolve { key, spec, ua } => {
+                // 放行之后立刻重跑解析。`spawn_fill` 自己会再查一次闸，
+                // 这时 `is_granted` 已经是 true，于是直接进解析线程。
+                resolve::spawn_fill(self.gui.clone(), key, spec, ua);
+            }
         }
     }
 
@@ -8869,6 +8910,7 @@ fn main() -> eframe::Result {
         pending_grant: Mutex::new(Vec::new()),
         api_port: AtomicU64::new(0),
         job_progress: Mutex::new(std::collections::BTreeMap::new()),
+        resolving: Mutex::new(std::collections::HashSet::new()),
     });
 
     // 插件线程调 `adl.notify()` 时往 pending_notices 里塞，界面每帧取走。

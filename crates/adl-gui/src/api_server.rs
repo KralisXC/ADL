@@ -302,6 +302,13 @@ fn handle_conn(
             if !origin_allowed(&origin) {
                 (403, json!({"ok": false, "error": "forbidden origin"}).to_string())
             } else {
+                // 站点适配表也一并发下去（用户 m46604：谁来解析站点归插件管）。
+                // 扩展据此决定"这个页面认不认、按钮插哪、该找哪个插件要地址"，
+                // 于是本体和扩展里都不需要写死任何站点。
+                let sites = {
+                    let hooks = gui.hooks.lock().unwrap().clone();
+                    hooks.sites()
+                };
                 (
                     200,
                     json!({
@@ -314,6 +321,7 @@ fn handle_conn(
                         "notify_fail": bridge.notify_fail,
                         "allow_launch": bridge.allow_launch,
                         "confirm_first": bridge.confirm_first,
+                        "sites": sites,
                     })
                     .to_string(),
                 )
@@ -419,19 +427,32 @@ fn handle_conn(
                                 .trim()
                                 .to_string()
                         };
+                        // `resolve: { plugin, site, vid, cookies }` —— 扩展自己不知道
+                        // 该下哪个地址，把"找谁要"告诉桌面端，由插件去解析。
+                        // 用户 m46604 定的分工：站点知识归插件，扩展只认得页面。
+                        let resolve = v.get("resolve").filter(|x| x.is_object()).cloned();
+                        let ua = txt("user_agent");
+                        let referer_in = txt("referer");
                         if let Ok(mut q) = gui.pending_prefill.lock() {
                             q.push(crate::Prefill {
                                 url,
                                 out: txt("out"),
                                 dir: txt("dir"),
-                                user_agent: txt("user_agent"),
-                                referer: txt("referer"),
+                                user_agent: ua.clone(),
+                                referer: referer_in.clone(),
                                 cookies: txt("cookies"),
                                 audio: txt("audio"),
-                                key,
+                                key: key.clone(),
                                 defer,
                                 note: txt("note"),
                             });
+                        }
+                        // 先把窗摆出来，再让插件慢慢去解析 —— 解析这一步要调接口、
+                        // 试 CDN 节点，几秒到十几秒，不能让人对着空屏等（用户
+                        // m38046：「为啥点下载视频按钮要等这么久才能弹窗出来呢？
+                        // 不能先弹窗再等下载吗？」）。
+                        if let Some(spec) = resolve {
+                            crate::resolve::spawn_fill(gui.clone(), key, spec, ua);
                         }
                         (200, json!({"ok": true, "pending": true}).to_string())
                     }

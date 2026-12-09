@@ -142,6 +142,16 @@ impl PluginHooks {
         crate::hostapi::is_granted(plugin)
     }
 
+    /// 按 id 问「这个插件装了吗、能跑吗」。
+    ///
+    /// 与 `may_run(p)` 的区别是不必手里先有一个 `LoadedPlugin`：站点解析
+    /// 那条路（`resolve.rs`）拿到的是字符串 id，来自浏览器扩展回报。顺手把
+    /// 「装没装」也答了 —— 没装时返回 false，调用方据此说"去插件市场装一个"，
+    /// 而不是含糊地说"没被允许"。
+    pub fn allowed_by_id(&self, plugin: &str) -> bool {
+        self.find(plugin).map(|p| self.may_run(p)).unwrap_or(false)
+    }
+
     /// 是否有任何插件声明了 UI。
     pub fn has_ui(&self) -> bool {
         self.plugins.iter().any(|p| {

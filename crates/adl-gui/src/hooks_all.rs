@@ -71,6 +71,27 @@ impl GuiHooks {
     pub fn converter_ready(&self) -> bool {
         self.builtin.converter_present
     }
+
+    /// 这个插件现在能不能跑（装了、且信任模式或用户放过一次）。
+    ///
+    /// 站点解析（`resolve.rs`）是插件干的活，动手之前要问一句 —— 没装就得
+    /// 告诉用户去市场装，装了没放行就得弹确认框，别让占位窗干等着。
+    pub fn plugin_allowed(&self, plugin: &str) -> bool {
+        self.plugins.allowed_by_id(plugin)
+    }
+
+    /// 声明了站点适配的插件表（给 `/bridge` 下发、给插件页显示用）。
+    ///
+    /// 只返回**当前启用**的插件：用户关掉一个站点插件，浏览器那边就该跟着
+    /// 不出按钮，而不是点了才发现没人接。`enabled` 由调用方按配置过滤好再问，
+    /// 这里只做 `ui_snapshot` 的取字段动作。
+    pub fn sites(&self) -> Vec<serde_json::Value> {
+        let snap = self.ui_snapshot(&adl_plugin::ui::SettingsValues::new());
+        snap.get("sites")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 impl std::fmt::Debug for GuiHooks {

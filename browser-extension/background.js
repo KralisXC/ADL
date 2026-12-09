@@ -483,300 +483,100 @@ async function fillPlaceholder(key, fields = {}) {
   return api("/add", { method: "POST", body: payload });
 }
 
-// ── 视频页下载（用户 m35334：「视频下载可以开始了」）──
+// ── 视频页下载：站点知识归插件（用户 m46604）──
 //
-// 这类站点的播放器是 MSE：`<video>` 上是 `blob:`，内容脚本拿不到真地址。所以这里
-// 走官方接口自己问一个**能直接下载的单文件地址**：
+// 这一整段原本是「本扩展自己问接口、自己挑画质、自己试 CDN 节点」。用户
+// m46604 把它改了归属：
 //
-//   1. `/x/web-interface/view?bvid=…` 拿 `cid`（一个 BV 号可能有多 P）
-//   2. `/x/player/playurl?…&fnval=1` 拿 `durl[0]` —— `fnval=1` 时给的是
-//      已经合好的整段 mp4（`fnval=4048` 那种 dash 是分轨的，得我们自己合并，
-//      ADL 只会下一个 URL，合不了）。
+//   > 「解析视频站下载的我觉得可以变成插件扩展（用户自己安装的），
+//   > 就是放到插件中心去，好的话就用，不好的话就不用」
 //
-// 🔴 两个接口都不能在内容脚本里调：响应没有 `Access-Control-Allow-Origin`，
-// 页面上下文的 fetch 会被 CORS 挡掉。service worker 有 `host_permissions`，
-// 不受页面同源限制，这条路才走得通。
+// 于是这里只做三件事：问桌面端要站点表、把页面上的视频号报上去、把占位窗
+// 和一个「找谁解析」的说明交出去。接口怎么调、画质怎么挑、节点怎么试，全在
+// 插件里（plugin.toml 的 [[ui.sites]] + onAction("resolve-media")）。
 //
-// 🔴 拿到的是**带签名和过期时间**的 CDN 地址（`deadline=` 参数），所以要马上
-// 交给 ADL，不能缓存起来下次再用。
-//
-// 🔴 那个 CDN 必须带 `Referer: https://www.bilibili.com/`，实测不带直接 403。
-// 浏览器 fetch 改不了 Referer（forbidden header），但 ADL 是 reqwest 发的，
-// 我们把 referer 塞进 payload 由它加上去 —— 这也是必须走 ADL 的原因之一。
-const SITE_REFERER = "https://www.bilibili.com/";
+// 好处是站点改版只需发一个插件版本。用户 m46506 抱怨的正是「每个插件更新
+// 都得等几天」—— 商店审核要几天，而站点改版不等人；不想用那个插件的人
+// 不装就是了，本体和本扩展里不再有任何具体站点的痕迹。
 
-/** 文件名里去掉 Windows 不认的字符，顺带压掉首尾空白。 */
-function safeName(s, fallback) {
-  const t = String(s || "")
-    .replace(/[\\/:*?"<>|\r\n\t]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 80);
-  return t || fallback;
-}
+/** 桌面端下发的站点表（来自插件的 [[ui.sites]]）。 */
+let siteTable = [];
 
-/** 调站点接口（带登录 Cookie，登着才能拿到高码率）。 */
-async function siteApi(path) {
-  const r = await fetch(`https://api.bilibili.com${path}`, {
-    credentials: "include",
-    headers: { Accept: "application/json" },
-  });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const j = await r.json();
-  if (j.code !== 0) throw new Error(j.message || `code ${j.code}`);
-  return j.data;
+/** 站点表缓存多久：改插件后最迟这么久生效，不值得为它每次问一遍。 */
+const SITES_TTL = 60_000;
+let sitesAt = 0;
+
+/**
+ * 按主机名找认这个页面的站点。
+ *
+ * 后缀匹配：插件写 example.com 就能命中 www.example.com 和 m.example.com，
+ * 不必让插件作者把子域列全。
+ */
+function findSite(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  if (!host) return null;
+  for (const s of siteTable) {
+    const want = String(s.host || "").toLowerCase();
+    if (!want) continue;
+    if (host === want || host.endsWith("." + want)) return s;
+  }
+  return null;
 }
 
 /**
- * 这条 CDN 地址现在能不能用（带 Referer 试 2 字节），返回 HTTP 状态码，0 = 连不上。
+ * 从页面路径里抠视频号（正则源码由插件给）。
  *
- * 🔴 **不能只判"通不通"，要看状态码**：这个站点的一部分节点会忽略 `Range` 直接回
- * 200（整包）。ADL 的分片下载硬要求 206，拿到 200 会直接报「服务器忽略了
- * Range 请求」把整个任务判失败（实测：`cn-gddg-ct-01-12.bilivideo.com` 就
- * 是这样）。所以视频轨必须 206；音频轨由 ffmpeg 整段拉，200 也能用。
+ * 插件把正则写错了是插件的事 —— 这里 try/catch 兜住，当成「这条页面没认出」，
+ * 不能让它把整个内容脚本带崩。
  */
-async function probeTrack(url) {
+function videoIdOf(site, pathname) {
+  if (!site) return null;
+  const src = String(site.videoPath || "");
+  if (!src) return null;
   try {
-    const r = await fetch(url, {
-      headers: { Referer: SITE_REFERER, Range: "bytes=0-1" },
-      cache: "no-store",
-    });
-    return r.status;
+    const m = String(pathname || "").match(new RegExp(src));
+    return m ? m[1] || m[0] : null;
   } catch (_) {
-    return 0;
+    return null;
   }
 }
 
 /**
- * 给站点 CDN 的请求补上 Referer。
+ * 问桌面端现在的站点表。
  *
- * 🔴 `fetch(url, {headers:{Referer}})` 里的 Referer 是**禁止头**，浏览器会
- * 悄悄丢掉、只发扩展自己的来源，站点 CDN 一律回 403 —— 表现就是
- * 「CDN 节点都连不上（已试 10 个）」（用户 m36974 撞上的正是这个）。
- * 扩展要改 Referer 只有 `declarativeNetRequest` 一条路（`referrer` 选项同理
- * 会被换成扩展来源，且它要求与请求 URL 同源）。
- *
- * 只在 `xmlhttprequest` 上改，不碰 `media`：页面自己的播放器本来就带对了
- * Referer，别去搅它。
+ * 插件市场装/卸、插件开关都会改动它。force 给内容脚本用：用户刚装完插件
+ * 就想马上用，不能让他等 60 秒缓存过期。
  */
-const CDN_RULE_ID = 1;
+async function refreshSites(force = false) {
+  if (!force && siteTable.length && nowMs() - sitesAt < SITES_TTL) return siteTable;
+  const hit = await getBridge();
+  if (!hit) return siteTable;
+  const list = hit.cfg && Array.isArray(hit.cfg.sites) ? hit.cfg.sites : [];
+  siteTable = list.filter((s) => s && s.host && s.plugin && s.id);
+  sitesAt = nowMs();
+  return siteTable;
+}
+
 /**
- * 规则挂好了没有。挂一次就够：`updateDynamicRules` 是"先删 id=1 再加 id=1"，
- * 并发跑两个就是自己跟自己抢（后到的删掉先到刚加上的，中间那一下请求没有
- * 规则 → CDN 403）。用户连点几次下载时这里会撞得很惨（用户 m38338 实测
- * 越点越慢），所以成功一次就不再重挂。
+ * 按站点的 api 那个源取 Cookie（画质取决于登录状态）。
+ *
+ * 递过去的是**这个站点自己的**登录凭证，跟 ADL 无关：插件拿它去调接口，
+ * 未登录一般只给到 480P/360P，登录了才有更高画质（用户 m36009 要 1080P）。
+ * api 没写就跳过 —— 不是每个站点的解析都需要登录。
  */
-let refererRuleReady = false;
-async function ensureRefererRule() {
-  if (refererRuleReady) return;
+async function cookiesForSite(site) {
+  const api = String((site && site.api) || "").trim();
+  if (!api) return "";
   try {
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: [CDN_RULE_ID],
-      addRules: [
-        {
-          id: CDN_RULE_ID,
-          priority: 1,
-          action: {
-            type: "modifyHeaders",
-            requestHeaders: [
-              { header: "referer", operation: "set", value: SITE_REFERER },
-              { header: "origin", operation: "set", value: "https://www.bilibili.com" },
-            ],
-          },
-          condition: {
-            requestDomains: ["bilivideo.com", "bilivideo.cn", "mountaintoys.cn"],
-            resourceTypes: ["xmlhttprequest"],
-          },
-        },
-      ],
-    });
-    refererRuleReady = true;
-  } catch (e) {
-    console.warn("[ADL] 注册 Referer 规则失败（缺 declarativeNetRequest 权限？）", e);
+    const u = new URL(api);
+    const list = await chrome.cookies.getAll({ domain: u.hostname });
+    if (!list || !list.length) return "";
+    return list.map((c) => c.name + "=" + c.value).join("; ");
+  } catch (_) {
+    return "";
   }
 }
 
-/**
- * 从 dash 数组里挑最好的一条。
- *
- * 这个站点把 `dash.video` / `dash.audio` 摊成一个**扁平数组**，同一画质会有
- * 2~3 份不同编码（`avc1.*` / `hev1.*` / `av01.*`）。挑法：
- *
- *   1. `id` 降序 —— 这个数字就是画质序号，越大越清晰
- *      （实测 `120`=4K、`112`=1080P+、`80`=1080P、`64`=720P、`32`=480P、`16`=360P）。
- *   2. 同画质优先 H.264（`avc1`）：兼容性最好，Windows 自带能播；
- *      `hev1`/`hvc1` 次之，`av01`（AV1）最后 —— 老机器软解不动。
- *   3. 再按 `bandwidth` 降序。
- *
- * 未登录时 `dash.video` 里只有 480P/360P，登录了才会有 720P 以上 ——
- * 用户 m36047 的「能拿到最高就拿最高，拿不到就降级」就是靠这个自然达成的，
- * 不需要我们猜。
- */
-/**
- * 按"画质优先、编码次之"排好序，取前 `limit` 个候选。
- *
- * 以前只取第 1 个（`pickTrack` 的单条版本），它挂了就得等下一轮全新
- * `playurl` 才有新地址 —— 而每一轮都要一次接口往返，这就是"解析很慢"
- * （用户 m41095）的主要来源。一次拿几个候选并发探，命中率立刻不一样。
- */
-function rankTracks(list, limit) {
-  if (!Array.isArray(list) || list.length === 0) return [];
-  const rank = (c) => {
-    const s = String(c || "").toLowerCase();
-    if (s.indexOf("avc1") === 0) return 0;
-    if (s.indexOf("hev1") === 0 || s.indexOf("hvc1") === 0) return 1;
-    if (s.indexOf("av01") === 0) return 2;
-    return 3;
-  };
-  const sorted = list.slice().sort((a, b) => {
-    if ((b.id | 0) !== (a.id | 0)) return (b.id | 0) - (a.id | 0);
-    const d = rank(a.codecs) - rank(b.codecs);
-    if (d !== 0) return d;
-    return (b.bandwidth | 0) - (a.bandwidth | 0);
-  });
-  const out = [];
-  const seen = new Set();
-  for (const x of sorted) {
-    // `baseUrl`（新版）与 `base_url`（老版）都出现过，取到哪个用哪个。
-    const url = x.baseUrl || x.base_url;
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    out.push({
-      url,
-      id: x.id | 0,
-      codecs: x.codecs || "",
-      width: x.width | 0,
-      height: x.height | 0,
-      bandwidth: x.bandwidth | 0,
-    });
-    if (out.length >= limit) break;
-  }
-  return out;
-}
-
-/**
- * 并发探一批候选，**第一个满足 `ok(状态码)` 的立刻返回**（不等奖最慢的那个）。
- *
- * 视频轨要 206、音频轨 200 也算，所以判据由调用方给。全都不行返回 null。
- * `probeTrack` 自己吞异常返回 0，这里不会 reject。
- */
-function firstReachable(cands, ok) {
-  if (!cands.length) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let left = cands.length;
-    let done = false;
-    cands.forEach((c) => {
-      probeTrack(c.url).then((st) => {
-        if (done) return;
-        if (ok(st)) {
-          done = true;
-          resolve(c);
-          return;
-        }
-        left -= 1;
-        if (left === 0) {
-          done = true;
-          resolve(null);
-        }
-      });
-    });
-  });
-}
-
-/** BV 号 → { url, audio, out, size, quality }。拿不到就抛错，由调用方报告。 */
-async function resolveMediaOnce(bvid) {
-  // 先把改 Referer 的规则挂上：下面 `probeTrack()` 是 cors 模式的 fetch，
-  // 没有这条规则站点 CDN 见不到 Referer，一律 403。
-  await ensureRefererRule();
-  const view = await siteApi(`/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`);
-  const pages = Array.isArray(view.pages) ? view.pages : [];
-  const cid = (pages[0] && pages[0].cid) || view.cid;
-  if (!cid) throw new Error("这期视频没有可下载的播放流");
-  const part = pages.length > 1 && pages[0].part ? ` ${pages[0].part}` : "";
-  const title = safeName(`${view.title}${part}`, bvid);
-
-  // 🔴 为什么不再用 `fnval=1`（单文件 mp4）：
-  // 那条路这个站点只给到 **720P**（未登录 480P），而且音视频已经压在一起、
-  // 想换画质只能重下整条。用户 m36009 要 1080P，只能走 `fnval=4048` 的
-  // dash：视频、音频是两条独立流，ADL 下视频、媒体转换插件用 ffmpeg
-  // 把音频接上去（`-c copy`，不重编码，几秒钟的事）。
-  //
-  // 🔴 这个站点的 CDN 是一组会轮换的子域，**其中一部分根本连不上**
-  // （用户 m35514 那边实测：`b-baaa*.edge.mountaintoys.cn:4483` 有的直接
-  // fetch failed，`cn-gddg-ct-01-10.bilivideo.com` 回 503，而
-  // `cn-gddg-ct-01-12` / `svx61w.edge...` 回 206）。
-  // 同一个视频每次 `playurl` 都会给一组新地址，所以这里**循环重取**。
-  //
-  // 🔴 视频和音频要**各自独立地**找第一个能用的节点，不能要求"同一次
-  // playurl 里两路都通"。实测（用户 m36009 的机器，12 次尝试）：
-  // 视频经常落在 `b-baaa*.edge.mountaintoys.cn` 这组上（时通时不通），
-  // 而音频经常落在 `x5zu89j.*` / `svxm5w.*` 上（基本都通）—— 两边可用
-  // 集合几乎不重叠，硬要求同一轮两路都通就是永远配不上对。
-  // 反正合并是 ffmpeg 自己的事，两条流来自不同 CDN 完全没关系。
-  let lastErr = "";
-  let bestV = null;
-  let bestA = null;
-  for (let i = 0; i < 6; i++) {
-    if (bestV && bestA) break;
-    const play = await siteApi(
-      `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}` +
-        `&qn=127&fnval=4048&fourk=1&platform=pc`
-    );
-    const dash = play.dash || {};
-    if (!Array.isArray(dash.video) || dash.video.length === 0) {
-      // 付费/大会员专享、地区限制之类，换多少个 CDN 都没用，直接报。
-      throw new Error("这条视频没有给出可下载的分轨地址（可能需要大会员或受地区限制）");
-    }
-    // 一次拿前几个候选（同画质不同编码 / 同画质不同节点），并发探、谁先通
-    // 用谁 —— 而不是"只看第 1 条，挂了等下一轮"。视频轨必须 206（ADL 分片
-    // 下载要 Range），音频轨交给 ffmpeg 整段拉，200 也行。
-    const vCands = bestV ? [] : rankTracks(dash.video, 4);
-    const aCands = bestA ? [] : rankTracks(dash.audio, 3);
-    const [v, a] = await Promise.all([
-      firstReachable(vCands, (st) => st === 206),
-      firstReachable(aCands, (st) => st > 0),
-    ]);
-    if (!bestV && v) bestV = v;
-    if (!bestA && a) bestA = a;
-    if (bestV && bestA) break;
-    lastErr = `CDN 节点都连不上（已试 ${i + 1} 个）`;
-  }
-  if (!bestV) throw new Error(lastErr || "拿不到能用的视频地址");
-  const q = `${bestV.width}x${bestV.height}`;
-  console.log(
-    `[ADL] 取流：${q} ${bestV.codecs} id=${bestV.id}` +
-      (bestA ? ` + 音频 id=${bestA.id}` : "（无音频轨）")
-  );
-  return {
-    url: bestV.url,
-    audio: bestA ? bestA.url : "",
-    out: `${title}.mp4`,
-    // dash 分轨没有单个总字节数，`size` 留 0（小文件阈值那关自然跳过）。
-    size: 0,
-    quality: q,
-  };
-}
-
-/**
- * 同一个视频同一时间只解析一趟。
- *
- * 以前每次点击都从头开一轮「问 playurl + 试 CDN 节点」，连点三次就是三趟
- * 各自独立地跑十来轮，共用一个 SW、互相抢 socket 和 DNR 规则 —— 用户看到
- * 的就是越点越慢（用户 m38338）。这里把同一 bvid 的并发请求并到同一个
- * promise 上：第二、三次点击直接等第一趟的结果。
- */
-const mediaInflight = new Map();
-function resolveMedia(bvid) {
-  const key = String(bvid || "");
-  const running = mediaInflight.get(key);
-  if (running) return running;
-  const p = resolveMediaOnce(bvid).finally(() => {
-    // 只清自己那一格：晚到的 finally 不能把后来者的 promise 抹掉。
-    if (mediaInflight.get(key) === p) mediaInflight.delete(key);
-  });
-  mediaInflight.set(key, p);
-  return p;
-}
 
 //
 // 🔴 只接管"用户此刻主动发起"的下载。
@@ -1090,51 +890,68 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok });
       return;
     }
+    // 内容脚本问「这个页面有没有插件认」。
+    //
+    // 站点表在桌面端手里（插件声明的 `[[ui.sites]]`），内容脚本不能直接
+    // 跨扩展端口去拿，所以由这里转一手。`force` 用在「用户刚装了插件」那种
+    // 场合 —— 他自己点的，值得重新问一次。
+    if (msg.type === "adl-sites") {
+      const list = await refreshSites(Boolean(msg.force));
+      sendResponse({ ok: true, sites: list });
+      return;
+    }
     // 内容脚本在视频页点了「↓ ADL」。
     //
-    // 内容脚本只能看到 `blob:`，真地址得这边去问官方接口（见 resolveMedia 上面
-    // 那段注释：接口没有 CORS 头，只有 SW 能调；CDN 又必须带 Referer，浏览器
-    // fetch 改不了，所以 Referer 塞给 ADL 由它加上去）。
+    // 内容脚本只能看到 `blob:`（MSE 播放器），真地址得有人去问。现在这个
+    // 「有人」是**插件**（用户 m46604）：本扩展只把"哪个站点、哪个视频号"
+    // 报上去，桌面端去找声明了该站点的插件解析。
+    //
+    // 🔴 仍然先把空窗摆出来再交出去：解析要调接口、试 CDN 节点，几秒到十几秒
+    // （用户 m38046：「不能先弹窗再等下载吗？」、m38118：「把全部都改成先
+    // 弹窗、后解析」）。桌面端收到 `resolve` 那包就会先建占位窗，解析完由
+    // 它自己用同一个 key 填地址 —— 不经过本扩展，所以 SW 被回收也不影响
+    // 收尾（早先那版就在这里断过：`fillPlaceholder` 那句永远没跑）。
     if (msg.type === "adl-media") {
-      // 先把空窗摆出来，再去解析（用户 m38046：「不能先弹窗再等下载吗？」、
-      // m38118：「把全部都改成先弹窗、后解析」）。
-      //
-      // key 用 bvid：同一期视频连点几下只会落到同一个窗里。
-      //
-      // 🔴 这里必须 `await openPlaceholder()` 之后再 `sendResponse()`：占位窗
-      // 是一次本机 `/add`（几十毫秒），而解析要问十来轮接口和 CDN 节点。把
-      // 回话放在占位之后，按钮的「已提交」和窗口出现几乎同时；放在解析之后
-      // 就退回到用户抱怨的那个"点了半天没动静"。
-      const key = `page:${msg.vid}`;
-      const held = await openPlaceholder(key, { referer: SITE_REFERER });
-      sendResponse({ ok: true, pending: held });
-      const stopAlive = keepAlive();
-      try {
-        const res = await resolveMedia(msg.vid);
-        // 占位窗已开 → 填地址；没开（比如本来就不是 confirm 模式）→ 走普通投递。
-        const filled = await fillPlaceholder(key, {
-          url: res.url,
-          out: res.out,
-          referer: SITE_REFERER,
-          audio: res.audio,
-        });
-        if (filled.ok && filled.json && filled.json.ok) return;
-        const ok = await deliver(res.url, {
-          referer: SITE_REFERER,
-          out: res.out,
-          size: res.size,
-          headers: { Referer: SITE_REFERER },
-          audio: res.audio,
-        });
-        if (!ok) await reportFailure(SITE_REFERER, "没能把视频交给 ADL");
-      } catch (e) {
-        // 解析失败：占位窗要说清楚为什么没下文，别让它一直转圈。
-        const why = e && e.message ? e.message : String(e);
-        await fillPlaceholder(key, { note: `没解析出可下载的地址：${why}` });
-        await reportFailure(SITE_REFERER, `视频解析：${why}`);
-      } finally {
-        stopAlive();
+      const site = findSite(msg.host) || (msg.site ? { id: msg.site, host: msg.host } : null);
+      if (!site || !msg.vid) {
+        sendResponse({ ok: false, error: "没有插件认这个页面" });
+        return;
       }
+      // `confirm_first` 关掉时没有窗可占，这时候直接说"不支持"更诚实 ——
+      // 解析结果只有插件知道，扩展自己下不了这条视频。
+      const cfgs = await getBridge();
+      if (!cfgs) {
+        sendResponse({ ok: false, error: "ADL 没连上" });
+        return;
+      }
+      if ((cfgs.cfg || {}).confirm_first === false) {
+        sendResponse({ ok: false, error: "关掉「先弹确认」后，视频页解析用不了（解析结果要经新建下载窗）" });
+        return;
+      }
+      const cookies = await cookiesForSite(site);
+      const payload = {
+        url: "",
+        key: msg.key,
+        defer: true,
+        confirm: true,
+        user_agent: msg.ua || "",
+        referer: site.referer || "",
+        cookies,
+        resolve: {
+          plugin: site.plugin || "",
+          site: site.id,
+          vid: msg.vid,
+          cookies,
+          referer: site.referer || "",
+        },
+      };
+      const r = await api("/add", { method: "POST", body: payload });
+      const ok = !!(r.ok && r.json && r.json.ok);
+      if (!ok) {
+        const why = (r.json && r.json.error) || `HTTP ${r.status || "?"}`;
+        await reportFailure(site.referer || "", `视频页接管：${why}`);
+      }
+      sendResponse({ ok, pending: ok });
       return;
     }
     if (msg.type === "downloadCurrent") {
@@ -1160,8 +977,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const on = await getEnabled();
   paintBadge(on);
   await applyUiOptions(on);
-  // 改 Referer 的规则是动态规则，浏览器重启后还在；但扩展重新加载/首次安装
-  // 会清掉，所以每次 SW 醒来都补一次（幂等，先删同 id 再添加）。
-  await ensureRefererRule();
+  // 站点表趁醒着先拿一份：内容脚本一上来就问，那时候再问要多等一个往返。
+  // 拿不到（ADL 没开）不算事，下次内容脚本问的时候再试。
+  refreshSites(true).catch(() => {});
 })();
 sessionBootAt();

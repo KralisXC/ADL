@@ -27,6 +27,9 @@ pub enum AdlError {
     #[error("服务器忽略了 Range 请求（期望从 {expected} 开始，返回 200）")]
     RangeIgnored { expected: u64 },
 
+    #[error("服务器上的文件在下载过程中变了：{0}")]
+    ContentChanged(String),
+
     #[error("Content-Range 与请求不符: {0}")]
     ContentRangeMismatch(String),
 
@@ -87,6 +90,7 @@ impl AdlError {
             AdlError::ResumeNotSupported => 8,
             AdlError::PieceLengthChanged => 10,
             AdlError::RangeIgnored { .. } => 8,
+            AdlError::ContentChanged(_) => 8,
             AdlError::ContentRangeMismatch(_) => 22,
             AdlError::AuthRequired(_) => 33,
             AdlError::ServerBusy(_) => 29,
@@ -127,13 +131,19 @@ impl AdlError {
             AdlError::Timeout
                 | AdlError::ConnectionReset
                 | AdlError::Network(_)
-                | AdlError::ServerBusy(504)
+                | AdlError::ServerBusy(500 | 502 | 503 | 504)
         )
     }
 
     /// 服务端因并发过高拒绝 → 触发并发降档（DESIGN.md §3.7）。
+    ///
+    /// 503 也算：实测（2026-12-09）某些 CDN 在 16 路并发 Range 时随机给其中几路
+    /// 返 503，降几路就全通——它不是"这个文件下不了"，而是"你现在问得太密"。
     pub fn is_rate_limited(&self) -> bool {
-        matches!(self, AdlError::ResourceNotFound(403) | AdlError::ServerBusy(429))
+        matches!(
+            self,
+            AdlError::ResourceNotFound(403) | AdlError::ServerBusy(429 | 503)
+        )
     }
 
     /// 是否是"连不上"级别（握手被拒 / 端口不可达）。

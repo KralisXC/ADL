@@ -55,6 +55,13 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
     let mut with_ui = Vec::new();
     let mut all = Vec::new();
     let mut theme = serde_json::Map::new();
+    // 站点适配表（用户 m46604：站点解析交给插件）。
+    //
+    // 这份表要下发给浏览器扩展，那边据此决定"这个页面认不认、按钮插哪"。
+    // 所以它**不按 trusted 过滤**：认得页面是一回事，真要解析时插件还会
+    // 单独要一次联网放行（`needs_trusted`）。要是这里也拦住，safe 模式下
+    // 视频页连按钮都不出来，用户根本不知道有这功能、也没机会去点允许。
+    let mut sites = Vec::new();
 
     for p in plugins {
         let ui = &p.manifest.ui;
@@ -63,7 +70,8 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
         let has_ui = !ui.pages.is_empty()
             || !ui.actions.is_empty()
             || !ui.settings.is_empty()
-            || !ui.commands.is_empty();
+            || !ui.commands.is_empty()
+            || !ui.sites.is_empty();
 
         // 「全部插件」清单：常驻插件页要显示**没声明 UI 的插件**（它们正是
         // 干活的那批，比如 ua-fixer / block-html），所以这一份必须在下面的
@@ -163,6 +171,29 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
             }));
         }
 
+        for s in &ui.sites {
+            // `host` / `videoPath` 会拿去给扩展 `new RegExp()`，所以只做最基本的
+            // 非空校验，别在这里猜正则合不合法 —— 写错了是插件作者的事，
+            // 扩展那边 `try/catch` 兜住即可。
+            if s.id.trim().is_empty() || s.host.trim().is_empty() {
+                continue;
+            }
+            sites.push(json!({
+                "plugin": p.id,
+                "id": s.id.trim(),
+                "name": if s.name.is_empty() { s.id.as_str() } else { s.name.as_str() },
+                "host": s.host.trim(),
+                "videoPath": s.video_path,
+                "api": s.api,
+                "referer": s.referer,
+                "bar": s.bar,
+                "before": s.before,
+                "action": if s.action.is_empty() { "resolve-media" } else { s.action.as_str() },
+                // 真正去解析时要不要先问一次（safe 模式且没放过行就是 true）。
+                "needs_trusted": !trusted && !granted,
+            }));
+        }
+
         for s in &ui.settings {
             settings.push(json!({
                 "plugin": p.id,
@@ -195,6 +226,8 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
         "actions": actions,
         "settings": settings,
         "commands": commands,
+        // 站点适配表：给浏览器扩展认页面用（见上面 `sites` 的说明）。
+        "sites": sites,
         "replace": Value::Object(replace),
         "theme": Value::Object(theme),
     })

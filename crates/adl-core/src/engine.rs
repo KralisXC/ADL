@@ -309,9 +309,9 @@ struct WorkerCtx {
     tx: mpsc::UnboundedSender<WorkerEvent>,
     speed: Arc<SpeedTracker>,
     limiter: Option<Arc<RateLimiter>>,
-    expect_etag: Option<String>,
-    expect_lm: Option<String>,
-    resumed: bool,
+    /// 探测阶段拿到的总长度。worker 每次 206 都核对它——**长度变了才算文件变了**，
+    /// ETag / Last-Modified 不可信（分块缓存 CDN 上它们随 Range 偏移而变）。
+    expect_total: u64,
 }
 
 /// 调度器里一个在跑的段。
@@ -553,9 +553,7 @@ pub async fn download(
         tx: tx.clone(),
         speed: speed.clone(),
         limiter: limiter.clone(),
-        expect_etag: meta.etag.clone(),
-        expect_lm: meta.last_modified.clone(),
-        resumed,
+        expect_total: total,
     });
 
     // 一段最多拉几个 piece。`chunk_size == 0`（CLI 默认）表示按文件大小自动分配：
@@ -1042,30 +1040,24 @@ async fn do_run(job: &WorkerJob, ctx: &WorkerCtx) -> std::result::Result<(), Wor
             }
         }
 
-        // 续传一致性校验（代替 If-Range，见 M1 实测）
-        if job.byte_start > 0 || ctx.resumed {
-            let now_etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let now_lm = resp
-                .headers()
-                .get("last-modified")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let changed = match (&ctx.expect_etag, &now_etag) {
-                (Some(old), Some(new)) => old != new,
-                (None, _) => match (&ctx.expect_lm, &now_lm) {
-                    (Some(old), Some(new)) => old != new,
-                    _ => false,
-                },
-                (Some(_), None) => false,
-            };
-            if changed {
-                return Err(WorkerAbort::Failed(AdlError::RangeIgnored {
-                    expected: job.byte_start,
-                }));
+        // 续传一致性校验（代替 If-Range，见 M1 实测）。
+        //
+        // 🔴 判据只看**总长度**，不看 ETag / Last-Modified。原因（2026-12-09 实测）：
+        // 一些站点的 CDN 是分块缓存，同一个文件在不同偏移上的 Range 请求会被分到
+        // 不同缓存节点，返回的 `Last-Modified` 是那个节点的入缓存时间，于是
+        // `bytes=0-0`（探测）拿到 12-08，`bytes=1048576-…`（worker）拿到 12-09。
+        // 以前拿 Last-Modified 当判据，就把这种情况当成"文件变了"，还借用
+        // `RangeIgnored` 报成"服务器忽略了 Range 请求"——用户看到的完全是另一回事
+        // （2026-12-09 用户报的 `期望从 2097152 开始，返回 200`）。
+        //
+        // 而总长度变了才是真变了：文件重传/被替换时长度几乎必然变，且
+        // `Content-Range` 的 total 是每次 206 都带的，判定不需要额外请求。
+        if let Some(t) = probe::parse_content_range_total(cr.as_deref()) {
+            if t != ctx.expect_total {
+                return Err(WorkerAbort::Failed(AdlError::ContentChanged(format!(
+                    "服务器上的文件长度从 {} 变成了 {} 字节",
+                    ctx.expect_total, t
+                ))));
             }
         }
     } else if status != 200 {

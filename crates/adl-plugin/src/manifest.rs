@@ -163,6 +163,53 @@ pub struct UiDecl {
     pub commands: Vec<UiCommand>,
     #[serde(default)]
     pub theme: Option<UiTheme>,
+    /// 这个插件"认识"哪些站点（用户 m46604：站点适配也交给插件）。
+    #[serde(default)]
+    pub sites: Vec<UiSite>,
+}
+
+/// 一个插件认识的站点：从网址认出视频页、从接口解析出可下的地址。
+///
+/// ## 为什么放在插件里而不是本体里
+///
+/// 用户 m46506：「每个插件更新都得等几天…就怕到时候还要更新浏览器插件」，
+/// m46604：「解析 bilibili 下载的我觉得可以变成插件扩展（用户自己安装的），
+/// 就是放到插件中心去，好的话就用，不好的话就不用」。
+///
+/// 站点改版是常态，而商店审核要几天。把这份知识放进插件，改版就只是发一个
+/// 插件版本；不想用的人不装就是了 —— 本体里不再有任何具体站点的痕迹。
+///
+/// ## 字段怎么用
+///
+/// - `host` / `video_path`：给内容脚本认页面、从地址里抠视频号（JS 正则源码）。
+/// - `api` / `referer`：插件自己拿去调接口、给 CDN 带 Referer。
+/// - `bar` / `before`：按钮插进播放器控制条的哪个容器、插在哪个按钮前面
+///   （用户 m36047：「adl下载视频的按钮放在视频中间的这两个按钮那边…把不要
+///   放在右下挡住全屏就不行了」—— 所以 `before` 一律是画中画/全屏那一侧）。
+/// - `action`：万一不止一种解析方式，指明用哪个动作（空 = `resolve-media`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct UiSite {
+    /// 站点标识，扩展端回报时用（`mse` 这种短名，别带域名）。
+    pub id: String,
+    /// 主机名后缀（`example.com` 能匹配 `www.example.com`）。
+    pub host: String,
+    #[serde(default)]
+    pub name: String,
+    /// 视频号在路径里的位置（JS 正则源码，扩展 `new RegExp`）。
+    #[serde(default)]
+    pub video_path: String,
+    /// 调接口用的源，扩展拿它取 Cookie。
+    #[serde(default)]
+    pub api: String,
+    /// 调接口与下分轨时要带的 Referer。
+    #[serde(default)]
+    pub referer: String,
+    #[serde(default)]
+    pub bar: Vec<String>,
+    #[serde(default)]
+    pub before: Vec<String>,
+    #[serde(default)]
+    pub action: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,0 +1,55 @@
+id = "com.kralisxc.site-resolver"
+name = "视频站解析"
+description = "认出视频页，从站点接口解析出真正能下的音视频地址，交给 ADL 下载。"
+version = "1.0.0"
+api_version = 1
+entry = "main.js"
+kind = "quickjs"
+
+# net 是它唯一的硬需求：解析就是调站点接口。
+#
+# 注意这**不等于**拿到网络权限：safe 模式下即便声明了也一律拒绝（用户 m02900
+# 定的"声明 ≠ 授权"）。真正要用的时候界面会弹一次确认框，允许之后本进程内
+# 不再问（用户 m32088 / m32176 第 4 条）。
+[permissions]
+net = true
+
+[limits]
+timeout_ms = 5000
+# 解析要挨个试 CDN 节点，实测常要几秒到二十秒。拿下载管线的 5 秒去卡它只会
+# 误报「插件没有应答」。
+action_timeout_ms = 120000
+memory_mb = 32
+
+# 动作入口必须声明，否则 active_hooks 里没有它，插件页会显示"没挂任何 hook"。
+[[hooks]]
+point = "onAction"
+priority = 70
+
+# 认识的站点。
+#
+# 这里只描述"怎么认页、按钮插哪儿"，怎么调接口、怎么挑画质全在 main.js 里。
+# 站点改版就发一个新版本插件 —— 本体和浏览器扩展都不用动（用户 m46604）。
+[[ui.sites]]
+id = "mse"
+name = "视频页"
+host = "bilibili.com"
+# 视频号在路径里的位置（JS 正则源码，扩展端 new RegExp）。
+video_path = "/video/(BV[0-9A-Za-z]+)"
+# 取 Cookie 用的源，也是调接口要带的 Referer 来源。
+api = "https://api.bilibili.com"
+referer = "https://www.bilibili.com/"
+# 按钮插进播放器控制条右下那排（画质 / 倍速 / 画中画 / 全屏）。
+# 按顺序取第一个存在的容器。
+bar = [
+    ".bpx-player-control-bottom-right",
+    ".bpx-player-control-bottom",
+]
+# 插在"画中画 / 网页全屏 / 全屏"左边 —— 永远不挡全屏按钮
+# （用户 m36047：「不要放在右下挡住全屏就不行了，放在没有被占的其他位置可以」）。
+before = [
+    ".bpx-player-ctrl-pip",
+    ".bpx-player-ctrl-web",
+    ".bpx-player-ctrl-full",
+]
+action = "resolve-media"

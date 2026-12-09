@@ -863,6 +863,7 @@ fn spawn_auto_actions(
                         why: format!("{head}。"),
                         action: action.to_string(),
                         task_id: id,
+                        resolve: None,
                     });
                 }
             }

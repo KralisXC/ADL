@@ -49,6 +49,12 @@
   // 按钮此刻是不是挂在站点播放器控制条里（而不是浮在视频上）。
   let inBar = false;
   let barTimer = 0;
+  // 桌面端下发的站点表（来自插件声明的 `[[ui.sites]]`）。
+  //
+  // 用户 m46604 把站点知识整体挪进了插件：认哪个站点、视频号在路径哪里、
+  // 按钮插进哪个容器、插在哪个按钮前面，全由插件给。这个文件里因此不再
+  // 出现任何具体站点的名字和 class —— 站点改版只需更新插件。
+  let sites = [];
 
   // ── 问 background：接管开着吗 ──
   function refreshEnabled() {
@@ -57,10 +63,67 @@
         if (chrome.runtime.lastError) return;
         enabled = Boolean(res && res.enabled);
         if (!enabled) teardown();
+        else refreshSites(false);
       });
     } catch (_) {
       /* 扩展被重载时 context 会失效，静默即可 */
     }
+  }
+
+  /**
+   * 拿站点表。
+   *
+   * 内容脚本没有 `host_permissions`，去不了桌面端的本地端口，所以只能请
+   * background 转一手（它有）。拿不到就把本地那份留着 —— ADL 没开的时候
+   * 页面上的按钮该照常出现，点了才提示去开软件。
+   */
+  function refreshSites(force) {
+    try {
+      chrome.runtime.sendMessage({ type: "adl-sites", force: Boolean(force) }, (res) => {
+        if (chrome.runtime.lastError) return;
+        if (res && res.ok && Array.isArray(res.sites)) {
+          sites = res.sites;
+          // 站点表变了（刚装了插件 / 换了插件），把已经插进去的按钮重新挂一次。
+          if (inBar) {
+            detachBar();
+            if (pageHit()) setTimeout(attachBar, 30);
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  /**
+   * 当前页面命中了哪个站点、视频号是多少。
+   *
+   * 匹配规则全来自插件：`host` 是主机名后缀，`videoPath` 是一段 JS 正则在
+   * 路径上抠号。插件把正则写错了就 `try/catch` 当成没认出 —— 不能让它把
+   * 整个内容脚本带崩，那样连图片悬浮按钮都没了。
+   */
+  function pageHit() {
+    const host = location.hostname.toLowerCase();
+    for (const s of sites) {
+      const want = String(s.host || "").toLowerCase();
+      if (!want) continue;
+      if (host !== want && !host.endsWith("." + want)) continue;
+      let vid = null;
+      const src = String(s.videoPath || "");
+      if (src) {
+        try {
+          const m = location.pathname.match(new RegExp(src));
+          if (m) vid = m[1] || m[0];
+        } catch (_) {
+          vid = null;
+        }
+      }
+      if (vid) return { site: s, vid };
+    }
+    return null;
+  }
+
+  /** 只是个"这是不是某个站点的视频页"的布尔版，给各处判断用。 */
+  function onSiteVideoPage() {
+    return Boolean(pageHit());
   }
 
   // ── Shadow DOM 里那颗按钮 ──
@@ -142,13 +205,26 @@
       e.preventDefault();
       e.stopPropagation();
       if (state === "busy") return;
-      // 这类站点走另一条路：不把 blob: 交给 ADL，而是请 background 去问官方接口
-      // 要那个可以下的地址（background 有 host_permissions，能绕开 CORS；
-      // 内容脚本直接 fetch api.bilibili.com 会被拦）。
-      const bv = pageVideoId();
-      if (bv) {
+      // 站点视频页走另一条路：不把 `blob:` 交给 ADL，而是把"哪个站点、哪个
+      // 视频号"报上去，由桌面端找声明了该站点的**插件**解析真地址
+      // （用户 m46604：解析归插件，好的话就用、不好的话就不用）。
+      // 内容脚本自己 fetch 站点接口会被 CORS 拦，background 虽然有权限，
+      // 但它现在也不解析了 —— 解析在插件里、在 ADL 进程里跑。
+      const hit = pageHit();
+      if (hit) {
         setState("busy");
-        send({ type: "adl-media", vid: bv, referer: location.href }, settle);
+        send(
+          {
+            type: "adl-media",
+            vid: hit.vid,
+            site: hit.site.id,
+            host: location.hostname,
+            key: `page:${hit.site.id}:${hit.vid}`,
+            ua: navigator.userAgent,
+            referer: location.href,
+          },
+          settle
+        );
         return;
       }
       const url = mediaUrl(target);
@@ -164,20 +240,8 @@
   //
   // 用户 m35334：「视频下载可以开始了」。这类站点把音视频切成 dash 分片喂给
   // MSE，`mediaUrl()` 对 blob: 一律返回 null，所以默认逻辑在它上面根本不显示
-  // 按钮。这里单独认一次这类视频页：只要地址里能抠出 BV 号，就让按钮照常出现，
-  // 点下去交给 background 去问官方接口。
-  //
-  // 注意判据只看 `location`，不看 DOM —— 站点改版很勤，播放器容器的
-  // class/id 一直在变，视频页 URL 的形状反而稳。
-  function pageVideoId() {
-    try {
-      if (!/(^|\.)bilibili\.com$/i.test(location.hostname)) return null;
-      const m = location.pathname.match(/\/video\/(BV[0-9A-Za-z]+)/);
-      return m ? m[1] : null;
-    } catch (_) {
-      return null;
-    }
-  }
+  // 按钮。判据（认哪个主机、视频号在路径哪里）现在由插件给（见 `pageHit`），
+  // 这里不再写死任何站点 —— 站点改版只需更新插件。
 
   // ── 按钮状态机：点了立刻有反馈，不再"闪一下不知道点没点中" ──
 
@@ -273,41 +337,53 @@
 
   // ── 形态一：插进站点播放器控制条 ──
   //
-  // 结构（实测 2026-12，它的 bpx 播放器）：
-  //   .bpx-player-control-bottom        （flex，3 个子块）
-  //     .bpx-player-control-bottom-left  上一集 / 播放 / 时间
-  //     .bpx-player-control-bottom-center（空的，375px）
-  //     .bpx-player-control-bottom-right  （flex）画质 / 选集 / 倍速 / 字幕 /
-  //                                        音量 / 画中画 / 网页全屏 / 全屏
-  // 插在 `.bpx-player-ctrl-pip` **前面**：永远待在"画中画 / 网页全屏 / 全屏"
-  // 左边，用户说的"不要放在右下挡住全屏"就满足了，而且它和原生按钮同高同排。
+  // 用户 m36047：「adl下载视频的按钮放在视频中间的这两个按钮那边（多加一个
+  // 图标）…把不要放在右下挡住全屏就不行了，放在没有被占的其他位置可以」。
   //
-  // 🔴 全屏 / 换分 P / 换画质时它会整块重建控制条，插进去的节点会被丢掉。
-  // 所以不能缓存节点就完事：每次鼠标划过播放器都补一次（`attachBar` 很便宜，
-  // 已经在里面就直接返回），另外监听 `fullscreenchange` 与 DOM 变动兜底。
+  // 于是按钮插进站点自己的控制条，位置和尺寸都照抄邻居，看起来就是这排里的
+  // 一个。**插哪里由插件说**（`bar` 是候选容器、`before` 是候选插入点，
+  // 按顺序取第一个存在的）：
+  //
+  //   · 容器通常写播放器右下那块（画质 / 倍速 / 画中画 / 全屏 所在）
+  //   · 插入点写"画中画 / 网页全屏 / 全屏"这些按钮，于是我们永远待在它们
+  //     左边 —— 不挡全屏，也不在鼠标移动时闪
+  //
+  // 🔴 全屏 / 换分 P / 换画质时站点会**整块重建**控制条，插进去的节点会被
+  // 丢掉。所以不能缓存节点就完事：每次鼠标划过播放器都补一次
+  // （`attachBar` 很便宜，已经在里面就直接返回），另外监听
+  // `fullscreenchange` 与站内路由变化兜底。
   function barRoot() {
-    if (!pageVideoId()) return null;
-    return (
-      document.querySelector(".bpx-player-control-bottom-right") ||
-      document.querySelector(".bpx-player-control-bottom") ||
-      null
-    );
+    const hit = pageHit();
+    if (!hit) return null;
+    for (const sel of hit.site.bar || []) {
+      try {
+        const el = document.querySelector(sel);
+        if (el) return el;
+      } catch (_) {}
+    }
+    return null;
   }
 
   function attachBar() {
+    const hit = pageHit();
     const bar = barRoot();
-    if (!bar) return false;
+    if (!bar || !hit) return false;
     ensureButton();
     if (host.parentNode === bar) {
       inBar = true;
       paintBar();
       return true;
     }
-    const before =
-      bar.querySelector(".bpx-player-ctrl-pip") ||
-      bar.querySelector(".bpx-player-ctrl-web") ||
-      bar.querySelector(".bpx-player-ctrl-full") ||
-      null;
+    let before = null;
+    for (const sel of hit.site.before || []) {
+      try {
+        const el = bar.querySelector(sel) || document.querySelector(sel);
+        if (el) {
+          before = el;
+          break;
+        }
+      } catch (_) {}
+    }
     // 控制条右侧那一排是 36×22 的透明页签：图标用 `currentColor` 上色，
     // 颜色是 `rgba(255,255,255,.8)`。我们照抄这套度量，看起来才像这排里的
     // 一个（之前是 56×35 的绿色胶囊，比邻居高一截、还是实心底，用户 m36901
@@ -468,7 +544,7 @@
     }
     // 视频页：按钮常驻在控制条里，鼠标划过播放器时补插一次即可
     // （全屏 / 换分 P 会把控制条整块重建，节点会丢）。
-    if (el.tagName === "VIDEO" && pageVideoId()) {
+    if (el.tagName === "VIDEO" && onSiteVideoPage()) {
       target = el;
       ensureButton();
       if (attachBar()) return;
@@ -483,7 +559,7 @@
     if (el === target && inBar) return;
     // 这个站点的 <video> 是 MSE 播放器（blob:），`mediaUrl` 必然返回 null，
     // 但这条视频页确实能下 —— 对"视频页里的 video"放宽一档。
-    const isPageVideo = el.tagName === "VIDEO" && Boolean(pageVideoId());
+    const isPageVideo = el.tagName === "VIDEO" && Boolean(onSiteVideoPage());
     if (!bigEnough(el) || (!isPageVideo && !mediaUrl(el))) {
       if (target && !inBar) hide();
       return;
@@ -522,17 +598,18 @@
     hide();
   }, true);
 
-  // 进 / 出全屏时它会重建控制条，补一次。
+  // 进 / 出全屏时站点会重建控制条，补一次。
   document.addEventListener("fullscreenchange", () => {
     if (!enabled) return;
-    if (pageVideoId()) setTimeout(() => attachBar(), 60);
+    if (onSiteVideoPage()) setTimeout(() => attachBar(), 60);
     else detachBar();
   });
-  // 站内路由（它是单页应用）从一个视频点到另一个视频不会重新加载页面。
+  // 站内路由（视频站基本都是单页应用）：从一个视频点到另一个不会重新加载
+  // 页面，控制条会被整块换掉，得跟着重挂。
   window.addEventListener("popstate", () => {
     if (!enabled) return;
     detachBar();
-    if (pageVideoId()) setTimeout(() => attachBar(), 300);
+    if (onSiteVideoPage()) setTimeout(() => attachBar(), 300);
   });
 
   // background 切开关时通知一声，不用每次鼠标移动都去问。
