@@ -518,6 +518,27 @@ struct App {
     /// 二来这个动作只该做一次（做完置 false），否则用户点托盘"显示主界面"
     /// 之后下一帧又会被自己藏回去。
     boot_hidden: bool,
+
+    /// 主窗口此刻是否被藏起来了（缩托盘 / 静默启动 / 关到托盘）。
+    ///
+    /// **主窗隐藏时不能开子窗口**：eframe 0.37 在主窗不可见时走
+    /// `update_logic_only`，本轮没有 event loop 上下文；
+    /// `show_viewport_immediate` 于是走到 `render_immediate_viewport`
+    /// 里因 `viewport.window == None` 提前 return，**用户回调一次都不跑**，
+    /// `egui::Context` 随即在 `context.rs:4714` 断言
+    /// 「the user callback was never called」panic 掉。release 是
+    /// `panic = "abort"`，现象就是"点下载，程序没了"（用户 m45223）。
+    main_hidden: bool,
+
+    /// **本次进程实际用的**渲染后端（`"glow"` / `"wgpu"`）。
+    ///
+    /// 不能每处都拿 `cfg.renderer_choice()` 当"现在跑的是哪个"：崩溃恢复
+    /// 那一次 `main` 会改用 wgpu 但**故意不写配置**（弹窗里按叉 / Esc 的
+    /// 语义就是"这次先这么用着，别改我的设置"）。于是配置里还是 glow、
+    /// 实际跑的却是 wgpu，凡是拿配置比的地方都会恒判"改过" ——
+    /// 用户 m45223 报的「浏览器接管页一直挂着一个未保存的东西」就是这个：
+    /// 设置页和接管页共用同一条草稿 bar，上面永远写着「已更改 1 项」。
+    renderer_now: &'static str,
 }
 
 /// 首次点关闭时问用户"退出还是最小化"。
@@ -846,6 +867,10 @@ impl App {
         tray: Option<TrayIcon>,
         tray_status: String,
         recovered: bool,
+        // 本次进程**实际**用的渲染后端（"glow" / "wgpu"）。和
+        // `cfg.renderer_choice()` 不一定一致：崩溃恢复那次临时上 wgpu 但
+        // 不写配置。见字段注释。
+        renderer_now: &'static str,
     ) -> Self {
         install_cjk_font(&cc.egui_ctx);
         // 主题令牌与全局 Visuals 全部由 adl-ui 提供：这里不再手工赋值颜色，
@@ -954,7 +979,11 @@ impl App {
             s_ui_zoom: cfg.ui_zoom,
             // 草稿按"实际会用什么"初始化，而不是按配置里那个字符串：
             // 配置是 "" 时实际用 glow，草稿就该显示"正常模式"被选中。
-            s_renderer_safe: cfg.renderer_choice() == "wgpu",
+            // 草稿的初始值取**本次实际在跑的后端**，不取配置：崩溃恢复那次
+            // 实际上了 wgpu 而配置仍是 glow，拿配置比就会在用户什么都没动的
+            // 情况下一直显示「已更改 1 项」（m45223）。界面上显示"安全启动"
+            // 也是实话 —— 这一刻确实跑在 wgpu 上。
+            s_renderer_safe: renderer_now == "wgpu",
             restart_pending: false,
             restart_on_exit: false,
             safe_boot_ask: recovered,
@@ -986,6 +1015,12 @@ impl App {
             // 里点下载，这时候弹一个主窗口盖上来是纯打扰。
             boot_hidden: (platform::launched_by_auto_start() && !cfg.show_on_auto_start)
                 || platform::launched_by_browser(),
+            // 启动那一刻还不知道托盘能不能用，先按"要静默"算：
+            // 真藏成功会在 `fn logic` 的 boot_hidden 分支里置 true，
+            // 托盘不可用那条路径会置回 false。
+            main_hidden: false,
+            // 实际用的后端由 `main` 算好后传进来（崩溃恢复那次和配置不一样）。
+            renderer_now,
             maximized: false,
             closing: false,
             fade: Fade::default(),
@@ -1183,7 +1218,7 @@ impl App {
         // 渲染后端改了要重启才生效 —— 先记住"改没改"，保存流程末尾据此决定
         // 是弹一句提示还是直接重启（用户 m42209：「改了保存后直接重启这个
         // 软件就行了」）。
-        let renderer_changed = self.s_renderer_safe != (self.gui.cfg.lock().unwrap().renderer_choice() == "wgpu");
+        let renderer_changed = self.s_renderer_safe != (self.renderer_now == "wgpu");
         match set_settings(&self.gui, &args) {
             Ok(_) => {
                 // 自启动真正的动作在注册表里，配置项只是个记录。写失败
@@ -1253,7 +1288,8 @@ impl App {
         };
         self.s_delete_files = cfg.delete_files_choice;
         self.s_ui_zoom = cfg.ui_zoom;
-        self.s_renderer_safe = cfg.renderer_choice() == "wgpu";
+        // 「取消」退回**现在真的在跑的**后端（不是配置里的值），与脏计数同口径。
+        self.s_renderer_safe = self.renderer_now == "wgpu";
         self.limit_unit = if cfg.limit_unit.trim().is_empty() {
             "auto".to_string()
         } else {
@@ -1367,9 +1403,9 @@ impl App {
         if (self.s_ui_zoom.max(0.0) - cfg.ui_zoom.max(0.0)).abs() > 0.001 {
             n += 1;
         }
-        // 渲染后端跟"实际会用哪个"比：配置里是 "" 而草稿是正常模式时，
-        // 两者都是 glow，不该显示"已更改"。
-        if self.s_renderer_safe != (cfg.renderer_choice() == "wgpu") {
+        // 渲染后端跟"**本次实际在跑的**那个"比，不跟配置比：崩溃恢复那次
+        // 实际上了 wgpu 但配置没动，拿配置比就永远显示"已更改"（m45223）。
+        if self.s_renderer_safe != (self.renderer_now == "wgpu") {
             n += 1;
         }
         n
@@ -1926,6 +1962,7 @@ impl eframe::App for App {
             self.boot_hidden = false;
             if self._tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.main_hidden = true;
                 logfile::log("[boot] 已缩到托盘");
             } else {
                 logfile::log("[boot] 托盘不可用，取消静默启动、正常显示主窗口");
@@ -1938,6 +1975,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.main_hidden = false;
         }
         if self.suspend.swap(false, Ordering::SeqCst) {
             pause_all(&self.gui);
@@ -1958,6 +1996,7 @@ impl eframe::App for App {
                 ..
             } = ev
             {
+                self.main_hidden = false;
                 // 最小化时 `Visible(true)` 单独发是没用的：Windows 的
                 // SW_SHOW 不还原最小化窗口，必须再发 `Minimized(false)`
                 // 让 winit 走 `restore()`。
@@ -1979,6 +2018,7 @@ impl eframe::App for App {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             match ev.id.0.as_str() {
                 "show" => {
+                    self.main_hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2067,6 +2107,7 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     "tray" => {
+                        self.main_hidden = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
                     _ => {
@@ -4593,6 +4634,35 @@ impl App {
         if self.add_wins.is_empty() {
             return;
         }
+
+        // 🔴 主窗不可见时不能开子窗（用户 m45223：「在托盘的话会崩溃」）。
+        //
+        // 不可见（藏到托盘 / 最小化）时 eframe 走的是
+        // `run_ui_and_paint(.., PassMode::Full)` 那条补救路径
+        // （`run.rs:246-251`，在 `about_to_wait` 里），**没有 event loop
+        // 上下文**。`show_viewport_immediate` 于是进到
+        // `render_immediate_viewport` 里、`viewport.window` 还是 `None`
+        // 就提前 return，我们那个 `draw` 回调一次都不执行，接着
+        // `egui::Context` 在 `context.rs:4714` 断言
+        // 「the user callback was never called」→ panic →
+        // release 的 `panic = "abort"` 让整个进程消失。
+        //
+        // 处理办法：先把主窗叫回来，**这一帧不建子窗**，下一帧再照常画。
+        // 用户看到的只是"程序自己冒出来、紧接着弹出下载窗"，比崩掉好得多。
+        if self.main_hidden || platform::main_window_minimized() {
+            self.main_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // 和托盘那条路一样：winit 的 `set_minimized` 有时认为状态没变化
+            // 就不发 `ShowWindow`，得直接对 HWND 补一刀。
+            platform::schedule_force_show();
+            logfile::log("[add] 主窗口不可见，先还原再开新建下载窗");
+            // 别用 `request_repaint()`：主窗最小化时它会变成满速空转。
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
+
         let gui = self.gui.clone();
         let mut started: Vec<u64> = Vec::new();
         let mut closed: Vec<u64> = Vec::new();
@@ -4805,6 +4875,7 @@ impl App {
             // 就是这个；勾了"记住"的路径更糟 —— 只写了配置，连 Close 都没发。
             if action == "tray" {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.main_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 self.closing = true;
@@ -8623,6 +8694,52 @@ fn build_tray_inner(use_guid: bool) -> Option<TrayIcon> {
     }
 }
 
+/// 把 panic 信息写进 `data/panic.log`。
+///
+/// 为什么值得单独一个文件：`[profile.release]` 是 `panic = "abort"` +
+/// `strip = true`，崩了之后 Windows 只留一条 `0xc0000409`（以及一个
+/// 毫无意义的模块内偏移），源码位置、消息、甚至"是不是 Rust panic"
+/// 都无从得知。有了这个钩子，下一次崩溃能直接读到文件和行号。
+///
+/// 追加而不是截断：连着崩几次时，前面那次往往才是真因（后面可能是
+/// 恢复流程里的次生问题）。
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let where_ = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "未知位置".to_string());
+        // `payload` 是 `&(dyn Any + Send)`，绝大多数 panic 都是 &str 或 String。
+        let what = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "（消息不是字符串）".to_string()
+        };
+        // 线程名能区分"主线程（画界面）"和"后台任务/插件线程"。
+        let thread = std::thread::current();
+        let tname = thread.name().unwrap_or("未命名").to_string();
+        let text = format!(
+            "=== panic {} ===\n线程: {tname}\n位置: {where_}\n消息: {what}\n",
+            adl_app::history::now_unix()
+        );
+        let path = adl_app::config::app_data_dir().join("panic.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(text.as_bytes());
+            let _ = f.flush();
+        }
+        // 顺手也往 startup.log 记一行：用户只会想到发这个文件。
+        logfile::log(&format!("[panic] {where_} — {what}"));
+        // 默认钩子还会打一遍到 stderr（release 下没人看），保留它不影响。
+    }));
+}
+
 fn main() -> eframe::Result {
     // 原生消息宿主模式要先判、先分流：它和主程序共用一个 exe，但绝不能
     // 走主程序那套（建窗口 / 建托盘 / 抢单实例锁 / 截断 startup.log）。
@@ -8648,6 +8765,14 @@ fn main() -> eframe::Result {
     // data/startup.log，用户报"没有托盘图标"时能直接看是哪一步挂的。
     logfile::init();
     logfile::log("main 开始");
+
+    // panic 落盘：release 带 `panic = "abort"`、又开了 `strip`，进程一崩
+    // 什么痕迹都不留 —— 用户报"崩溃"时我们连是哪一行都不知道（`0xc0000409`
+    // 只说明是 abort，不含任何代码信息）。
+    //
+    // 钩子必须在 `panic = "abort"` 下也能写：abort 之前会先跑钩子，所以
+    // 这一行信息是唯一的现场。单独开一个文件、追加，不截断 startup.log。
+    install_panic_hook();
     // 完整性级别：`Shell_NotifyIconW` 只在 Medium 及以上才肯登记图标，
     // Low 完整性（沙箱、受限令牌）下恒定失败且错误码是 5。先记下来，
     // 免得以后又把"环境限制"当成"代码 bug"查半天。
@@ -8868,7 +8993,11 @@ fn main() -> eframe::Result {
     //   （用户 m35151，事件日志 11/27 与 12/02 各一次）。
     // - `ADL_RENDERER` 环境变量仍然优先，排查问题不必改配置。
     let choice = cfg.renderer_choice();
-    let renderer = if choice == "wgpu" {
+    // 🔴 这里以前只看 `choice`，`recovered` 算出来就没人用 —— 于是崩溃之后
+    // 弹出「这次已经用安全启动起来」，实际跑的还是 glow，一崩再崩（用户
+    // m45223）。恢复模式必须真的换后端。
+    let want_wgpu = recovered || choice == "wgpu";
+    let renderer = if want_wgpu {
         // 实测：本机 wgpu 自动选后端会优先拿到 Vulkan，而 Intel Vulkan 驱动在
         // 远程/无独显会话下 swapchain 会在数秒内静默崩溃；DX12 稳定。所以
         // 未显式指定 WGPU_BACKEND 时，Windows 上默认走 dx12。
@@ -8922,6 +9051,7 @@ fn main() -> eframe::Result {
                 tray,
                 tray_status,
                 recovered,
+                if want_wgpu { "wgpu" } else { "glow" },
             )))
         }),
     )

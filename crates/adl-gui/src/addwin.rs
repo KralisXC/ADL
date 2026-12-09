@@ -208,6 +208,12 @@ impl AddWin {
 
 /// 从 URL 猜显示名（和主窗口 `display_name_of_url` 同一逻辑，那边是私有的）。
 pub fn display_name_of_url(url: &str) -> String {
+    // 先交给核心那套「路径末段有扩展名才算数，否则看查询参数」的猜测
+    // （用户 m45223：`/ueditorupload/read?fileOriName=xxx.pdf` 这种链路
+    // 以前会显示成 `read`，浏览器却能显示真名）。
+    if let Some(n) = adl_core::path::guess_name_from_url_str(url) {
+        return n;
+    }
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
     let tail = no_query.trim_end_matches('/');
     let last = tail.rsplit('/').find(|s| !s.is_empty());

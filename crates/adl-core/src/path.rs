@@ -88,6 +88,97 @@ pub fn name_from_url_path(u: &url::Url) -> Option<String> {
     }
 }
 
+/// 查询参数里带的文件名（用户 m45223）。
+///
+/// 很多"下载站/网盘/教务系统"的链接长这样：
+///
+/// ```text
+/// /ueditorupload/read?objectId=0f52c8…&fileOriName=%E5%AE%9E%E9%AA%8C….pdf
+/// ```
+///
+/// 路径末段是 `read`（没有扩展名），响应里也**没有** `Content-Disposition`，
+/// 于是三级取名（`out_name` → `Content-Disposition` → 路径末段）挑中的是
+/// `read`。浏览器那边能显示名字，是因为它同样看查询参数。
+///
+/// 只认几个明确是"文件名"的键，且**必须带扩展名**：`?download=1`、`?id=8f3a…`
+/// 这类参数到处都有，拿来当文件名只会更糟。顺序按"越专有越靠前"排。
+pub fn name_from_url_query(u: &url::Url) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "fileoriname",
+        "filename",
+        "realname",
+        "downloadname",
+        "download_name",
+        "fname",
+        // 网盘/学习通这类直链：`/download/<id>?at_=…&fn=真实名字.pdf`（用户 m46171
+        // 给的就是这条）。`fn` 单看很短，但下面「必须带扩展名」那道闸拦得住。
+        "fn",
+        "file",
+        "name",
+        "download",
+    ];
+
+    // `query_pairs` 自己会做百分号解码（`+` 也还原成空格），比手撸一遍稳。
+    let pairs: Vec<(String, String)> = u
+        .query_pairs()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect();
+
+    for key in KEYS {
+        let Some((_, raw)) = pairs.iter().find(|(k, _)| k == key) else {
+            continue;
+        };
+        let n = sanitize_name(raw);
+        if n.is_empty() {
+            continue;
+        }
+        // 没有扩展名的一律不认：`?name=report` 到底是文件名还是栏目名无从判断，
+        // 而"带扩展名"本身就是"这是一个文件"的强信号。
+        let ext = Path::new(&n)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext.is_empty() || ext.len() > 5 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        // 别拿一个跟路径末段一模一样的名字（`?file=a.zip` 且 path 也是 a.zip
+        // 时没意义），那种情况交给上一级处理更自然。
+        if name_from_url_path(u).as_deref() == Some(n.as_str()) {
+            continue;
+        }
+        return Some(n);
+    }
+    None
+}
+
+/// 从 URL 猜一个像样的文件名：路径末段 **有扩展名** 就用它，否则看查询参数。
+///
+/// 光看路径会栽在 `/read?fileOriName=xxx.pdf` 这种链路上（末段是 `read`，
+/// 没有扩展名，落盘就是一个叫 `read` 的文件）；光看查询参数又会把
+/// `https://host/a.zip?name=b.zip` 这种改成 `b.zip`。两者的可靠排序是：
+/// 「带扩展名的路径末段」>「查询参数里的文件名」>「路径末段（哪怕没扩展名）」。
+pub fn guess_name_from_url(u: &url::Url) -> Option<String> {
+    let from_path = name_from_url_path(u);
+    let path_has_ext = from_path
+        .as_deref()
+        .map(|n| Path::new(n).extension().is_some())
+        .unwrap_or(false);
+    if path_has_ext {
+        return from_path;
+    }
+    name_from_url_query(u).or(from_path)
+}
+
+/// `guess_name_from_url` 的字符串版：解析失败就当猜不出来。
+///
+/// GUI 侧没有直接依赖 `url` crate（只有核心有），留这个薄封装省得为了
+/// 一行取名去别处加依赖。
+pub fn guess_name_from_url_str(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    guess_name_from_url(&u)
+}
+
 /// 从 `Content-Disposition` 里取文件名。
 ///
 /// 优先 RFC 5987 的 `filename*=UTF-8''xxx`，其次裸 `filename=`。
@@ -294,6 +385,39 @@ pub fn split_segments(total: u64, n: usize) -> Vec<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_from_url_query_prefers_real_filename() {
+        // 学习通那种：路径末段是 `read`（没扩展名），真名在 `fileOriName` 里。
+        let u = url::Url::parse(
+            "https://mooc1.chaoxing.com/mooc-ans/ueditorupload/read\
+             ?objectId=0f52c88bc882d07ca14aafb23526c0f5\
+             &fileOriName=%E5%AE%9E%E9%AA%8C%E4%BB%BB%E5%8A%A1%E6%8C%87%E5%AF%BC%E4%B9%A6-%E6%B8%A9%E5%BA%A6%E7%9B%91%E6%8E%A7%E6%8A%A5%E8%AD%A6.pdf",
+        )
+        .unwrap();
+        assert_eq!(
+            guess_name_from_url(&u).as_deref(),
+            Some("实验任务指导书-温度监控报警.pdf")
+        );
+        // 路径末段带扩展名时就别听查询参数的：`a.zip?name=b.zip` 该是 a.zip。
+        let v = url::Url::parse("https://host/dir/a.zip?name=b.zip").unwrap();
+        assert_eq!(guess_name_from_url(&v).as_deref(), Some("a.zip"));
+        // 网盘直链：路径末段是裸十六进制 id，真名在 `fn` 里（用户 m46171）。
+        let d = url::Url::parse(
+            "https://d0.cldisk.com/download/0f52c88bc882d07ca14aafb23526c0f5\
+             ?at_=1796814527308&ak_=2ac44d15b900425b52799b814cdabe5f\
+             &ad_=231a7b2f2df81a5939c2fcd2cacd1335\
+             &fn=%E5%AE%9E%E9%AA%8C%E4%BB%BB%E5%8A%A1%E6%8C%87%E5%AF%BC%E4%B9%A6-%E6%B8%A9%E5%BA%A6%E7%9B%91%E6%8E%A7%E6%8A%A5%E8%AD%A6.pdf",
+        )
+        .unwrap();
+        assert_eq!(
+            guess_name_from_url(&d).as_deref(),
+            Some("实验任务指导书-温度监控报警.pdf")
+        );
+        // 没有扩展名的查询参数不认（`?download=1`、`?id=…` 满地都是）。
+        let w = url::Url::parse("https://host/read?id=8f3a9c2e1b4d&download=1").unwrap();
+        assert_eq!(guess_name_from_url(&w).as_deref(), Some("read"));
+    }
 
     #[test]
     fn sanitize_strips_illegal() {

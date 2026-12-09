@@ -373,7 +373,7 @@ pub async fn download(
     let guess_name = opts
         .out_name
         .clone()
-        .or_else(|| url::Url::parse(&url).ok().and_then(|u| path::name_from_url_path(&u)));
+        .or_else(|| url::Url::parse(&url).ok().and_then(|u| path::guess_name_from_url(&u)));
     let guess_path = match &guess_name {
         Some(n) => Some(opts.dir.join(path::sanitize_name(n))),
         None => None,
@@ -440,7 +440,7 @@ pub async fn download(
                         .as_deref()
                         .and_then(path::filename_from_content_disposition)
                 })
-                .or_else(|| path::name_from_url_path(&url::Url::parse(&url).ok()?));
+                .or_else(|| path::guess_name_from_url(&url::Url::parse(&url).ok()?));
 
             let target = match name {
                 Some(n) => opts.dir.join(path::sanitize_name(&n)),
@@ -1189,7 +1189,7 @@ async fn download_unknown_length(
         .or_else(|| {
             url::Url::parse(url)
                 .ok()
-                .and_then(|u| path::name_from_url_path(&u))
+                .and_then(|u| path::guess_name_from_url(&u))
         })
         .unwrap_or_else(path::fallback_timestamp_name);
 
