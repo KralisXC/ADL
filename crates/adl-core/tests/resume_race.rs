@@ -132,6 +132,30 @@ fn opts(url: String, dir: &Path, concurrency: usize) -> DownloadOptions {
     }
 }
 
+/// 等控制文件里出现至少 `want` 字节的已完成量，返回实际值。
+///
+/// 🔴 不要用"睡死 N 毫秒然后中断"来判断进度：那个时间窗只在开发机上凑巧
+/// 够用，换到别的机器（尤其 CI 的 macOS runner）就可能一片都没完成，
+/// 后面 `resumed` 断言直接失败。
+async fn wait_for_progress(dir: &Path, want: u64, timeout: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = 0u64;
+    loop {
+        if let Ok(Some(cf)) = adl_core::ControlFile::load(&dir.join("race.bin")) {
+            if let Ok(t) = cf.resume_table(cf.total, cf.piece_length) {
+                last = t.completed();
+                if last >= want {
+                    return last;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("等了 {timeout:?}，完成量还只有 {last} 字节（想要 {want}）");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// 把差异归到 1 MiB 片上：返回 (片号, 片内偏移, 源字节, 实际字节) 列表。
 fn piece_diffs(got: &[u8], want: &[u8], piece: usize) -> Vec<(usize, usize, u8, u8)> {
     let mut out = Vec::new();
@@ -159,7 +183,8 @@ async fn abort_then_immediate_resume_keeps_bytes_intact() {
         let dir = dir.clone();
         async move { download(opts(url, &dir, 4), Arc::new(NoopHooks), None).await }
     });
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // 等到真有整片落盘再中断，别用固定睡眠（理由见 `wait_for_progress`）。
+    wait_for_progress(&dir, 2 * MIB, Duration::from_secs(60)).await;
     handle.abort();
     let _ = handle.await;
 

@@ -145,9 +145,32 @@ fn opts(url: String, dir: &Path, concurrency: usize) -> DownloadOptions {
     }
 }
 
+/// 等控制文件里的完成量涨到 `want` 以上，返回实际值。
+///
+/// 🔴 别用"睡死 N 毫秒"代替进度判断。这个测试原本睡 2400 ms 指望下到
+/// ~50 MiB，在开发机上刚好、在 CI 的 macOS runner 上就可能差一截 ——
+/// 位图恢复后 `resumed` 之类的前置断言会莫名其妙地红。
+async fn wait_for_progress(dir: &Path, want: u64, timeout: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = 0u64;
+    loop {
+        if let Ok(Some(cf)) = adl_core::ControlFile::load(&dir.join("gui.bin")) {
+            if let Ok(t) = cf.resume_table(cf.total, cf.piece_length) {
+                last = t.completed();
+                if last >= want {
+                    return last;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("等了 {timeout:?}，完成量还只有 {last} 字节（想要 {want}）");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// 返回"坏片"列表（片号, 片内首差异偏移, 差异字节数）。
-fn bad_pieces(got: &[u8], want: &[u8]) -> Vec<(usize, usize, usize)> {
-    let mut out = Vec::new();
+fn bad_pieces(got: &[u8], want: &[u8]) -> Vec<(usize, usize, usize)> {    let mut out = Vec::new();
     for p in 0..want.len().div_ceil(MIB as usize) {
         let s = p * MIB as usize;
         let e = (s + MIB as usize).min(want.len());
@@ -184,8 +207,10 @@ async fn run_case(tag: &str, payload: Vec<u8>) {
         let dir = dir.clone();
         async move { download(opts(url, &dir, 4), Arc::new(NoopHooks), None).await }
     });
-    // 让它跑到 ~50 MiB（64 MiB 约 3 秒，50 MiB 约 2.4 秒）。
-    tokio::time::sleep(Duration::from_millis(2400)).await;
+    // 让它跑到 ~40 MiB 再打断（64 MiB 全程约 3 秒）。用轮询而不是睡死，
+    // 慢机器多等一会儿、快机器立刻走（理由见 `wait_for_progress`）。
+    // 🔴 目标别贴到总量：真下完了引擎会删掉控制文件，轮询就再也看不到进度。
+    wait_for_progress(&dir, 40 * MIB, Duration::from_secs(120)).await;
     handle.abort();
     let _ = handle.await;
 

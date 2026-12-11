@@ -150,6 +150,36 @@ fn opts(url: String, dir: &Path, concurrency: usize) -> DownloadOptions {
     }
 }
 
+/// 等控制文件里出现至少 `want` 字节的已完成量，返回实际值。
+///
+/// 🔴 别再用"睡死 500 ms 然后中断"来判断进度。这个时间窗在 Windows 的
+/// loopback 上刚好够跑完一片（1 MiB ÷ 3.2 MB/s ≈ 320 ms），换到 macOS 的
+/// CI runner 上就差那么一点点：一片都没完成就中断，控制文件里
+/// `done = 0`，于是 `assert!(done_bytes > 0)` 和 `assert!(r.resumed)` 双双
+/// 失败 —— v0.3.6 的两轮 macOS 构建就是这么红的（第一轮卡在单测，第二轮
+/// 卡在这两条集成测试）。
+///
+/// 改成"轮询到真有进度为止"，测试就和机器快慢无关了：慢机器多等一会儿，
+/// 快机器立刻通过，测的还是同一件事（暂停时位图是否诚实）。
+async fn wait_for_progress(dir: &Path, want: u64, timeout: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = 0u64;
+    loop {
+        if let Ok(Some(cf)) = adl_core::ControlFile::load(&dir.join("pattern.bin")) {
+            if let Ok(t) = cf.resume_table(cf.total, cf.piece_length) {
+                last = t.completed();
+                if last >= want {
+                    return last;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("等了 {timeout:?}，控制文件里的完成量还只有 {last} 字节（想要 {want}）");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// 真实路径：中途 abort（等价「暂停」）→ 改并发数 → 继续 → 逐字节比对。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abort_then_resume_with_other_concurrency_keeps_bytes_intact() {
@@ -161,13 +191,14 @@ async fn abort_then_resume_with_other_concurrency_keeps_bytes_intact() {
     let dir = tmpdir("resume-abort");
     let url = server.url("pattern.bin");
 
-    // ── 第一次：8 条连接，跑 500 ms 后硬中断（= pause_task 的 h.abort()）──
+    // ── 第一次：8 条连接，等到真有整片落盘后硬中断（= pause_task 的 h.abort()）──
     let handle = tokio::spawn({
         let url = url.clone();
         let dir = dir.clone();
         async move { download(opts(url, &dir, 8), Arc::new(NoopHooks), None).await }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // 至少两片：一片就够 `done > 0`，但两片能顺带验证"多个完成段"的续传。
+    wait_for_progress(&dir, 2 * MIB, Duration::from_secs(60)).await;
     handle.abort();
     // abort 之后 worker 是 detached 的：它们会在下一个 chunk 边界看到
     // stop 通道被 drop 而退出。给它们一点时间，避免与本测试的第二阶段
@@ -232,7 +263,8 @@ async fn cancel_then_resume_with_other_concurrency_keeps_bytes_intact() {
             download(o, Arc::new(NoopHooks), None).await
         }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // 等到真有整片落盘再喊停 —— 别用固定睡眠，理由见 `wait_for_progress`。
+    wait_for_progress(&dir, 2 * MIB, Duration::from_secs(60)).await;
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let paused = handle.await.expect("下载任务不该 panic");
@@ -287,10 +319,10 @@ async fn abort_leaves_control_file_honest() {
         let dir = dir.clone();
         async move { download(opts(url, &dir, 8), Arc::new(NoopHooks), None).await }
     });
-    // 600 ms：8 条连接各拿到 ~1.8 MB，至少整片完成一片。引擎只在
-    // 「有新片完成」或「距上次存盘 2 秒」时才写控制文件，太早中断会
-    // 连控制文件都还没有，这个测试就什么也没测到。
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // 等到真有整片落盘再中断：引擎只在「有新片完成」或「距上次存盘 2 秒」
+    // 时才写控制文件，太早中断会连控制文件都还没有，这个测试就什么也没测到。
+    // （以前这里是睡死 600 ms，在慢机器上正好卡在这个边界上。）
+    wait_for_progress(&dir, MIB, Duration::from_secs(60)).await;
     handle.abort();
     let _ = handle.await;
     tokio::time::sleep(Duration::from_millis(300)).await;
