@@ -74,6 +74,43 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 🔴 必须显式装 `aarch64-apple-darwin`：`build-macos.sh` 是
+      # `cargo build --target aarch64-apple-darwin`，而 rustup 默认只装
+      # **宿主**那个 target。少了这一行，脚本会在链接阶段报
+      # `can't find crate for core`。
+      # 两个都装：脚本按 `uname -m` 选，万一哪天 runner 换成 Intel 也用得上。
+      - name: 装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 缓存 cargo
+        uses: Swatinem/rust-cache@v2
+
+      # 苹果的 runner 现在是 arm64（M 系列），所以打出来就是 M 芯片能直接
+      # 跑的 arm64 版。想同时给 Intel Mac 出包，在脚本里改成 universal 构建
+      # （`--target aarch64-apple-darwin` + `x86_64-apple-darwin` 再 lipo），
+      # 那是另一件事，先不铺。
+      - name: 打包 .app
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh
+          ls -la dist/
+
+      - name: 冒烟测试
+        run: cargo test --release -p adl-core -p adl-plugin -p adl-app
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.zip
+
   release:
     needs: build
     runs-on: ubuntu-latest
@@ -96,4 +133,27 @@ jobs:
         with:
           files: dist/*.exe
           generate_release_notes: true
+          draft: true
+
+  # macOS 的包单独发一次：它不在 Windows 那个 release job 里，因为那边
+  # 用的是 ubuntu-latest、只拉 Windows 的 artifact。两个 job 都往同一个
+  # release 上追加资产，`action-gh-release` 对同名 release 是"补文件"而不是
+  # 覆盖，所以顺序无所谓。
+  release-macos:
+    needs: macos
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - name: 取回产物
+        uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+
+      - name: 发版（追加 macOS 资产）
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
           draft: true

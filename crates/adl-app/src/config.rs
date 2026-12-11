@@ -48,29 +48,51 @@ impl Default for PluginCfg {
 pub fn app_data_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let own = dir.join("data");
-                if dir_writable(&own) {
-                    return own;
+        // 🔴 macOS 上**不走** exe 同级：可执行文件在 `ADL.app/Contents/MacOS/`
+        // 里，往里写数据有两个坏处 ——
+        //   1. 那层目录属于应用包，用户从 Finder 里拖走/替换 .app 时整个
+        //      `data/` 会跟着丢；
+        //   2. 包里多出文件会让代码签名失效，改了签名的 app 下次启动可能被
+        //      Gatekeeper 拒掉。
+        // 平台习惯就是 `~/Library/Application Support/<应用名>`，跟着它走。
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                if !home.trim().is_empty() {
+                    return PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("ADL");
                 }
-                eprintln!(
-                    "提示：{} 写不进去，数据改放用户目录（绿色版请放到有写权限的文件夹）",
-                    own.display()
-                );
             }
+            return std::env::temp_dir().join("ADL");
         }
-        if let Ok(p) = std::env::var("LOCALAPPDATA") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p).join("ADL");
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let own = dir.join("data");
+                    if dir_writable(&own) {
+                        return own;
+                    }
+                    eprintln!(
+                        "提示：{} 写不进去，数据改放用户目录（绿色版请放到有写权限的文件夹）",
+                        own.display()
+                    );
+                }
             }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                return PathBuf::from(home).join(".local").join("share").join("adl");
+            if let Ok(p) = std::env::var("LOCALAPPDATA") {
+                if !p.trim().is_empty() {
+                    return PathBuf::from(p).join("ADL");
+                }
             }
+            if let Ok(home) = std::env::var("HOME") {
+                if !home.trim().is_empty() {
+                    return PathBuf::from(home).join(".local").join("share").join("adl");
+                }
+            }
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         }
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     })
     .clone()
 }
@@ -355,7 +377,22 @@ impl Config {
         }
         match self.renderer.trim().to_ascii_lowercase().as_str() {
             "wgpu" | "vulkan" => "wgpu",
-            _ => "glow",
+            "glow" => "glow",
+            // 没配过：按平台默认。
+            //
+            // macOS 上必须是 wgpu —— glow 走的是 OpenGL，而苹果从 10.14 起
+            // 就把 OpenGL 标成弃用（最后停在 4.1，且 Metal 机器上是转译层），
+            // 拿来跑 egui 的字体图集很容易出画面撕裂。wgpu 在 macOS 上走
+            // Metal，是这台机器上唯一被苹果还在维护的图形 API。
+            // Windows/Linux 继续用 glow：私有工作集小得多（用户 m42187 的
+            // 规矩是"正常就 glow，崩了才上 wgpu"）。
+            _ => {
+                if cfg!(target_os = "macos") {
+                    "wgpu"
+                } else {
+                    "glow"
+                }
+            }
         }
     }
 

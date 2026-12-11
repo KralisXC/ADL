@@ -2,7 +2,7 @@
 
 **A** **D**ownloader, **L**ightweight —— 一个小、快、插件优先的 HTTPS 下载器。
 
-纯 Rust（`tokio` + `reqwest` + `rustls`），单 exe、零运行时依赖，绿色便携。界面是纯 Rust 的 egui 自绘，**不依赖 WebView2**；下载引擎、分片调度、断点续传、路径清洗、校验、插件宿主全部自己写，不打包 aria2。
+纯 Rust（`tokio` + `reqwest` + `rustls`），单 exe、零运行时依赖，绿色便携。界面是纯 Rust 的 egui 自绘，**不依赖 WebView2**；下载引擎、分片调度、断点续传、路径清洗、校验、插件宿主全部自己写，不打包 aria2。Windows 上是主目标，Apple Silicon 的 macOS 也能构建运行（见[构建](#构建)）。
 
 > 定位：自用向的轻量下载器，不是 aria2 的替代品。核心是可靠的多连接分片下载、断点续传，以及一个能真正插手下载流程的插件系统。
 
@@ -81,7 +81,29 @@ cargo build --release -p adl-app    # 命令行（target/release/adl.exe）
 
 体积优化已在根 `Cargo.toml` 配好（`opt-level="z"` + `lto="fat"` + `panic="abort"` + `strip`），默认 `crt-static`，不依赖 VC++ 运行库。产物约 14 MB（界面）/ 3.4 MB（命令行）。
 
-Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（eframe 的 `x11`/`wayland` feature 已开，`tray-icon` 在 Linux 走 `ksni`，不依赖 GTK）。macOS 未验证。
+Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（eframe 的 `x11`/`wayland` feature 已开，`tray-icon` 在 Linux 走 `ksni`，不依赖 GTK）。
+
+### macOS（Apple Silicon）
+
+在 Mac 上直接跑 `scripts/build-macos.sh` 就会组装出 `dist/ADL-<版本>-macos-arm64.zip`（内含 `ADL.app`），本机的 `cargo build` 也会把 `adl` 命令行一起编出来。脚本做四件事：按 `aarch64-apple-darwin` 编 → 搭 `.app` 骨架 + 从 `packaging/macos/Info.plist` 生成清单（版本号现填）→ ad-hoc 签名 → `ditto` 打包（用 `ditto` 而不是 `zip`，后者会丢可执行位）。
+
+跨平台差异，用之前值得知道：
+
+| 项目 | macOS 上的行为 |
+| --- | --- |
+| 数据目录 | `~/Library/Application Support/ADL/`（配置、任务表、历史、插件都在这） |
+| 插件目录 | `~/Library/Application Support/ADL/plugins/` |
+| 窗口 | 保留系统标题栏（红黄绿三个圆点），因此不再自绘最小化/最大化/关闭按钮，也没有边缘拖拽缩放（AppKit 自己管） |
+| 渲染后端 | 默认 wgpu（走 Metal）；glow 在 macOS 上是已弃用的 OpenGL |
+| `⌘K` | 打开终端页 |
+| `adl://` | 由 `Info.plist` 的 `CFBundleURLTypes` 声明，首次打开应用时由 LaunchServices 登记 |
+| 原生消息宿主 | 写 `~/Library/Application Support/{Microsoft Edge,Google/Chrome}/NativeMessagingHosts/` |
+| 托盘 | 菜单栏图标；单击（抬起）即唤醒主窗口 —— `DoubleClick` 事件是 Windows 独占的 |
+| 暂未实现 | 开机自启动、窗口最小化后的「第二实例唤醒」、电源事件（睡眠时暂停） |
+
+包是 **ad-hoc 签名**（没有 Apple 开发者证书），所以第一次打开会被 Gatekeeper 拦一次：右键 `ADL.app` → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/ADL.app`。
+
+CI 里 `release.yml` 有独立的 `macos` job（`macos-latest` = arm64 runner），打 tag 时会自动产出上面那个 zip 并挂到 release 上。
 
 ### 打安装包
 
@@ -159,7 +181,7 @@ adl config [--init]             # 查看/生成配置文件
 
 ### 窗口与交互
 
-- **无边框自绘**：`with_decorations(false)` 之后系统不再给边缘缩放和标题栏拖动，这两件事自己补（`ViewportCommand::StartDrag` / `BeginResize`）。缩放热区只在非最大化时铺。
+- **无边框自绘**：`with_decorations(false)` 之后系统不再给边缘缩放和标题栏拖动，这两件事自己补（`ViewportCommand::StartDrag` / `BeginResize`）。缩放热区只在非最大化时铺。macOS 上反过来保留系统标题栏，这一套自绘按钮不画（红黄绿三个圆点已经在那里了）。
 - **分区不画分隔线**，靠底色差；只有表头下方和主页标题下方各一条极细线。
 - **侧栏可收起**，宽度做动画（0.22s），收起后完全隐藏不留窄轨。
 - **页面切换只做透明度淡入，不做位移** —— 位移会和半透明叠加成满屏抖。
@@ -167,7 +189,7 @@ adl config [--init]             # 查看/生成配置文件
 
 ### 数据目录
 
-所有运行时数据都在 **exe 同级的 `data/`**，绿色版整个文件夹拷走即可：
+所有运行时数据都在 **exe 同级的 `data/`**，绿色版整个文件夹拷走即可（macOS 上是 `~/Library/Application Support/ADL/`，见上文）：
 
 | 路径 | 内容 |
 |---|---|

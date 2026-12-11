@@ -44,6 +44,8 @@ use eframe::egui;
 use serde_json::{json, Value};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(target_os = "macos")]
+use tray_icon::MouseButtonState;
 
 use adl_app::config::Config;
 use adl_plugin::{Mode, PluginHooks};
@@ -2023,11 +2025,31 @@ impl eframe::App for App {
         // 左键单击不会再弹菜单、也不用在这里"吞掉"它 —— tray-icon 会把
         // 单击作为 `Click { button: Left, .. }` 送进来，我们什么都不做即可。
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } = ev
-            {
+            // 🔴 macOS 上 `DoubleClick` **永远不会出现**（tray-icon 的文档写着
+            // "Windows Only"，macOS 侧只发 `Click`）。照抄 Windows 那套等于
+            // 菜单栏图标点了没反应。macOS 的惯例也是"单击图标"就切窗口
+            // （菜单里另外有「显示主界面」，功能不丢）。
+            #[cfg(target_os = "macos")]
+            let hit = matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    // 只认抬起来那一下：macOS 侧按下、抬起各发一次 `Click`，
+                    // 不筛就是一次点击唤醒两遍（第二遍撞上已经在显示的状态，
+                    // 表现是多闪一下）。
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            );
+            #[cfg(not(target_os = "macos"))]
+            let hit = matches!(
+                ev,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if hit {
                 self.main_hidden = false;
                 // 最小化时 `Visible(true)` 单独发是没用的：Windows 的
                 // SW_SHOW 不还原最小化窗口，必须再发 `Minimized(false)`
@@ -2042,6 +2064,9 @@ impl eframe::App for App {
                 // force_show_main_window 的注释），所以这里直接对 HWND
                 // 调 Win32 兜底。上面三条仍保留，让 egui/winit 内部状态同步。
                 platform::schedule_force_show();
+                #[cfg(target_os = "macos")]
+                logfile::log("[tray] 点击托盘：唤醒主窗口");
+                #[cfg(not(target_os = "macos"))]
                 logfile::log("[tray] 双击托盘：唤醒主窗口");
             }
         }
@@ -2172,7 +2197,12 @@ impl eframe::App for App {
         //
         // 再按一次回到原来的页面 —— 但只在"当前就在终端"时才回退，
         // 否则从别的页面按 Ctrl+K 会被误判成"关闭终端"而什么也没发生。
-        if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) {
+        //
+        // 用 `modifiers.command` 而不是 `modifiers.ctrl`：egui 里前者在
+        // macOS 上映射到 ⌘、在 Windows/Linux 上映射到 Ctrl。写死 `ctrl`
+        // 的话 Mac 用户得按 Control+K，跟这台机器的习惯（⌘ 才是命令键）
+        // 正好拧着 —— 实测 `ctrl` 在 macOS 上仍然为真，但没人会那么按。
+        if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.command) {
             if self.tab == Tab::Terminal {
                 self.tab = Tab::Tasks;
             } else {
@@ -3340,6 +3370,11 @@ impl App {
         // 这样"收起"才是真的收干净，而不是换个地方继续占位。
 
         // 右侧三个窗口按钮，从右缘往左排
+        //
+        // 🔴 macOS 上**不画**这三个：那边用的是系统标题栏（见 main() 里
+        // `with_decorations` 的 cfg），左上角本来就有红黄绿三个圆点，
+        // 功能完全重合。再画一套右对齐的方块按钮，Mac 用户会觉得这是一个
+        // 套了 Windows 皮肤的怪东西。
         let bw = 46.0;
         let bh = band.height().min(34.0);
         let close_rect = egui::Rect::from_center_size(
@@ -3349,10 +3384,15 @@ impl App {
         let max_rect = close_rect.translate(egui::vec2(-bw, 0.0));
         let min_rect = max_rect.translate(egui::vec2(-bw, 0.0));
 
-        // 品牌与拖动区（折叠按钮右侧 → 最小化按钮左侧，留 6px 空隙）
+        // 品牌与拖动区（折叠按钮右侧 → 最小化按钮左侧，留 6px 空隙；
+        // macOS 没有那三个按钮，一直铺到右缘）
+        #[cfg(target_os = "macos")]
+        let drag_right = band.right();
+        #[cfg(not(target_os = "macos"))]
+        let drag_right = min_rect.left() - 6.0;
         let drag_rect = egui::Rect::from_min_max(
             egui::pos2(toggle_rect.right() + 4.0, band.top()),
-            egui::pos2(min_rect.left() - 6.0, band.bottom()),
+            egui::pos2(drag_right, band.bottom()),
         );
         let drag = ui.interact(
             drag_rect,
@@ -3369,20 +3409,28 @@ impl App {
         // 品牌字：侧栏显示时在侧栏里，隐藏时在标题栏补一个（见上）
         let _ = drag_rect;
 
-        if adl_ui::widgets::window_button(ui, min_rect, adl_ui::WindowButton::Minimize) {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        #[cfg(not(target_os = "macos"))]
+        {
+            if adl_ui::widgets::window_button(ui, min_rect, adl_ui::WindowButton::Minimize) {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            let kind = if self.maximized {
+                adl_ui::WindowButton::Restore
+            } else {
+                adl_ui::WindowButton::Maximize
+            };
+            if adl_ui::widgets::window_button(ui, max_rect, kind) {
+                self.toggle_maximize(ui.ctx());
+            }
+            if adl_ui::widgets::window_button(ui, close_rect, adl_ui::WindowButton::Close) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-        let kind = if self.maximized {
-            adl_ui::WindowButton::Restore
-        } else {
-            adl_ui::WindowButton::Maximize
-        };
-        if adl_ui::widgets::window_button(ui, max_rect, kind) {
-            self.toggle_maximize(ui.ctx());
-        }
-        if adl_ui::widgets::window_button(ui, close_rect, adl_ui::WindowButton::Close) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        #[cfg(target_os = "macos")]
+        {
+            // 三个矩形算出来了但用不上，消掉 unused 警告。
+            let _ = (min_rect, max_rect, close_rect);
         }
     }
 
@@ -5100,7 +5148,11 @@ impl App {
                 self.safe_boot_ask = false;
                 self.s_renderer_safe = false;
                 // 直接写配置，不走设置页那套草稿：用户点的是"现在就换回来"。
-                let args = json!({ "renderer": "" });
+                //
+                // 🔴 这里必须写 `"glow"` 而不是 `""`：空串的语义是"跟着平台
+                // 默认走"，而 macOS 的默认是 wgpu —— 写空串等于用户点了"用
+                // 正常模式"却仍然停在安全启动，重启一次白等。
+                let args = json!({ "renderer": "glow" });
                 match set_settings(&self.gui, &args) {
                     Ok(_) => {
                         self.restart_pending = true;
@@ -7084,6 +7136,14 @@ impl App {
 ///
 /// 热区宽度取 5px：再宽会挡住内容区的边缘控件，再窄鼠标不好瞄。
 fn resize_borders(ui: &mut egui::Ui) {
+    // macOS 保留系统标题栏（`with_decorations(true)`），边缘缩放是 AppKit
+    // 自己处理的；而且 winit 在 macOS 上把 `BeginResize` 直接实现成
+    // `NotSupported`，铺了热区也只会让光标变成箭头却拖不动 —— 干脆不铺。
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ui;
+        return;
+    }
     const G: f32 = 5.0;
     use egui::viewport::ResizeDirection as Dir;
 
@@ -8764,6 +8824,27 @@ fn tray_registered(t: &TrayIcon) -> Result<(), String> {
 }
 
 fn build_tray() -> (Option<TrayIcon>, String) {
+    // macOS：菜单栏图标，一次性建好就行。
+    //
+    // 没有 Windows 那套"GUID 身份 / 溢出区 / 完整性级别"的问题 ——
+    // `NSStatusItem` 建出来就在菜单栏上，也不存在"注册失败"的第二条路。
+    // 顺便说一句为什么不调 `set_icon_as_template(true)`：模板图只看 alpha
+    // 通道，我们的图标是"整块实心圆角方块 + 白色箭头"，转成模板会变成
+    // 一坨纯黑方块，箭头完全看不见。
+    #[cfg(target_os = "macos")]
+    {
+        return match build_tray_inner(false) {
+            Some(t) => {
+                logfile::log("[tray] 菜单栏图标已创建");
+                (Some(t), "已创建（显示在菜单栏）".to_string())
+            }
+            None => (
+                None,
+                "创建失败，托盘不可用（详细原因见 data/startup.log）".to_string(),
+            ),
+        };
+    }
+
     // 先按"带 GUID"建一次：GUID 能让 Windows 记住用户把图标摆在溢出区还是
     // 钉在任务栏上。注册不上才退回不带 GUID 的老式 `hWnd + uID` 身份 ——
     // 宁可下次启动图标归回溢出区，也不要干脆没有图标。
@@ -8771,6 +8852,12 @@ fn build_tray() -> (Option<TrayIcon>, String) {
     // 顺便把结论返回给界面：用户 m22507 报"没有托盘"，而 release 版没有
     // 控制台、stderr 全丢，界面上又什么都不说 —— 只能在日志里找。现在
     // 设置页直接显示这一行状态。
+    #[cfg(not(target_os = "macos"))]
+    return build_tray_windows();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_tray_windows() -> (Option<TrayIcon>, String) {
     match build_tray_inner(true) {
         Some(t) => match tray_registered(&t) {
             Ok(()) => {
@@ -9188,13 +9275,24 @@ fn main() -> eframe::Result {
             .with_title("ADL 下载器")
             // 任务栏 / Alt+Tab 的窗口图标。exe 文件本身的图标在 PE 资源里
             // （assets/adl.rc，由 build.rs 编译进去），两者是分开的两处。
+            // macOS 上图标由 Info.plist 的 CFBundleIconFile 决定，不用这个。
             .with_icon(make_window_icon())
             // 关掉系统标题栏，自己画（见 App::titlebar）。
             // 代价：系统不再提供边缘缩放，八向热区由 resize_borders() 铺。
-            .with_decorations(false),
+            //
+            // 🔴 macOS 例外，**保留系统标题栏**：
+            //   1. `ViewportCommand::BeginResize` 在 macOS 上是
+            //      `NotSupported`（winit 的 `drag_resize_window` 直接返回
+            //      `Err`），自绘无边窗口拖不出可缩放的手感，还得自己写一套
+            //      NSEvent 逻辑；
+            //   2. 红黄绿三个按钮是 Mac 用户的肌肉记忆，重画成方块按钮既不像
+            //      也用不了（全屏/绿色按钮的行为跟 Windows 的最大化不一样）；
+            //   3. 有标题栏才能双击标题栏走系统的"缩放"，那是 Mac 上的惯例。
+            .with_decorations(!cfg!(target_os = "macos")),
         ..Default::default()
     };
-    let gui2 = gui.clone();    logfile::log(&format!(
+    let gui2 = gui.clone();
+    logfile::log(&format!(
         "数据目录: {}",
         adl_app::config::app_data_dir().display()
     ));

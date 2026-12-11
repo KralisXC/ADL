@@ -96,9 +96,24 @@ fn permission_labels(v: Option<&Value>) -> Vec<(String, bool)> {
 /// "你的插件目录指哪儿了"。现在固定下来，每个插件占一个子目录，名字就是
 /// manifest 里的 id（安装器与卸载都按这个走）。
 pub(crate) fn plugins_root() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("plugins")))
+    // macOS：插件放数据目录，不放 exe 同级。
+    //
+    // exe 在 `ADL.app/Contents/MacOS/` 里，往那儿装插件等于往应用包里写 ——
+    // 会破坏代码签名（签名描述里列了包内每个文件），而且用户下次换一份新的
+    // .app 覆盖安装时，整个 plugins/ 会被一起替换掉，装过的插件全丢。
+    // Windows 是绿色版思路（整个文件夹拷走就带走配置和插件），保持原样。
+    #[cfg(target_os = "macos")]
+    {
+        let root = adl_app::config::app_data_dir().join("plugins");
+        let _ = std::fs::create_dir_all(&root);
+        return Some(root);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("plugins")))
+    }
 }
 
 /// 磁盘上真正装着哪些插件（按 manifest 里的 id，不是目录名）。

@@ -334,18 +334,32 @@ pub fn webview2_available() -> bool {
     false
 }
 
-/// 用系统默认浏览器打开一个 URL（WebView2 缺失时的降级路径）。
-#[allow(dead_code)]
+/// 用系统默认浏览器打开一个 URL。
+///
+/// 主要在「有更新」时打开发布页用（自动更新在非 Windows 上退化成这条路）。
 pub fn open_in_browser(url: &str) {
     // 允许用环境变量禁用自动拉起浏览器（无桌面环境/测试时有用）。
     if std::env::var_os("ADL_NO_OPEN_BROWSER").is_some() {
         eprintln!("[gui] 浏览器模式：界面地址 {url}（已按 ADL_NO_OPEN_BROWSER 跳过自动打开）");
         return;
     }
-    // `cmd /C start "" "<url>"`：第一个空参数是窗口标题占位，避免 URL 被当成标题。
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    #[cfg(windows)]
+    {
+        // `cmd /C start "" "<url>"`：第一个空参数是窗口标题占位，避免 URL
+        // 被当成标题。
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `open <url>` 会交给 LaunchServices 按 scheme 找默认浏览器。
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// 用系统文件管理器打开一个目录（插件页的"打开插件目录"）。
@@ -861,8 +875,15 @@ pub const URL_SCHEME: &str = "adl";
 ///
 /// 和 `--auto-start` 分开判断：被浏览器拉起时不该弹主窗口抢焦点，
 /// 用户此时正在浏览器里点下载，ADL 只该在后台开好本地接口。
+///
+/// Windows 靠 `register_url_scheme()` 写进去的 `--from-browser` 标记；
+/// macOS 没有这一层 —— LaunchServices 把 `adl://open` **当成参数**传给
+/// 应用（`argv[1] == "adl://open"`），所以那边判参数前缀。
 pub fn launched_by_browser() -> bool {
-    std::env::args().any(|a| a == "--from-browser")
+    // `std::env::args()` 的迭代器不能 clone（`Skip<Args>` 没实现 Clone），
+    // 先收成 Vec 再判两遍。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.iter().any(|a| a == "--from-browser") || args.iter().any(|a| a.starts_with("adl://"))
 }
 
 #[cfg(windows)]
@@ -1114,7 +1135,58 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn register_native_host(name: &str) -> Result<(), String> {
+    // macOS 没有注册表那一套：原生消息宿主就是"某个固定目录下的一个 json"，
+    // 浏览器启动时自己去那个目录找。
+    //    Edge / Chrome：~/Library/Application Support/<厂商>/NativeMessagingHosts/
+    // 清单内容里的 `path` 也必须指向包里的那个可执行文件 —— Safari 之外的
+    // Chromium 系不认 .app 里的相对路径，得给绝对路径。
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("拿不到自己的路径: {e}"))?
+        .display()
+        .to_string();
+    let manifest = serde_json::json!({
+        "name": name,
+        "description": "ADL 下载器原生消息宿主",
+        "path": exe,
+        "type": "stdio",
+        "allowed_origins": [
+            "chrome-extension://ojmgmjjeikafpmldfmlebakickaknmoe/",
+            "chrome-extension://ejmemccpkfeigjnlfljlkcmmecpnadjn/"
+        ]
+    });
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("序列化清单失败: {e}"))?;
+
+    let home = std::env::var("HOME").map_err(|_| "取不到 HOME".to_string())?;
+    let support = std::path::PathBuf::from(home).join("Library/Application Support");
+    // Edge 和 Chrome 各写一份：同一个 json，两边都认。写失败不算致命 ——
+    // 用户可能只装了其中一个浏览器，另一个目录建不出来是正常的。
+    let mut wrote = 0usize;
+    let mut last_err = String::new();
+    for vendor in ["Microsoft Edge", "Google/Chrome"] {
+        let dir = support.join(vendor).join("NativeMessagingHosts");
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let path = dir.join(format!("{name}.json"));
+        match std::fs::write(&path, &text) {
+            Ok(()) => wrote += 1,
+            Err(e) => last_err = format!("写不了 {}: {e}", path.display()),
+        }
+    }
+    if wrote == 0 {
+        return Err(if last_err.is_empty() {
+            "没找到 Edge/Chrome 的用户目录，跳过原生消息宿主".to_string()
+        } else {
+            last_err
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn register_native_host(_name: &str) -> Result<(), String> {
     Err("这个平台还没有实现原生消息宿主注册".to_string())
 }
@@ -1269,12 +1341,27 @@ fn scheme_command() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn url_scheme_registered() -> bool {
+    // macOS 上 `adl://` 不是靠运行时写注册表登记的：它写在 `Info.plist` 的
+    // `CFBundleURLTypes` 里，LaunchServices 在应用被打开（或拖进「应用程序」）
+    // 时自动登记。所以这里恒为 true —— 报 false 会让 main 每次启动都试一遍
+    // `register_url_scheme()`，白写一行失败日志。
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub fn register_url_scheme() -> Result<(), String> {
+    // 见上：Info.plist 已经声明了，这里没有可做的事。
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn url_scheme_registered() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn register_url_scheme() -> Result<(), String> {
     Err("这个平台还没有实现 adl:// 协议注册".to_string())
 }

@@ -96,12 +96,28 @@ impl ReleaseInfo {
     /// 顺序：安装包 → `adl-gui.exe`。返回 `(文件名, 地址, 字节数, sha256)`；
     /// 两个都没有就是 `None`（调用方退化成"打开发布页"）。
     pub fn asset(&self) -> Option<(&str, &str, u64, Option<&str>)> {
-        if let Some((n, u, s)) = &self.setup {
-            return Some((n.as_str(), u.as_str(), *s, self.setup_sha256.as_deref()));
+        // 非 Windows 上不给"自动更新"这条路。
+        //
+        // release 里挂的是 `ADL-x.y.z-macos-aarch64.zip`（整个 .app），换法
+        // 和这里完全不同：要解压、要把旧的 bundle 挪走再放新的、要保住用户
+        // 放在 `~/Library/Application Support/ADL` 的数据、还要过 Gatekeeper
+        // 的签名校验。用"改名 .old 再拷过去"那套处理 zip 只会把 .app 弄坏。
+        //
+        // 返回 None，调用方就退化成「打开发布页」—— 用户自己下载、双击、
+        // 拖进「应用程序」，这本来就是 Mac 上换掉一个 App 的正常做法。
+        #[cfg(not(windows))]
+        {
+            return None;
         }
-        self.exe
-            .as_ref()
-            .map(|(n, u, s)| (n.as_str(), u.as_str(), *s, self.exe_sha256.as_deref()))
+        #[cfg(windows)]
+        {
+            if let Some((n, u, s)) = &self.setup {
+                return Some((n.as_str(), u.as_str(), *s, self.setup_sha256.as_deref()));
+            }
+            self.exe
+                .as_ref()
+                .map(|(n, u, s)| (n.as_str(), u.as_str(), *s, self.exe_sha256.as_deref()))
+        }
     }
 
     /// 这个更新是不是一个安装包（而不是裸 exe）。

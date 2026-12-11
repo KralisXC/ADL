@@ -1,0 +1,26 @@
+# 行尾统一：仓库里存 LF，检出时按平台转。
+#
+# 🔴 本机 `core.autocrlf = true`，所以 .sh / .py 这类**会被另一头的系统直接
+# 执行**的文件必须在仓库里保持 LF —— `scripts/build-macos.sh` 带着 CRLF 到了
+# macOS 上，`./scripts/build-macos.sh` 会报
+#   bad interpreter: /usr/bin/env bash^M
+# 而且这种错只在 Mac 上出现，Windows 这边永远看不到。
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.js    text eol=lf
+
+# .bat / .cmd 反过来：Windows 的 cmd.exe 需要 CRLF。
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# 二进制：别让 git 猜，猜错会把文件改坏。
+*.ico   binary
+*.icns  binary
+*.png   binary
+*.jpg   binary
+*.exe   binary
+*.dll   binary
+*.zip   binary

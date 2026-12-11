@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>ADL</string>
+	<key>CFBundleDisplayName</key>
+	<string>ADL 下载器</string>
+
+	<!-- 必须与包里的可执行文件名一致；打包脚本把 adl-gui 拷进 MacOS/ 时保持同名。 -->
+	<key>CFBundleExecutable</key>
+	<string>adl-gui</string>
+	<!-- 界面是中文，但包里没有 .lproj 本地化资源：直接声明 zh_CN，
+	     声明成 en 的话 Finder 里右键菜单会变英文。 -->
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+
+	<key>CFBundleIdentifier</key>
+	<string>com.kralisxc.adl</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+
+	<!-- 版本号由打包脚本按 Cargo.toml 替换。CFBundleVersion 是构建号，
+	     只认数字和点，不能带 -beta 这类后缀。 -->
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__VERSION__</string>
+
+	<key>CFBundleIconFile</key>
+	<string>adl.icns</string>
+
+	<!-- eframe/egui 走 Metal，要高分屏。Apple Silicon 的机器出厂就不低于
+	     Big Sur，所以最低版本卡在 11.0。 -->
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+
+	<!-- 浏览器扩展靠这个协议把 ADL 拉起来：Windows 那侧写注册表，
+	     macOS 写在 Info.plist 里，LaunchServices 会自动登记。 -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.kralisxc.adl.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>adl</string>
+			</array>
+		</dict>
+	</array>
+
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License · KralisXC</string>
+</dict>
+</plist>
