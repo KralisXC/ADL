@@ -140,8 +140,22 @@ fn extract_into(
 
 /// 把 zip 里的相对路径拼到 `base` 下，任何 `..`／绝对路径／盘符都拒绝。
 fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    // 🔴 先按 Windows 的规矩查一遍盘符与反斜杠，**不管当前是什么平台**。
+    // 在 macOS/Linux 上 `Path::new("C:/Windows/evil.dll")` 是一个普通的相对
+    // 路径（`C:` 只是个目录名），`Component::Normal` 就放行了；可这个 zip
+    // 是给人装的，同一个包在 Windows 上解开就是绝对路径。安全边界应该由
+    // 内容决定，而不是由"我正在哪个系统上跑"决定。
+    let normalized = rel.replace('\\', "/");
+    let first = normalized.split('/').next().unwrap_or("");
+    if first.len() >= 2 && first.as_bytes()[1] == b':' {
+        return None;
+    }
+    if normalized.starts_with('/') {
+        return None;
+    }
+
     let mut out = base.to_path_buf();
-    for c in Path::new(rel).components() {
+    for c in Path::new(&normalized).components() {
         match c {
             Component::Normal(s) => out.push(s),
             Component::CurDir => {}
@@ -181,8 +195,18 @@ mod tests {
         assert!(safe_join(base, "a/b.txt").is_some());
         assert!(safe_join(base, "../evil.txt").is_none());
         assert!(safe_join(base, "a/../../evil.txt").is_none());
-        assert!(safe_join(base, "C:/Windows/evil.dll").is_none());
         assert!(safe_join(base, "/etc/passwd").is_none());
+        // 盘符与反斜杠两种写法都要挡住，而且在**所有平台**上都要挡住：
+        // zip 是给人装的，同一个包在 Windows 上解开就是绝对路径。
+        assert!(safe_join(base, "C:/Windows/evil.dll").is_none());
+        assert!(safe_join(base, r"C:\Windows\evil.dll").is_none());
+        assert!(safe_join(base, r"..\..\evil.dll").is_none());
+        assert!(safe_join(base, r"a\..\..\evil.dll").is_none());
+        // 名字里带冒号但不是盘符。🔴 这条只在非 Windows 上成立：
+        // Windows 的 `Path` 会把 `b:c.txt` 解析成"b 盘 + 相对路径"（Prefix
+        // 分量），本来就该拒。两边行为不同是对的，别为它写一个统一断言。
+        #[cfg(not(windows))]
+        assert!(safe_join(base, "a/b:c.txt").is_some());
     }
 
     #[test]

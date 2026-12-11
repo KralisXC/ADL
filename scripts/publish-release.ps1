@@ -61,11 +61,21 @@ Write-Host ("id={0} draft={1} assets={2}" -f $rel.id, $rel.draft, $rel.assets.Co
 if (-not $rel.draft) { Write-Host '   (already public, will just replace assets)' -ForegroundColor Yellow }
 
 # ---- 2. clear the old assets ---------------------------------------------
-Step 'delete existing assets'
+#
+# 🔴 只删 Windows 那三个（未签名的 exe + 旧的安装包），**留着 macOS 的 zip**。
+# 那个 zip 只能在 Mac 上构建，我们本机没法重造；无差别清空资产等于把它删掉，
+# 而 `release-macos` job 已经跑完、不会再来补一次。
+Step 'delete stale windows assets'
+$replace = @('adl-gui.exe', 'adl.exe', "ADL-Setup-$($Tag.TrimStart('v')).exe")
 foreach ($a in $rel.assets) {
-    Write-Host ("  - {0} ({1:N1} MB)" -f $a.name, ($a.size / 1MB))
-    Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/assets/$($a.id)" `
-        -Method Delete -Headers $headers | Out-Null
+    if ($replace -contains $a.name) {
+        Write-Host ("  - {0} ({1:N1} MB)" -f $a.name, ($a.size / 1MB))
+        Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/assets/$($a.id)" `
+            -Method Delete -Headers $headers | Out-Null
+    }
+    else {
+        Write-Host ("  = {0} ({1:N1} MB) kept" -f $a.name, ($a.size / 1MB)) -ForegroundColor DarkGray
+    }
 }
 
 # ---- 3. upload the signed ones -------------------------------------------

@@ -517,12 +517,43 @@ mod tests {
 
     #[test]
     fn is_within_component_wise() {
+        // 🔴 用平台自己的分隔符拼路径，别写死 `C:\…`。
+        // 这条测试以前是 `Path::new(r"C:\dl")` 一整套：在 macOS/Linux 上
+        // **反斜杠不是分隔符**，整串被当成一个路径分量，于是
+        // `C:\dl\a\b.bin` 和 `C:\dl` 变成两个毫不相干的名字，
+        // 第一句断言就失败（CI 的 macos runner 上正是这么红的）。
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = PathBuf::from("dl");
+        let cases = [
+            (format!("dl{sep}a{sep}b.bin"), true),
+            (format!("dl"), true),
+            // 关键：dl2 不是 dl 的子目录 —— 字符串前缀比对会误判成是。
+            (format!("dl2{sep}a.bin"), false),
+            (format!("other"), false),
+        ];
+        for (target, want) in cases {
+            assert_eq!(
+                is_within(&root, Path::new(&target)),
+                want,
+                "is_within({:?}, {:?}) 应该是 {}",
+                root,
+                target,
+                want
+            );
+        }
+    }
+
+    /// 绝对路径那一档只能在 Windows 上验：盘符和 `\` 都是那边专有的。
+    #[cfg(windows)]
+    #[test]
+    fn is_within_handles_drive_letters() {
         let root = Path::new(r"C:\dl");
         assert!(is_within(root, Path::new(r"C:\dl\a\b.bin")));
         assert!(is_within(root, Path::new(r"C:\dl")));
-        // 关键：dl2 不是 dl 的子目录
         assert!(!is_within(root, Path::new(r"C:\dl2\a.bin")));
         assert!(!is_within(root, Path::new(r"C:\other")));
+        // 不同盘符当然不算
+        assert!(!is_within(root, Path::new(r"D:\dl\a.bin")));
     }
 
     #[test]
