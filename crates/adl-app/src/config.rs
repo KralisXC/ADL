@@ -790,24 +790,29 @@ mod tests {
         assert!(c.renderer.is_empty());
     }
 
-    /// 渲染后端的三个来源要按优先级排队：环境变量 > 配置 > 默认 glow。
+    /// 渲染后端的三个来源要按优先级排队：环境变量 > 配置 > 平台默认。
     ///
     /// 环境变量这一支在测试里改不了（`std::env::set_var` 是进程级的，会和
     /// 别的测试抢），所以只在环境里没有 `ADL_RENDERER` 时跑这几条断言。
+    ///
+    /// 🔴 期望值必须按平台算：「默认」这件事本身就是平台相关的
+    /// （macOS 用 wgpu/Metal，因为那边的 glow 是已弃用的 OpenGL）。
+    /// 早先这条测试写死 `"glow"`，CI 在 macOS runner 上直接红。
     #[test]
-    fn renderer_choice_falls_back_to_glow() {
+    fn renderer_choice_falls_back_to_platform_default() {
+        let default_backend = if cfg!(target_os = "macos") { "wgpu" } else { "glow" };
         let mut c = Config::default();
         if c.renderer_from_env() {
             return;
         }
-        // 空串 = 正常模式，省内存那一档。
-        assert_eq!(c.renderer_choice(), "glow");
+        // 空串 = 正常模式，跟平台默认走。
+        assert_eq!(c.renderer_choice(), default_backend);
         // 手写错的值也当正常模式，不能让一个拼写错误把软件卡在安全启动里。
         c.renderer = "dx11".into();
-        assert_eq!(c.renderer_choice(), "glow");
+        assert_eq!(c.renderer_choice(), default_backend);
         c.renderer = "wgpu".into();
         assert_eq!(c.renderer_choice(), "wgpu");
-        // 老文档里写的是 vulkan，同一个后端，别让它悄悄退回 glow。
+        // 老文档里写的是 vulkan，同一个后端，别让它悄悄退回默认。
         c.renderer = "Vulkan".into();
         assert_eq!(c.renderer_choice(), "wgpu");
         c.renderer = " glow ".into();
