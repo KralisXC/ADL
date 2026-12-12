@@ -103,6 +103,7 @@ dmg 里除了 `ADL.app` 还有两样东西：一个指向 `/Applications` 的替
 | `adl://` | 由 `Info.plist` 的 `CFBundleURLTypes` 声明，首次打开应用时由 LaunchServices 登记 |
 | 原生消息宿主 | 写 `~/Library/Application Support/<厂商>/NativeMessagingHosts/`，六家（Edge / Chrome / Chromium / Brave / Vivaldi / Arc）各一份 |
 | 托盘 | 菜单栏图标；单击（抬起）即唤醒主窗口 —— `DoubleClick` 事件是 Windows 独占的 |
+| 关闭窗口 | 选了「缩到托盘」时 mac 上是**最小化进 Dock**（不是隐藏）：macOS 的"隐藏"`orderOut` 之后没有任何一条命令能把窗口拿回来，点 Dock 图标也不会（eframe 没接 `Reopen`）。这点和 Windows 不同，详见 `docs/DESIGN.md` §13.67 |
 | 选目录 / 选文件 | 原生 `NSOpenPanel`，默认开在「下载」，语言跟系统走 |
 | 自动更新 | 认 release 里的 `ADL-<版本>-macos-arm64.zip`，下完验 sha256，点「重启并安装」后由一个独立 shell 等程序退出、整包替换、`open -a` 拉起 |
 | 暂未实现 | 窗口最小化后的「第二实例唤醒」、电源事件（睡眠时暂停） |
