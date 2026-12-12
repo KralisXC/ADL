@@ -594,6 +594,32 @@ impl App {
                             .unwrap_or("");
                         adl_ui::widgets::badge(ui, risk_label, risk_color)
                             .on_hover_text(risk_tip);
+                        // 不支持当前系统（用户 m51768）：插件市场里跨平台的包不多，
+                        // 媒体转换插件带的 `ffmpeg.exe` 在 Mac 上根本起不来。
+                        // 放在风险徽章旁边而不是标题后面 —— 用户扫一眼这一排
+                        // 徽章就知道"装是装了，这个系统上不能用"。
+                        let plat_ok = p
+                            .get("platform_ok")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        if !plat_ok {
+                            let want = p
+                                .get("platforms")
+                                .and_then(|x| x.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" / ")
+                                })
+                                .unwrap_or_default();
+                            adl_ui::widgets::badge(ui, "不支持当前系统", pal().danger)
+                                .on_hover_text(if want.is_empty() {
+                                    "这个插件没有为当前系统打包。".to_string()
+                                } else {
+                                    format!("这个插件只提供了这些系统的版本：{want}")
+                                });
+                        }
                         if has_ui {
                             adl_ui::widgets::badge(ui, "有界面", pal().accent);
                         }
@@ -837,6 +863,9 @@ impl App {
                     for e in &entries {
                         let is_installed = installed.iter().any(|x| x == &e.id);
                         let installing = self.market_installing.as_deref() == Some(e.id.as_str());
+                        // 市场里也得先说是哪个系统的包（用户 m51768）。索引里带
+                        // `platforms` 才判，没写的当"全平台"——老索引照常能用。
+                        let plat_ok = e.platform_ok();
                         adl_ui::widgets::card(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -856,6 +885,13 @@ impl App {
                                 if e.needs_trusted {
                                     adl_ui::widgets::badge(ui, "需信任模式", pal().warn);
                                 }
+                                if !plat_ok {
+                                    adl_ui::widgets::badge(ui, "不支持当前系统", pal().danger)
+                                        .on_hover_text(format!(
+                                            "这个包只提供了这些系统的版本：{}",
+                                            e.platforms.join(" / ")
+                                        ));
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -867,7 +903,10 @@ impl App {
                                             );
                                         } else if ui
                                             .add_enabled(
-                                                self.market_installing.is_none(),
+                                                // 别的系统的包装了也用不了，按钮直接灰掉，
+                                                // 免得用户装完才发现（不是禁止：真要拷去别的
+                                                // 机器，还有「从压缩包安装」那条路）。
+                                                self.market_installing.is_none() && plat_ok,
                                                 egui::Button::new("安装"),
                                             )
                                             .clicked()

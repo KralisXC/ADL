@@ -109,7 +109,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/*.zip
+          # zip 和 dmg 都给：dmg 是给普通用户拖进「应用程序」用的，
+          # zip 留着给不方便挂载镜像的场合（CI 冒烟、别人脚本里解包）。
+          path: |
+            dist/*.zip
+            dist/*.dmg
 
   release:
     needs: build
@@ -155,5 +159,7 @@ jobs:
       - name: 发版（追加 macOS 资产）
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: |
+            dist/*.zip
+            dist/*.dmg
           draft: true

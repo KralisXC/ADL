@@ -105,6 +105,12 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
             // 内置里"固定不可改"的那一档（终端、ua-fixer…）：界面连开关都不画。
             // 用户 m30554 要求把内置再分两类。
             "builtin_fixed": p.manifest.builtin_fixed,
+            // 这个插件在**当前平台**上能不能跑（用户 m51768：「插件怎么说？
+            // 是不是也要分类和修改一下」）。媒体转换插件带的是 `ffmpeg.exe`
+            // + Windows DLL，Mac 上根本起不来 —— 界面据此换成「不支持当前系统」
+            // 并把按钮灰掉，而不是让用户点了干等。
+            "platform_ok": p.manifest.platform_ok(),
+            "platforms": p.manifest.platforms,
             "pages": ui.pages.len(),
             "actions": ui.actions.len(),
             "settings": ui.settings.len(),

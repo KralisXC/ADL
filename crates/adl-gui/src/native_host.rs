@@ -58,6 +58,33 @@ fn write_msg<W: Write>(w: &mut W, v: &Value) -> std::io::Result<()> {
 /// 不带参数 —— 走正常启动流程（会自己注册协议、开本地接口、建窗口）。
 fn spawn_main() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("取不到自己的路径：{e}"))?;
+
+    // macOS 上不能直接 spawn `ADL.app/Contents/MacOS/adl-gui`：那样拉起来的
+    // 进程没有 LaunchServices 给的 bundle 身份，Dock 里不会出现图标、⌘K 之类
+    // 的菜单栏也不会建，用户等于"开了个看不见的程序"。走 `open -a` 交给
+    // LaunchServices，它认得出这是那个 .app；已经在跑时等价于"提到前台"。
+    #[cfg(target_os = "macos")]
+    {
+        let mut app = None;
+        for anc in exe.ancestors() {
+            if anc.extension().and_then(|e| e.to_str()) == Some("app") {
+                app = Some(anc.to_path_buf());
+                break;
+            }
+        }
+        if let Some(path) = app {
+            std::process::Command::new("open")
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动失败：{e}"))?;
+            return Ok(());
+        }
+        // 开发时直接跑 `target/release/adl-gui`，外面没有 .app 壳，往下走。
+    }
+
     let mut cmd = std::process::Command::new(exe);
     // 父进程是浏览器，GUI 自己会抢焦点；这里不要继承什么特殊标志。
     cmd.stdin(std::process::Stdio::null())

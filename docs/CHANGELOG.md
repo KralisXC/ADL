@@ -5,6 +5,8 @@
 
 ## 2026-12-12
 
+- macOS 上也能自动更新了：认出 release 里那个 `ADL-<版本>-macos-arm64.zip`（同时挂两个架构时优先 arm64），下完验 sha256，点「重启并安装」后由一个独立的 shell 等程序退出、把旧 `ADL.app` 改名、换上新包、再 `open -a` 拉起来。旧包留到下次启动删，解出来的是半成品就回滚。
+- 换包时按 zip 里记的权限位还原可执行位 —— 少了这一步新包双击就是一闪而过。
 - 加了 macOS（Apple Silicon）版：`scripts/build-macos.sh` 在 Mac 上组装出 `ADL.app` 并打成 zip，CI 里也有独立的 `macos` job，打 tag 时自动把 `ADL-<版本>-macos-arm64.zip` 挂到 release 上。数据放在 `~/Library/Application Support/ADL/`，插件在它的 `plugins/` 下 —— 都写在应用包外面，换新版本时不会跟着丢。
 - macOS 上保留系统标题栏（红黄绿三个圆点），不再画一套 Windows 风格的窗口按钮；`⌘K` 打开终端；托盘图标在菜单栏，**单击**即唤醒主窗口（双击那个事件是 Windows 独有的）。
 - 渲染后端在 macOS 上默认走 wgpu（Metal），因为 glow 在那边的 OpenGL 已经被苹果弃用。

@@ -139,7 +139,10 @@ fn extract_into(
 }
 
 /// 把 zip 里的相对路径拼到 `base` 下，任何 `..`／绝对路径／盘符都拒绝。
-fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
+///
+/// `pub(crate)`：macOS 的整包替换（`update::unzip_app`）也要过同一道检查 ——
+/// 更新包同样是从网上下的 zip，同样不能信它里面的路径。
+pub(crate) fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
     // 🔴 先按 Windows 的规矩查一遍盘符与反斜杠，**不管当前是什么平台**。
     // 在 macOS/Linux 上 `Path::new("C:/Windows/evil.dll")` 是一个普通的相对
     // 路径（`C:` 只是个目录名），`Component::Normal` 就放行了；可这个 zip

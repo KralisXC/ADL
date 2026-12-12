@@ -1883,6 +1883,18 @@ fn zoom_label(z: f32) -> String {
 /// 传进来的是 `Config::renderer_choice()` 的返回值（`"glow"` / `"wgpu"`），
 /// 不是配置里那个可能为空的字符串 —— 设置页要显示的是"现在实际在用哪个"。
 fn renderer_label(choice: &str) -> &'static str {
+    // macOS 上两个后端的语义与 Windows 不同（见设置页那段注释）：
+    // 那边没有"省内存的 glow"，wgpu 才是 Metal、glow 是已弃用的 OpenGL。
+    // 🔴 两个平台的映射方向是反的，别照抄：
+    //    Windows: 0=glow(省内存) 1=wgpu(安全启动)
+    //    macOS:   1=wgpu(Metal)  0=glow(OpenGL)
+    if cfg!(target_os = "macos") {
+        return if choice == "wgpu" {
+            "Metal（推荐）"
+        } else {
+            "OpenGL（兼容）"
+        };
+    }
     if choice == "wgpu" {
         "安全启动（wgpu）"
     } else {
@@ -2399,7 +2411,16 @@ impl eframe::App for App {
                     self.update_downloading = false;
                     self.update_verifying = false;
                     self.update_staged = Some(path);
-                    self.update_note = Some(("安装包已下好，点「重启并安装」".to_string(), false));
+                    // macOS 下的是一个 `.app` 的 zip，说"安装包"会让用户以为
+                    // 会弹安装向导 —— 它其实是整包换个新的。
+                    self.update_note = Some((
+                        if cfg!(target_os = "macos") {
+                            "新版本已下好，点「重启并安装」".to_string()
+                        } else {
+                            "安装包已下好，点「重启并安装」".to_string()
+                        },
+                        false,
+                    ));
                 }
                 Ok(update::DlMsg::Done(Err(e))) => {
                     self.update_dl_rx = None;
@@ -6047,7 +6068,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         // 有安装包就下安装包（用户 m44168）；没有才退回裸 exe。
-                        let is_setup = info.is_setup();
+                        // macOS 的整包 zip 也算"安装包"—— 对用户来说两者都是
+                        // "下载一个东西然后重启装上去"，说法统一。
+                        let is_setup = info.is_setup() || info.is_app_bundle();
                         if info.asset().is_some() {
                             let label = if self.update_downloading {
                                 if self.update_verifying {
@@ -6155,14 +6178,28 @@ impl App {
         }
         if apply_now {
             if let Some(path) = self.update_staged.clone() {
-                // 安装包与裸 exe 走两条完全不同的路：前者交给 Inno Setup 静默
-                // 安装（它知道目录、注册表、plugins\ 空目录），后者才用"改名
-                // 再拷"那套原地替换（用户 m44168）。
-                let is_setup = path
+                // 三条完全不同的路：
+                //   · macOS 上下载的是整个 `.app` 的 zip → 整包替换；
+                //   · Windows 上安装包交给 Inno Setup 静默安装（它知道目录、
+                //     注册表、plugins\ 空目录）；
+                //   · 其余才是裸 exe 的"改名再拷"原地替换（用户 m44168）。
+                //
+                // 🔴 判据的顺序不能反：macOS 的包名是 `ADL-0.3.6-macos-arm64.zip`，
+                // 里面不含 "setup"，先按文件名判 is_setup 会把它送到
+                // `swap_and_spawn` —— 那个函数把 zip 拷成 `adl-gui.exe`，
+                // 程序就再也起不来了（用户 m52858）。
+                //
+                // 🔴 这里用 `#[cfg]` 而不是 `cfg!`：`install_app_bundle` 只在
+                // macOS 上有定义，`cfg!` 是运行期常量、两边都要过类型检查，
+                // Windows 上会报"找不到函数"。
+                #[cfg(target_os = "macos")]
+                let res = update::install_app_bundle(&path);
+                #[cfg(not(target_os = "macos"))]
+                let res = if path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("setup"))
-                    .unwrap_or(false);
-                let res = if is_setup {
+                    .unwrap_or(false)
+                {
                     update::run_setup(&path)
                 } else {
                     update::swap_and_spawn(&path)
@@ -6232,6 +6269,12 @@ impl App {
                 ui,
                 if self.s_show_on_boot {
                     "开机那次会照常弹出主窗口。手动双击启动永远会开窗口，不受这里影响。"
+                } else if cfg!(target_os = "macos") {
+                    // macOS 的自启是 LaunchAgent，「系统设置 → 通用 → 登录项」
+                    // 里能看见、也能在那儿关掉，不是任务管理器。
+                    "开机那次只在菜单栏待着，不弹主窗口，接着下上次没下完的。\
+                     手动双击启动永远会开窗口，不受这里影响。\
+                     不想让它开机跑，也可以在「系统设置 → 通用 → 登录项」里关掉。"
                 } else {
                     "开机那次缩到托盘后台跑，不弹主窗口，接着下上次没下完的。\
                      手动双击启动永远会开窗口，不受这里影响。\
@@ -6386,17 +6429,35 @@ impl App {
         // ＋ m42187：「正常就 glow，如果卡死崩溃了就 wgpu」＋ m42209：
         // 「设置里面添加一个可选的设置，改了保存后直接重启这个软件就行了」。
         //
-        // 两档，不做第三个"跟随系统"：后端是二选一的技术选择，中间没有可跟的
-        // 东西；默认就是正常模式（省内存），崩溃检测会自动把人送到安全启动。
+        // 🔴 macOS 上这两档的**语义完全不同**（用户 m51768：「很多设置都没法使用」，
+        // 渲染这块就是一处）：那边没有 DX12，glow 走的是苹果 10.14 起就标记弃用
+        // 的 OpenGL（在 Metal 机器上是转译层），wgpu 才是正道。所以 macOS 的
+        // 默认和推荐都在 wgpu 那一档 —— 与 Windows 正好相反。
+        //
+        // 两个平台的分段控件索引也不同，别照抄：
+        //   Windows: 0 = glow(正常/省内存)  1 = wgpu(安全启动)
+        //   macOS:   0 = wgpu(Metal/推荐)  1 = glow(OpenGL/兼容)
         ui.add_space(10.0);
         adl_ui::widgets::card(ui, |ui| {
             let dirty = self.s_renderer_safe != (was_renderer == "wgpu");
             dirty_title(ui, "渲染后端", dirty);
             ui.add_space(5.0);
-            let opts: [(u64, &str); 2] = [(0, "正常模式（省内存）"), (1, "安全启动（wgpu）")];
-            let cur = if self.s_renderer_safe { 1u64 } else { 0u64 };
-            if let Some(v) = adl_ui::widgets::segmented(ui, "renderer", cur, &opts) {
-                self.s_renderer_safe = v == 1;
+            #[cfg(target_os = "macos")]
+            {
+                let opts: [(u64, &str); 2] = [(0, "Metal（推荐）"), (1, "OpenGL（兼容）")];
+                // macOS 上 wgpu 是第 0 格。
+                let cur = if self.s_renderer_safe { 0u64 } else { 1u64 };
+                if let Some(v) = adl_ui::widgets::segmented(ui, "renderer", cur, &opts) {
+                    self.s_renderer_safe = v == 0;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let opts: [(u64, &str); 2] = [(0, "正常模式（省内存）"), (1, "安全启动（wgpu）")];
+                let cur = if self.s_renderer_safe { 1u64 } else { 0u64 };
+                if let Some(v) = adl_ui::widgets::segmented(ui, "renderer", cur, &opts) {
+                    self.s_renderer_safe = v == 1;
+                }
             }
             if dirty {
                 adl_ui::widgets::hint_was(
@@ -6405,6 +6466,14 @@ impl App {
                 );
             }
             ui.add_space(5.0);
+            #[cfg(target_os = "macos")]
+            adl_ui::widgets::hint(
+                ui,
+                "Metal 是苹果现在的图形接口，稳定、显卡驱动不会崩；OpenGL 在 macOS 上\
+                 已经被苹果弃用，只在极老的机器上才需要它。改这一项保存后会重启软件 ——\
+                 渲染方式是启动时定的，不重启换不了。",
+            );
+            #[cfg(not(target_os = "macos"))]
             adl_ui::widgets::hint(
                 ui,
                 "正常模式内存约 75 MB；安全启动约 280 MB（多出来的是显卡驱动的 DX12 那套）。\
@@ -6754,18 +6823,14 @@ impl App {
                 open_dir = true;
             }
             if open_dir {
-                let dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    .map(|d| d.join("browser-extension"));
-                match dir {
-                    Some(d) if d.exists() => {
+                match platform::extension_dir() {
+                    Some(d) => {
                         if let Err(e) = platform::open_path(&d) {
                             self.set_status(format!("打开目录失败: {e}"), true);
                         }
                     }
-                    _ => self.set_status(
-                        "开发版没有带扩展目录；装好的版本会在程序目录下放 browser-extension/",
+                    None => self.set_status(
+                        "这个包里没有带扩展目录；发布版会在程序目录下放 browser-extension/",
                         true,
                     ),
                 }
@@ -7135,15 +7200,15 @@ impl App {
 /// 缩放必须自己铺：沿四边画不可见的热区，按住时发 `BeginResize`。
 ///
 /// 热区宽度取 5px：再宽会挡住内容区的边缘控件，再窄鼠标不好瞄。
-fn resize_borders(ui: &mut egui::Ui) {
+#[cfg(target_os = "macos")]
+fn resize_borders(_ui: &mut egui::Ui) {
     // macOS 保留系统标题栏（`with_decorations(true)`），边缘缩放是 AppKit
     // 自己处理的；而且 winit 在 macOS 上把 `BeginResize` 直接实现成
     // `NotSupported`，铺了热区也只会让光标变成箭头却拖不动 —— 干脆不铺。
-    #[cfg(target_os = "macos")]
-    {
-        let _ = ui;
-        return;
-    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resize_borders(ui: &mut egui::Ui) {
     const G: f32 = 5.0;
     use egui::viewport::ResizeDirection as Dir;
 
@@ -8818,6 +8883,11 @@ fn centered_pos(ctx: &egui::Context, w: f32, h: f32, seq: u64) -> Option<egui::P
 ///
 /// 换成 `set_tooltip`：它走 `NIM_MODIFY`，图标没登记时必然返回
 /// `os error 5 (拒绝访问)`，登记了就一定成功，跟图标摆在哪无关。
+///
+/// 只在 Windows 上需要：macOS 的 `NSStatusItem` 建出来就在菜单栏，没有
+/// 「注册成功与否」这件事；而且 macOS 的 `set_tooltip` 走
+/// `NSStatusBarButton.setToolTip`，**永远成功**，拿它当判据等于恒真。
+#[cfg(windows)]
 fn tray_registered(t: &TrayIcon) -> Result<(), String> {
     t.set_tooltip(Some("ADL 下载器"))
         .map_err(|e| format!("{e}"))
@@ -9288,8 +9358,37 @@ fn main() -> eframe::Result {
             //   2. 红黄绿三个按钮是 Mac 用户的肌肉记忆，重画成方块按钮既不像
             //      也用不了（全屏/绿色按钮的行为跟 Windows 的最大化不一样）；
             //   3. 有标题栏才能双击标题栏走系统的"缩放"，那是 Mac 上的惯例。
-            .with_decorations(!cfg!(target_os = "macos")),
+            .with_decorations(cfg!(windows)),
         ..Default::default()
+    };
+
+    // 🔴 macOS 上光 `with_decorations(true)` 还是**看不到**红黄绿三个键。
+    //
+    // `egui-winit` 把这三个 `Option<bool>` 用 `unwrap_or(true)` 取反后传给
+    // winit（`egui-winit-0.37.0/src/lib.rs:2459-2462`）：
+    //   `with_title_hidden(!title_shown.unwrap_or(true))`            → 默认隐藏标题
+    //   `with_titlebar_buttons_hidden(!buttons_shown.unwrap_or(true))` → 默认隐藏三键
+    //   `with_titlebar_transparent(!titlebar_shown.unwrap_or(true))`  → 默认透明
+    // 我们不设 = None = 把标题、三键、标题栏底色全关掉。用户 m51768 报的
+    // "没有最大化/最小化/关闭按钮"就是这么来的 —— 窗口有标题栏，但标题栏是
+    // 透明的、按钮是隐藏的，看着像一块空白。
+    //
+    // 所以必须显式把这三项都设成 true。`ViewportBuilder` 是链式的，只能在
+    // 构造之后另起一次赋值；`with_*` 返回 Self，重新绑定即可。
+    #[cfg(target_os = "macos")]
+    let opts = {
+        let mut o = opts;
+        o.viewport = o
+            .viewport
+            .with_titlebar_shown(true)
+            .with_titlebar_buttons_shown(true)
+            .with_title_shown(true)
+            // 标题栏不透明、内容区从标题栏下方开始，才是 Mac 应用的样子。
+            // 设成 true 会变成"内容铺到标题栏底下"，那需要我们自己给左上角
+            // 让出三键的位置，还没做。
+            .with_fullsize_content_view(false)
+            .with_has_shadow(true);
+        o
     };
     let gui2 = gui.clone();
     logfile::log(&format!(

@@ -342,6 +342,26 @@ pub struct Manifest {
     /// 给开关但不给卸载。
     #[serde(default)]
     pub builtin_fixed: bool,
+    /// 这个插件支持哪些平台；空 = 全都支持。
+    ///
+    /// 用户 m51768：「我们的那些插件怎么说？是不是也要分类和修改一下？」——
+    /// 起因是媒体转换插件带着 `ffmpeg.exe` + 一堆 Windows DLL，在 Mac 上
+    /// 根本起不来。**这不是 bug，是插件本身只做了 Windows 一份**，界面该
+    /// 如实说出来，而不是让用户在 Mac 上点了按钮干等。
+    ///
+    /// 取值是 `rustc` 那一套平台名，写短的也行（见 `platform_ok()`）：
+    /// `windows` / `macos` / `linux`，或全名 `x86_64-pc-windows-msvc` 等。
+    ///
+    /// ```toml
+    /// platforms = ["windows"]        # 只支持 Windows（带 .exe 的插件）
+    /// platforms = ["windows", "macos"]
+    /// # 不写 = 所有平台
+    /// ```
+    ///
+    /// 为什么不做成"按文件自动推断"：插件里带什么二进制只有作者知道，
+    /// 猜出来的结论一旦错了，比不写还糟糕。
+    #[serde(default)]
+    pub platforms: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -350,6 +370,51 @@ fn default_true() -> bool {
 
 fn default_kind() -> String {
     "quickjs".to_string()
+}
+
+/// 本机的平台名，取值与 `platforms` 字段同一套词表。
+pub fn current_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+/// 一条 `platforms` 声明能不能覆盖 `want`（都已是小写）。
+///
+/// 短名走包含判断：写 `macos` 时，`aarch64-apple-darwin` 也算命中 ——
+/// 作者记不住 rustc 三元组，而插件里的 `bin/ffmpeg` 通常与指令集无关
+/// （真有架构差异时该写全名，并在 README 里说清）。
+fn platform_name_matches(decl: &str, want: &str) -> bool {
+    let d = decl.trim().to_ascii_lowercase();
+    if d.is_empty() {
+        return false;
+    }
+    match d.as_str() {
+        "windows" | "win" => want.contains("windows"),
+        "macos" | "mac" | "darwin" | "osx" => want.contains("macos") || want.contains("darwin"),
+        "linux" => want.contains("linux"),
+        _ => {
+            // 写了全名就逐字比；另外允许"架构不同但三元组尾巴相同"（作者写
+            // `x86_64-apple-darwin` 时，M 芯片的 `aarch64-apple-darwin` 也算）。
+            want == d
+                || (d.contains('-') && {
+                    let tail: Vec<&str> = d.splitn(2, '-').collect();
+                    tail.len() == 2 && want.ends_with(&format!("-{}", tail[1]))
+                })
+        }
+    }
+}
+
+/// 同 [`platform_name_matches`]，给别的 crate 用（插件市场要判断索引里的
+/// 条目能不能装在本机）。`want` 由调用方给，通常是 [`current_platform`]。
+pub fn platform_matches(decl: &str, want: &str) -> bool {
+    platform_name_matches(decl, &want.trim().to_ascii_lowercase())
 }
 
 /// 插件「信息分级」——用户 m29085：「插件的信息分级你也可以做」。
@@ -448,6 +513,30 @@ impl Manifest {
         Ok(())
     }
 
+    /// 这个插件在当前平台上能不能用。
+    ///
+    /// 没声明 `platforms` 一律算能用 —— 绝大多数纯 JS 插件确实跨平台，
+    /// 逼作者逐个列全只会让人干脆不写。声明了就只认列出来的那几个。
+    ///
+    /// 匹配是宽松的：写 `macos` 能匹配 `aarch64-apple-darwin`（我们的
+    /// 编译目标），写全名也能匹配。这样作者不用记 rustc 的三元组。
+    pub fn platform_ok(&self) -> bool {
+        self.platform_on(current_platform())
+    }
+
+    /// 给定平台名（`windows` / `macos` / `linux` 或完整 target 三元组），
+    /// 判断这个插件是否支持它。拆出来是为了让 CI 和测试能问"这个包在
+    /// Mac 上行不行"，不必真跑在 Mac 上。
+    pub fn platform_on(&self, plat: &str) -> bool {
+        if self.platforms.is_empty() {
+            return true;
+        }
+        let want = plat.to_ascii_lowercase();
+        self.platforms
+            .iter()
+            .any(|p| platform_name_matches(p, &want))
+    }
+
     /// 解析出的 hook 订阅（point, priority），跳过无法识别的点。
     pub fn hook_subscriptions(&self) -> Vec<(HookPoint, i64)> {
         let mut v = Vec::new();
@@ -536,6 +625,49 @@ fs_read = ["E:/dl"]
     fn rejects_wrong_api_version() {
         let bad = SAMPLE.replace("api_version = 1", "api_version = 99");
         assert!(Manifest::parse(&bad).is_err());
+    }
+
+    /// 没写 `platforms` 的老插件必须继续在所有平台上可用 —— 加这个字段
+    /// 不能把已经装好的插件变成"不支持当前系统"。
+    #[test]
+    fn missing_platforms_means_everywhere() {
+        let m = Manifest::parse(SAMPLE).unwrap();
+        assert!(m.platforms.is_empty());
+        for p in ["windows", "macos", "linux"] {
+            assert!(m.platform_on(p), "没声明 platforms 时 {p} 也该能用");
+        }
+    }
+
+    #[test]
+    fn platforms_limits_to_declared() {
+        // 🔴 必须插在第一个表头**之前**。写成 `SAMPLE + "\nplatforms = [...]"`
+        // 会落到 `[permissions]` 表里去（TOML 的键归属看位置不看缩进），
+        // 顶层永远读不到 —— 这个坑 `enabled_by_default` 已经踩过一次。
+        let with = SAMPLE.replace(
+            "kind = \"quickjs\"",
+            "kind = \"quickjs\"\nplatforms = [\"windows\"]",
+        );
+        let m = Manifest::parse(&with).unwrap();
+        assert_eq!(m.platforms, vec!["windows".to_string()]);
+        assert!(m.platform_on("windows"));
+        assert!(!m.platform_on("macos"));
+        assert!(!m.platform_on("linux"));
+    }
+
+    /// 短名与三元组互相认：作者写 `macos` 要能覆盖 `aarch64-apple-darwin`，
+    /// 写全名时 M 芯片与 Intel 都算命中（插件里的二进制通常与指令集无关）。
+    #[test]
+    fn platform_names_match_target_triples() {
+        assert!(platform_name_matches("macos", "aarch64-apple-darwin"));
+        assert!(platform_name_matches("macos", "macos"));
+        assert!(platform_name_matches("windows", "x86_64-pc-windows-msvc"));
+        assert!(platform_name_matches("linux", "x86_64-unknown-linux-gnu"));
+        assert!(platform_name_matches(
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin"
+        ));
+        assert!(!platform_name_matches("windows", "aarch64-apple-darwin"));
+        assert!(!platform_name_matches("", "macos"));
     }
 
     #[test]

@@ -1,13 +1,24 @@
-//! Windows 平台胶水：
-//! - 单实例（命名互斥量 `Global\ADL_SingleInstance_v1` + 命名事件唤醒）
+//! 平台胶水：
+//! - 单实例（Windows 命名互斥量 / macOS 锁文件 flock）
+//! - 唤回已经跑着的实例（Windows 命名事件 / macOS Unix 域套接字）
 //! - 系统休眠/唤醒通知（`PowerRegisterSuspendResumeNotification`，回调方式，无需窗口消息泵）
 //! - WebView2 运行时检测（缺失时降级到默认浏览器）
+//! - 开机自启（Windows 注册表 Run / macOS LaunchAgent）
+//! - 浏览器接管注册（`adl://` 协议、原生消息宿主、Edge 免确认策略）
+//! - 系统对话框（选文件夹 / 选文件，macOS 走 osascript）
 //!
-//! 这些 API 都是 Win32，非 Windows 平台上整个模块仍可编译（函数退化为空实现）。
+//! 各平台实现分别用 `#[cfg]` 包住。非 Windows 平台上 Windows 专属 API 退化为
+//! 空实现，但 macOS 的对应能力是**真的实现了**的（用户 m51768 装了 Mac 版
+//! 才发现当初全留的空桩）。
 
+#[cfg(windows)]
 use std::ffi::c_void;
 
 /// 系统电源事件（只保留我们关心的三种）。
+///
+/// 只有 Windows 那条路会构造它们；其它平台上 `register_power` 是个
+/// 直接返回 `None` 的桩，枚举本身还得留着让签名对得上。
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub enum PowerEvent {
     /// 系统即将休眠（PBT_APMSUSPEND）
@@ -18,6 +29,11 @@ pub enum PowerEvent {
     Other,
 }
 
+/// 把 Rust 字符串转成 Windows API 要的 UTF-16 + NUL 结尾。
+///
+/// 只有 `#[cfg(windows)]` 的那些函数用得到（注册表、`SHBrowseForFolderW`、
+/// 窗口枚举），非 Windows 上留着它只会吃一条 dead_code 警告。
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -151,16 +167,87 @@ pub fn release_single_instance() {
     }
 }
 
-#[cfg(not(windows))]
-pub fn release_single_instance() {}
+// ── macOS：锁文件 + flock ──
+//
+// macOS 上一直没有单实例（`acquire_single_instance` 恒返回 `Some`）。后果在
+// 浏览器接管这条路上最明显：扩展每次点下载都会 `spawn_main()` 拉一个新进程，
+// 于是每下一条就多一个 ADL 实例，各自开着 API 端口、各自一份任务表。
+//
+// 用 `File::try_lock()`（std 1.89 起稳定，底层是 `flock(LOCK_EX|LOCK_NB)`）。
+// 相比 Windows 的命名互斥量，有两点要注意：
+//
+// 1. **锁跟着文件描述符走**，不是"锁一个名字"。所以必须**一直持有**这个
+//    `File`，一旦被 Drop 锁就没了 —— 这正是 `fds` 字段存在的唯一理由。
+// 2. 锁文件本身可以一直留着（内容是空的），判断"有没有人在跑"靠锁不靠存在性。
+//    这样进程崩溃留下陈旧文件也不会挡住下次启动（内核会随 fd 关闭自动释放）。
+//
+// 为什么要 `app_data_dir()` 而不是 `%TEMP%`：本机上系统临时目录对 Rust 进程
+// 可能是拒绝访问的（DESIGN 里记过 `Os { code: 5 }`），而 data 目录一定可写
+// （`app_data_dir()` 自己做过实写探针）。
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub struct SingleInstance {
+    /// 必须一直持有 —— Drop 时锁自动释放。所以它**不是**死字段，
+    /// 哪怕一行代码都不读它。
+    #[allow(dead_code)]
+    fds: Vec<std::fs::File>,
+}
+
+#[cfg(target_os = "macos")]
+fn single_instance_locks() -> Vec<std::path::PathBuf> {
+    let dir = adl_app::config::app_data_dir();
+    vec![dir.join("adl.lock"), dir.join("adl.gui.lock")]
+}
+
+#[cfg(target_os = "macos")]
+pub fn acquire_single_instance() -> Option<SingleInstance> {
+    let mut fds = Vec::new();
+    for path in single_instance_locks() {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let f = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+        {
+            Ok(f) => f,
+            // 打不开锁文件就别把用户挡在门外 —— 宁可多开一个实例，
+            // 也不要因为权限问题让程序根本起不来。
+            Err(_) => continue,
+        };
+        // `try_lock` 失败 = 已经有实例握着锁。返回 None，主程序那边会
+        // 调 `signal_existing_instance()` 把老窗口叫出来然后自己退出。
+        if f.try_lock().is_err() {
+            return None;
+        }
+        fds.push(f);
+    }
+    Some(SingleInstance { fds })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // macOS 走整包替换，不解锁单实例（见 update::install_app_bundle）
+pub fn release_single_instance() {
+    // 自动更新用：让新进程能立刻拿到锁。这里没有全局句柄可关（锁在
+    // `SingleInstance` 里、由 App 持有），所以只能尽力把锁文件删掉 ——
+    // 删文件不影响已持有的 flock，但新进程打开同一个 inode 会竞争失败…
+    // 所以真正起作用的其实是"旧进程马上要 exit()"这件事本身。
+    let _ = std::fs::remove_file(adl_app::config::app_data_dir().join("adl.lock"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub struct SingleInstance;
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn acquire_single_instance() -> Option<SingleInstance> {
     Some(SingleInstance)
 }
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn release_single_instance() {}
 
 /// 第二个实例调用：通知第一个实例把窗口显示出来。
 #[cfg(windows)]
@@ -177,9 +264,66 @@ pub fn signal_existing_instance() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+// ── macOS：Unix 域套接字 ──
+//
+// Windows 那边用命名事件（`Global\ADL_Wakeup_v1`），macOS 上就用 domain
+// socket：第一个实例在 data 目录下 bind `adl.sock` 并 accept 循环，第二个
+// 实例连上去写一个字节就退。比 `kill(getpid(), SIGUSR1)` 可靠 —— 不需要
+// 知道对方 pid，也不会被用户的信号屏蔽搞乱。
+//
+// 🔴 bind 之前要删掉残留的 socket 文件：进程被 kill -9 时不会有人帮你清，
+//    下次 bind 会 EADDRINUSE。
+
+#[cfg(target_os = "macos")]
+fn wake_socket_path() -> std::path::PathBuf {
+    adl_app::config::app_data_dir().join("adl.sock")
+}
+
+#[cfg(target_os = "macos")]
+pub fn signal_existing_instance() -> bool {
+    use std::io::Write;
+    let path = wake_socket_path();
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) else {
+        return false;
+    };
+    s.write_all(b"w").is_ok()
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn_wakeup_listener<F>(on_wake: F)
+where
+    F: Fn() + Send + 'static,
+{
+    use std::os::unix::net::UnixListener;
+
+    let path = wake_socket_path();
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let _ = std::fs::remove_file(&path);
+    let Ok(listener) = UnixListener::bind(&path) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            // 读到东西（或对端直接关掉）都算"有人来叫"，因为第二个实例
+            // 只在"想唤出主窗口"这一个场景下才连这个 socket。
+            let _ = conn;
+            on_wake();
+        }
+    });
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn signal_existing_instance() -> bool {
     false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn spawn_wakeup_listener<F>(_on_wake: F)
+where
+    F: Fn() + Send + 'static,
+{
 }
 
 /// 第一个实例调用：起一条后台线程等待唤醒事件，收到就执行 `on_wake`。
@@ -210,26 +354,25 @@ where
     }
 }
 
-#[cfg(not(windows))]
-pub fn spawn_wakeup_listener<F>(_on_wake: F)
-where
-    F: Fn() + Send + 'static,
-{
-}
-
 // ───────────────────────── 休眠 / 唤醒 ─────────────────────────
 
+#[cfg(windows)]
 #[repr(C)]
 struct SubsParams {
     callback: Option<unsafe extern "system" fn(*const c_void, u32, *const c_void) -> u32>,
     context: *const c_void,
 }
 
+#[cfg(windows)]
 pub struct PowerRegistration {
     _handle: *mut c_void,
     _params: Box<SubsParams>,
 }
 
+#[cfg(not(windows))]
+pub struct PowerRegistration;
+
+#[cfg(windows)]
 unsafe extern "system" fn power_callback<F>(
     context: *const c_void,
     type_: u32,
@@ -393,6 +536,34 @@ pub fn open_path(dir: &std::path::Path) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(dir).spawn()?;
     }
     Ok(())
+}
+
+/// 程序自带的浏览器扩展目录（解压版，给「开发者模式 → 加载解压缩的扩展」用）。
+///
+/// 两边位置不同（用户 m51768 在 Mac 上点「打开扩展目录」报"开发版没带"）：
+/// - Windows：exe 同级 `browser-extension/`（绿色版/安装包都这么铺）；
+/// - macOS：`ADL.app/Contents/Resources/browser-extension/` —— 应用包内**只读**，
+///   但这正好是"资源"该待的地方，`codesign` 也认（安装时就在包里，不是后来
+///   写进去的，所以不会破坏签名摘要）。
+///
+/// 找不到就返回 `None`，调用方据此报状态而不是弹一个不存在的路径。
+pub fn extension_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos_dir = exe.parent()?;
+    // ADL.app/Contents/MacOS/adl-gui → Contents/Resources/browser-extension
+    #[cfg(target_os = "macos")]
+    if let Some(contents) = macos_dir.parent() {
+        let d = contents.join("Resources").join("browser-extension");
+        if d.exists() {
+            return Some(d);
+        }
+    }
+    let d = macos_dir.join("browser-extension");
+    if d.exists() {
+        Some(d)
+    } else {
+        None
+    }
 }
 
 /// 弹出系统的「选择文件夹」对话框，返回用户选中的目录。
@@ -573,6 +744,10 @@ pub fn pick_file(_title: &str, _filter: (&str, &str)) -> Option<std::path::PathB
 
 /// 自启动的注册表值名。固定成 `ADL`：用户关掉自启时我们才能准确删掉那一条，
 /// 而不是把 `HKCU\...\Run` 里的其它软件项一起扫一遍。
+///
+/// macOS 上自启走 LaunchAgent plist（`set_auto_start`），用不到这个名字；
+/// Linux 还没实现。留着 `pub` 是因为它对 Windows 那条路是语义的一部分。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const AUTO_START_VALUE: &str = "ADL";
 
 /// 开机自启命令行：带引号的 exe 绝对路径 + `--auto-start`。
@@ -684,12 +859,93 @@ pub fn set_auto_start(on: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+// ── macOS：LaunchAgent ──
+//
+// macOS 上没有注册表那一套。用户级开机自启的标准做法是往
+// `~/Library/LaunchAgents/` 放一个 plist，登录时 launchd 会把里面的程序
+// 拉起来。不需要管理员权限，也不用 `sudo launchctl`。
+//
+// 为什么不用 `SMAppService`（macOS 13+ 的官方新 API）：那是 ObjC 接口，
+// 要在 Rust 里手写 objc 消息发送，而且 `register()` 是否成功依赖应用被
+// 用户手动「登录项」里点过确认 —— 报错路径比 plist 复杂得多。plist 的
+// 代价只是"改完要等下次登录才生效"，对下载器完全够用。
+
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_LABEL: &str = "com.kralisxc.adl";
+
+#[cfg(target_os = "macos")]
+fn launch_agent_plist() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+/// macOS：`~/Library/LaunchAgents/com.kralisxc.adl.plist` 在不在。
+#[cfg(target_os = "macos")]
+pub fn auto_start_enabled() -> bool {
+    launch_agent_plist().map(|p| p.exists()).unwrap_or(false)
+}
+
+/// macOS：写 / 删 LaunchAgent plist。
+///
+/// 只写文件、不调 `launchctl`：`launchctl bootstrap` 的参数是
+/// `gui/<uid>/<label>`，拼错会静默失败，而它成功与否并不影响"下次登录
+/// 会不会自启"这件事。用户的诉求是"开机自动跑"，那个由 launchd 读
+/// `RunAtLoad` 保证。
+#[cfg(target_os = "macos")]
+pub fn set_auto_start(on: bool) -> Result<(), String> {
+    let path = launch_agent_plist().ok_or_else(|| "取不到 HOME 目录".to_string())?;
+
+    if !on {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            // 本来就没有也算成功 —— 用户要的是"结果是关的"。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("删不掉自启动项 {}：{e}", path.display())),
+        };
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("拿不到本程序的路径：{e}"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+    }
+    // `--auto-start` 让主程序知道"这次是开机拉起来的"：默认缩到菜单栏
+    // 后台跑，不把窗口盖到脸上（与 Windows 那侧同一套语义）。
+    //
+    // 🔴 路径里有空格（`/Applications/ADL 下载器.app/...`）也不能加引号：
+    //    plist 的 `<string>` 是"一个参数"，引号会变成参数的一部分。
+    let text = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{LAUNCH_AGENT_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{exe}</string>
+		<string>--auto-start</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
+"#,
+        exe = exe.display()
+    );
+    std::fs::write(&path, text).map_err(|e| format!("写不了 {}：{e}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn auto_start_enabled() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn set_auto_start(_on: bool) -> Result<(), String> {
     Err("这个平台还没有实现开机自启动".to_string())
 }
@@ -775,7 +1031,47 @@ pub fn force_show_main_window() {
     }
 }
 
-#[cfg(not(windows))]
+// ── macOS：`open` 自己那份 .app ──
+//
+// macOS 上没有 HWND 可摸。最小化 / 隐藏的窗口要靠 AppKit 的
+// `-[NSApplication unhide:]` + `activateIgnoringOtherApps:` 才能回来，而那
+// 是 ObjC 消息，得引 `objc2` 或手写 `objc_msgSend` 调用。这里退一步用
+// LaunchServices：`open <自己的 .app>` 对**已经在跑**的 app 就等价于
+// "取消隐藏 + 提到前面"，正好是我们要的语义，而且零依赖。
+//
+// 🔴 必须找到 `.app` 那一层：`current_exe()` 是
+//    `.../ADL.app/Contents/MacOS/adl-gui`，直接 `open` 这个二进制会另起一个
+//    进程（单实例锁会把它挡掉，但用户什么都看不到）。
+#[cfg(target_os = "macos")]
+pub fn force_show_main_window() {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    // 从可执行文件往上找第一个以 .app 结尾的祖先。
+    let mut app = None;
+    for anc in exe.ancestors() {
+        if anc.extension().and_then(|e| e.to_str()) == Some("app") {
+            app = Some(anc.to_path_buf());
+            break;
+        }
+    }
+    match app {
+        Some(path) => {
+            let _ = std::process::Command::new("open")
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            crate::logfile::log(&format!("[tray] force_show: open {}", path.display()));
+        }
+        // 开发时直接跑 `target/release/adl-gui`，外面没有 .app 壳。
+        // 这种情形下窗口本来就在前台（终端拉起来的），不用管。
+        None => crate::logfile::log("[tray] force_show: 不在 .app 里，跳过"),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn force_show_main_window() {}
 
 /// 主窗口现在是不是最小化状态（Windows）。
@@ -869,6 +1165,11 @@ pub fn schedule_force_show() {
 // 🔴 绿色版 / 免安装版必须调一次才会生效 —— 安装器里会调。
 
 /// 协议名（不含 `://`）。
+///
+/// Windows 靠它拼注册表路径；macOS 的同一件事写在 `Info.plist` 的
+/// `CFBundleURLTypes` 里，代码里用不到 —— 但 `native_host` 与扩展侧的
+/// 文案都拿它当"我们叫什么"的单一来源。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const URL_SCHEME: &str = "adl";
 
 /// 这个进程是不是被浏览器（`adl://` 协议）拉起的。

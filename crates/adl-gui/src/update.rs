@@ -74,10 +74,14 @@ pub struct ReleaseInfo {
     ///
     /// 这是**旧路线**（直接换 `adl-gui.exe`）用的，只有在 release 没挂安装包
     /// 时才会用到 —— 见 `setup`。
+    ///
+    /// macOS 上这条路整段不走（见 `asset()`），字段还会被解析出来但不读。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub exe: Option<(String, String, u64)>,
     /// 上面那个 exe 的官方 sha256（小写十六进制）。GitHub 从 2024 年起在
     /// assets 里给 `digest`，但老 release 可能没有 —— 那时只能直连、
     /// 不准走镜像。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub exe_sha256: Option<String>,
     /// `(文件名, 下载地址, 字节数)`：Inno Setup 打出来的安装包
     /// （`ADL-Setup-x.y.z.exe`）。
@@ -87,7 +91,18 @@ pub struct ReleaseInfo {
     /// `plugins\` 空目录，比我们自己"改个名再拷过去"完整得多。
     pub setup: Option<(String, String, u64)>,
     /// 安装包的官方 sha256，语义同 `exe_sha256`。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub setup_sha256: Option<String>,
+    /// `(文件名, 下载地址, 字节数)`：macOS 的整包 zip
+    /// （`ADL-x.y.z-macos-arm64.zip`，解开就是 `ADL.app`）。
+    ///
+    /// Mac 上没有"换个 exe"这回事 —— 一个应用就是一个 `.app` 目录，更新等于
+    /// 整包替换，所以这条和 Windows 那两条是平行的第三种资产。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub macos: Option<(String, String, u64)>,
+    /// 整包 zip 的官方 sha256，语义同上。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub macos_sha256: Option<String>,
 }
 
 impl ReleaseInfo {
@@ -96,16 +111,25 @@ impl ReleaseInfo {
     /// 顺序：安装包 → `adl-gui.exe`。返回 `(文件名, 地址, 字节数, sha256)`；
     /// 两个都没有就是 `None`（调用方退化成"打开发布页"）。
     pub fn asset(&self) -> Option<(&str, &str, u64, Option<&str>)> {
-        // 非 Windows 上不给"自动更新"这条路。
+        // macOS：更新单位是整个 `.app`，所以取那个 zip。
         //
-        // release 里挂的是 `ADL-x.y.z-macos-aarch64.zip`（整个 .app），换法
-        // 和这里完全不同：要解压、要把旧的 bundle 挪走再放新的、要保住用户
-        // 放在 `~/Library/Application Support/ADL` 的数据、还要过 Gatekeeper
-        // 的签名校验。用"改名 .old 再拷过去"那套处理 zip 只会把 .app 弄坏。
-        //
-        // 返回 None，调用方就退化成「打开发布页」—— 用户自己下载、双击、
-        // 拖进「应用程序」，这本来就是 Mac 上换掉一个 App 的正常做法。
-        #[cfg(not(windows))]
+        // 用户 m52858：「mac 的自动更新记得做好」。做法和 Windows 完全不同：
+        //   · Windows 是"关掉自己 → 跑安装器 → 安装器把新文件放回去"；
+        //   · Mac 上要"解包 → 把旧 .app 挪走 → 新 .app 放到位 → 重新拉起"。
+        //     正在运行的进程占着 bundle 里的可执行文件，但 macOS 允许把
+        //     **目录**改名（进程按 inode 记账），所以和 Windows 那套"改名再拷"
+        //     形似；区别在于是整棵树一起搬，`info_macos_install_script()` 里写。
+        #[cfg(target_os = "macos")]
+        {
+            return self
+                .macos
+                .as_ref()
+                .map(|(n, u, s)| (n.as_str(), u.as_str(), *s, self.macos_sha256.as_deref()));
+        }
+        // 非 Windows 也非 mac 的平台（Linux）没有自动更新这条路：
+        // 各家发行版的装法都不一样，硬塞一套只会把用户的安装搞坏。
+        // 返回 None，调用方退化成「打开发布页」。
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             return None;
         }
@@ -123,6 +147,11 @@ impl ReleaseInfo {
     /// 这个更新是不是一个安装包（而不是裸 exe）。
     pub fn is_setup(&self) -> bool {
         self.setup.is_some()
+    }
+
+    /// 这个更新在 Mac 上是不是"整包替换"。
+    pub fn is_app_bundle(&self) -> bool {
+        self.macos.is_some()
     }
 }
 
@@ -176,6 +205,26 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
     let exe_sha256 = sha_of(picked);
     let setup = picked_setup.map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
     let setup_sha256 = sha_of(picked_setup);
+
+    // macOS 的整包 zip：`ADL-0.3.6-macos-arm64.zip`。
+    //
+    // 只认名字里同时有 `macos` 和 `.zip` 的；release 里同时挂 x86_64 与 arm64
+    // 两个包时优先 arm64（用户要的是 M 芯片原生，Intel 那台跑 Rosetta 也能开
+    // arm64 之外的那个，但反过来不行）。脚本产出的名字是
+    // `ADL-<版本>-macos-<arch>.zip`（见 scripts/build-macos.sh）。
+    let is_macos_zip = |a: &&RawAsset| {
+        let n = a.name.to_ascii_lowercase();
+        n.ends_with(".zip") && n.contains("macos")
+    };
+    let picked_macos = raw
+        .assets
+        .iter()
+        .filter(is_macos_zip)
+        .find(|a| a.name.to_ascii_lowercase().contains("arm64"))
+        .or_else(|| raw.assets.iter().find(is_macos_zip));
+    let macos = picked_macos.map(|a| (a.name.clone(), a.browser_download_url.clone(), a.size));
+    let macos_sha256 = sha_of(picked_macos);
+
     Ok(ReleaseInfo {
         version,
         title: if raw.name.is_empty() {
@@ -189,6 +238,8 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
         exe_sha256,
         setup,
         setup_sha256,
+        macos,
+        macos_sha256,
     })
 }
 
@@ -611,16 +662,16 @@ pub async fn download_exe(
 /// 所以这里写一个小的 `.cmd` 放到更新目录里：它先**轮询我们的 PID 直到消失**，
 /// 然后才跑安装包，装完再把新程序拉起来。cmd 活在我们的进程之外，我们退出
 /// 它不受影响。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn run_setup(setup: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("拿不到当前程序路径: {e}"))?;
     let dir = cur
         .parent()
         .map(|p| p.to_path_buf())
         .ok_or_else(|| "拿不到当前程序所在目录".to_string())?;
-    let pid = std::process::id();
-
     #[cfg(windows)]
     {
+        let pid = std::process::id();
         // 脚本内容都是纯 ASCII 之外只有路径，路径用引号包住即可。
         // `ping` 当 sleep 用：`timeout` 在无控制台的子进程里会立刻报
         // "Input redirection is not supported" 并返回，退化成忙等。
@@ -679,6 +730,7 @@ pub fn run_setup(setup: &Path) -> Result<PathBuf, String> {
 ///
 /// 返回新 exe 的路径（调用方用它拉起新进程）。调用方**必须**在成功后尽快
 /// `exit`，否则新旧两个进程会抢同一个单实例锁。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn apply_update(new_exe: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("拿不到当前程序路径: {e}"))?;
     let mut old = cur.clone();
@@ -709,6 +761,18 @@ pub fn cleanup_old() {
     let Ok(cur) = std::env::current_exe() else {
         return;
     };
+    // macOS：上一次整包替换留下的 `ADL.app.old` 是个**目录**。
+    //
+    // 现在跑的是新包（`.app.old` 里的可执行文件已经不映射了），所以删得掉。
+    // 删失败也不算错 —— 下次启动再试一次。
+    #[cfg(target_os = "macos")]
+    if let Some(app) = app_bundle_of(&cur) {
+        let mut backup = app.clone();
+        backup.set_extension("app.old");
+        if backup.exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+    }
     let name = cur
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -729,13 +793,20 @@ pub fn cleanup_old() {
     if let Ok(entries) = std::fs::read_dir(update_dir()) {
         for e in entries.flatten() {
             let p = e.path();
-            let is_exe = p
+            let ext = p
                 .extension()
-                .map(|x| x.eq_ignore_ascii_case("exe"))
-                .unwrap_or(false);
-            if is_exe && p.is_file() {
+                .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            // macOS 的整包是 `.zip`（有时我们还发 `.dmg`），装完就没用了。
+            let disposable = matches!(ext.as_str(), "exe" | "zip" | "dmg");
+            if disposable && p.is_file() {
                 let _ = std::fs::remove_file(&p);
             }
+        }
+        // 解包目录（macOS 整包替换用的）也一起清掉。
+        let unpack = update_dir().join("unpack");
+        if unpack.is_dir() {
+            let _ = std::fs::remove_dir_all(&unpack);
         }
     }
 }
@@ -839,6 +910,7 @@ pub fn start_download(
 /// 这里**不**调用 `std::process::exit`：调用方（`App::ui`）还要跳过一次
 /// 自己的 `closing` 闸门、存好配置，由它来退出更安全。这个函数只负责
 /// "文件换好 + 新进程起来"。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn swap_and_spawn(new_exe: &Path) -> Result<PathBuf, String> {
     let target = apply_update(new_exe)?;
     // 🔴 先放开单实例锁，再拉新进程。
@@ -860,6 +932,175 @@ pub fn swap_and_spawn(new_exe: &Path) -> Result<PathBuf, String> {
         .spawn()
         .map_err(|e| format!("新版本已就位，但拉起失败（请手动重启）: {e}"))?;
     Ok(target)
+}
+
+#[cfg(target_os = "macos")]
+/// 从当前可执行文件往上找它所在的 `.app` 目录。
+///
+/// `ADL.app/Contents/MacOS/adl-gui` → `ADL.app`。开发时直接跑
+/// `target/release/adl-gui` 就没有 `.app`，这里返回 None，调用方
+/// （自动更新、原生消息宿主的拉起）都要能接受这个结果。
+pub fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|p| p.extension().map(|x| x == "app").unwrap_or(false))
+        .map(|p| p.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+/// 把下载下来的整包 zip 换上去，然后由调用方退出程序。
+///
+/// 和 Windows 的 `swap_and_spawn`（改名 → 拷 exe → 拉起）不一样，这里有三件
+/// 事必须绕开：
+///
+/// 1. **不能在本进程里 `open -a 新包`**。`open -a` 走 LaunchServices，而它
+///    看到"这个 bundle id 已经有一个活着的实例"时只会把那个实例提到前台，
+///    不会再起一个 —— 此刻活着的正是我们自己，于是更新做完了、界面还是旧
+///    的那一个。所以换包和拉起都交给一个独立的 shell，它先等我们退出。
+/// 2. **整个 `.app` 是更新单位**。不能像 Windows 那样只换里面的可执行文件：
+///    `Contents/_CodeSignature` 覆盖整棵树，换一个文件签名就废了，macOS 会
+///    报"已损坏"。
+/// 3. **权限位不能丢**。zip 里 `Contents/MacOS/adl-gui` 是 0755，而
+///    `std::fs::write` 建出来是 0644；丢了可执行位，新包双击就是一闪而过。
+///    所以解包时按 `unix_mode()` 逐个还原（`unzip_app` 干这个）。
+///
+/// 返回新的 `.app` 路径（只用于显示/日志 —— 真正的搬动由脚本完成）。
+pub fn install_app_bundle(zip_path: &Path) -> Result<PathBuf, String> {
+    let cur = std::env::current_exe().map_err(|e| format!("拿不到当前程序路径: {e}"))?;
+    let app = app_bundle_of(&cur).ok_or_else(|| {
+        "当前不是从 .app 里运行的，没法整包替换（请手动下载新版本）".to_string()
+    })?;
+
+    // 解包到数据目录里，**不要**解到 `.app` 旁边：那里可能是 /Applications，
+    // 中途失败会在用户眼前留一堆半成品。
+    let unpack = update_dir().join("unpack");
+    if unpack.exists() {
+        std::fs::remove_dir_all(&unpack)
+            .map_err(|e| format!("清理上次的解包目录失败: {e}"))?;
+    }
+    std::fs::create_dir_all(&unpack).map_err(|e| format!("建解包目录失败: {e}"))?;
+    let staged = unzip_app(zip_path, &unpack)?;
+
+    let mut backup = app.clone();
+    backup.set_extension("app.old");
+    let script = update_dir().join("adl-update.sh");
+    let log = update_dir().join("update.log");
+    std::fs::write(&script, MACOS_UPDATE_SH)
+        .map_err(|e| format!("写更新脚本失败（可以手动下载新版本）: {e}"))?;
+
+    // 路径全部走位置参数，不拼进脚本正文：`/Applications/My Apps/ADL.app`
+    // 这种带空格的路径拼进字符串就得做转义，漏一个引号脚本就废了。
+    use std::process::Stdio;
+    std::process::Command::new("/bin/sh")
+        .arg(&script)
+        .arg(&app)
+        .arg(&backup)
+        .arg(&staged)
+        .arg(std::process::id().to_string())
+        .arg(&log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("新版本已就位，但拉起失败（请手动重启）: {e}"))?;
+    Ok(app)
+}
+
+#[cfg(target_os = "macos")]
+/// 换包脚本。等旧进程退出 → 旧包改名 → 新包搬进去 → `open -a`。
+///
+/// 参数：`$1` 目标 .app `$2` 备份路径 `$3` 新 .app `$4` 旧进程 pid `$5` 日志。
+const MACOS_UPDATE_SH: &str = r#"#!/bin/sh
+APP="$1"; BACKUP="$2"; NEW="$3"; PID="$4"; LOG="$5"
+exec >>"$LOG" 2>&1
+echo "--- $(date) 更新 $APP"
+i=0
+while [ "$i" -lt 900 ]; do
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 0.1
+  i=$((i+1))
+done
+# 句柄关闭比进程退出晚一步；这里多等一会儿，免得搬目录时还有文件被占。
+sleep 0.5
+rm -rf "$BACKUP"
+if ! mv "$APP" "$BACKUP"; then
+  echo "旧包改名失败（目录可能只读，或需要管理员权限）"
+  exit 1
+fi
+if ! mv "$NEW" "$APP"; then
+  echo "新包搬入失败，已回滚"
+  mv "$BACKUP" "$APP"
+  exit 1
+fi
+# 旧包留到下次启动由 cleanup_old 删：此刻我们的可执行文件还映射在里面。
+touch "$APP"
+open -a "$APP"
+echo "done"
+"#;
+
+#[cfg(target_os = "macos")]
+/// 解 zip 到 `dest`，按 zip 里记录的权限位还原，然后返回里面那个 `.app`。
+fn unzip_app(zip_path: &Path, dest: &Path) -> Result<PathBuf, String> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("打不开压缩包: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip: {e}"))?;
+    for i in 0..zip.len() {
+        let mut f = zip
+            .by_index(i)
+            .map_err(|e| format!("读取压缩包第 {i} 项失败: {e}"))?;
+        let raw = f
+            .name()
+            .map_err(|e| format!("第 {i} 项文件名无效: {e}"))?
+            .replace('\\', "/");
+        let rel = raw.trim_start_matches("./");
+        if rel.is_empty() {
+            continue;
+        }
+        let Some(out) = crate::install::safe_join(dest, rel) else {
+            return Err(format!("压缩包里有过不安全的路径：{raw}"));
+        };
+        let mode = f.unix_mode().unwrap_or(0o644);
+        if f.is_dir() || rel.ends_with('/') {
+            std::fs::create_dir_all(&out)
+                .map_err(|e| format!("建目录失败 {}: {e}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("建目录失败 {}: {e}", parent.display()))?;
+        }
+        if mode & 0o170000 == 0o120000 {
+            // 符号链接：内容就是目标路径。`.app` 里 Frameworks 有时这么放。
+            let mut target = String::new();
+            f.read_to_string(&mut target)
+                .map_err(|e| format!("读链接 {raw} 失败: {e}"))?;
+            let _ = std::fs::remove_file(&out);
+            std::os::unix::fs::symlink(&target, &out)
+                .map_err(|e| format!("建链接 {} 失败: {e}", out.display()))?;
+        } else {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)
+                .map_err(|e| format!("解压 {raw} 失败: {e}"))?;
+            std::fs::write(&out, &buf).map_err(|e| format!("写 {} 失败: {e}", out.display()))?;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| format!("设置 {} 的权限失败: {e}", out.display()))?;
+        }
+    }
+
+    for e in std::fs::read_dir(dest)
+        .map_err(|e| format!("读解包目录失败: {e}"))?
+        .flatten()
+    {
+        let p = e.path();
+        if p.extension().map(|x| x == "app").unwrap_or(false) {
+            return Ok(p);
+        }
+    }
+    Err(format!(
+        "压缩包里没有 .app（解到了 {}）",
+        dest.display()
+    ))
 }
 
 #[cfg(test)]
@@ -1012,5 +1253,49 @@ mod tests {
             Some("https://gh-proxy.com/https://github.com/KralisXC/ADL/releases/download/v0.2.0/adl-gui.exe")
         );
         assert!(mirror_url("https://gh-proxy.com/", "https://example.com/a.exe").is_none());
+    }
+
+    #[test]
+    fn picks_arm64_app_bundle_over_x86_64() {
+        // release 里同时挂两个架构的包时给 M 芯片那个（用户 m52858 要的是
+        // Apple Silicon 原生；Intel 机跑 arm64 包虽然不行，但反过来 arm64 机
+        // 跑 x86_64 包只能靠 Rosetta，而且我们是分别出包的）。
+        let text = r####"{
+            "tag_name": "v0.3.6",
+            "name": "0.3.6",
+            "body": "",
+            "html_url": "https://x",
+            "assets": [
+                {"name": "ADL-0.3.6-macos-x86_64.zip", "browser_download_url": "https://x/i.zip", "size": 100},
+                {"name": "ADL-0.3.6-macos-arm64.zip", "browser_download_url": "https://x/a.zip", "size": 200},
+                {"name": "ADL-Setup-0.3.6.exe", "browser_download_url": "https://x/s.exe", "size": 300}
+            ]
+        }"####;
+        let r = parse_release(text).expect("parse");
+        // 先判 `is_app_bundle()` 再取字段：`macos` 是 Option<(String,..)>，
+        // `expect` 会把整个结构的部分所有权搬走。
+        assert!(r.is_app_bundle());
+        let (name, url, size) = r.macos.clone().expect("应该认出 macOS 整包");
+        assert_eq!(name, "ADL-0.3.6-macos-arm64.zip");
+        assert_eq!(url, "https://x/a.zip");
+        assert_eq!(size, 200);
+        // Windows 那条路不受影响，安装包仍然优先。
+        assert_eq!(r.setup.expect("setup").0, "ADL-Setup-0.3.6.exe");
+    }
+
+    #[test]
+    fn macos_asset_ignored_when_only_exe() {
+        let text = r####"{
+            "tag_name": "v0.2.0",
+            "name": "0.2.0",
+            "body": "",
+            "html_url": "https://x",
+            "assets": [
+                {"name": "adl-gui.exe", "browser_download_url": "https://x/a.exe", "size": 1024}
+            ]
+        }"####;
+        let r = parse_release(text).expect("parse");
+        assert!(r.macos.is_none());
+        assert!(!r.is_app_bundle());
     }
 }

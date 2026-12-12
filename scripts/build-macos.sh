@@ -84,6 +84,20 @@ EOF
 
 cp LICENSE "$APP/Contents/MacOS/LICENSE" 2>/dev/null || true
 
+# 浏览器扩展（解压版）：放进 Contents/Resources，给「开发者模式 → 加载解压缩
+# 的扩展」用。放在资源目录而不是 MacOS/ 是 mac 的惯例；程序用
+# `platform::extension_dir()` 去找它（用户 m51768 在 Mac 上点「打开扩展目录」
+# 报"开发版没带"，就是因为当初只往 exe 同级铺、包里压根没有）。
+#
+# 🔴 必须在 codesign 之前拷：签名要覆盖整个包，签完再往包里写会让摘要失效。
+if [ -d browser-extension ]; then
+  cp -R browser-extension "$APP/Contents/Resources/browser-extension"
+  # 解压版扩展用不上商店包里的 .zip
+  rm -f "$APP/Contents/Resources/browser-extension"/*.zip 2>/dev/null || true
+else
+  echo "警告：仓库里没有 browser-extension/，包里不带扩展"
+fi
+
 # ── 5. 临时签名 ──
 # 没有这个，Apple Silicon 上连"右键打开"都可能被拒：arm64 要求所有可执行
 # 代码至少有 ad-hoc 签名。这里用 `-` （即 ad-hoc），不解决 Gatekeeper 的
@@ -97,9 +111,58 @@ ZIP="$OUT_DIR/ADL-$VERSION-macos-$ARCH.zip"
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
+# ── 7. 安装用的 .dmg（用户 m51768：「需要在 mac 有一个安装到访达的过程」）──
+#
+# 为什么要有 dmg：zip 解出来是 `ADL.app/` 摊在下载目录里，用户得自己拖到
+# 「应用程序」——很多人不知道要拖，就在下载目录里双击运行，于是 Gatekeeper
+# 的隔离属性留在包上、`adl://` 也登记不全（LaunchServices 只认 Applications
+# 那几个标准位置）。dmg 打开后是一个干净的窗口：左边 ADL.app、右边
+# 「应用程序」文件夹的替身，拖过去就装好了。
+#
+# 不需要 Apple 开发者账号 —— 但没签名公证的包首次打开仍会被拦一次，
+# 所以窗口里附一份「首次打开」说明。
+DMG="$OUT_DIR/ADL-$VERSION-macos-$ARCH.dmg"
+STAGE="$OUT_DIR/_dmg"
+rm -rf "$STAGE" "$DMG"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/ADL.app"
+# 指向 /Applications 的软链接：用户在 Finder 里把 app 拖上去即可。
+ln -s /Applications "$STAGE/Applications"
+
+cat > "$STAGE/首次打开请看这里.txt" <<'EOF'
+ADL 下载器 —— 安装方法
+
+1. 把左边的 ADL.app 拖到右边的「Applications」（应用程序）文件夹。
+2. 第一次打开时 macOS 会提示「无法验证开发者」，这是因为我没买
+   Apple 的开发者签名证书（一年 99 美元），不是程序有问题。三种办法选一个：
+
+   · 在「应用程序」里右键点 ADL.app → 选「打开」→ 再点一次「打开」；
+   · 或者打开「系统设置 → 隐私与安全性」，往下滚到底，
+     点「仍要打开」；
+   · 或者打开「终端」执行：
+       xattr -dr com.apple.quarantine /Applications/ADL.app
+
+   只要这样放行过一次，以后双击就能直接开。
+
+3. 数据（配置、任务列表、历史、插件）都在：
+     ~/Library/Application Support/ADL/
+   换新版本时只要替换 ADL.app，这个目录不会被动。
+
+4. 卸载：把 ADL.app 拖到废纸篓，再删掉上面那个目录。
+EOF
+
+# UDZO = zlib 压缩，只读。下载体积比 zip 略大一点点，但双击就是安装窗口。
+#
+# 🔴 `-srcfolder` 必须指向"里面装着 .app 和 Applications 替身"的那一层，
+# 指向 .app 本身的话，dmg 里就只有孤零零一个 app，没有「应用程序」可拖。
+hdiutil create -volname "ADL $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+rm -rf "$STAGE"
+
 echo
 echo "完成：$ZIP"
 ls -l "$ZIP"
+echo "完成：$DMG"
+ls -l "$DMG"
 echo
 echo "校验（在 Mac 上）："
 echo "  unzip -q '$ZIP' -d /Applications"

@@ -35,6 +35,10 @@ pub fn mark_of_the_web(path: &Path, source_url: &str) {
 }
 
 /// `Zone.Identifier` 的内容。`None` 表示这串 URL 不值得写。
+///
+/// 只有 Windows 那个分支会调它，但测试在所有平台都跑，所以不能整个
+/// `#[cfg(windows)]` 掉 —— 非 Windows 上只是暂时没人用。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn zone_text(source_url: &str) -> Option<String> {
     // 规范化：解析成功就用它的字符串形式（ASCII + 百分号编码）。
     let clean = match url::Url::parse(source_url) {

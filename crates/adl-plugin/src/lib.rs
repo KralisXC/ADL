@@ -12,7 +12,9 @@ pub mod runtime;
 pub mod ui;
 
 pub use hostapi::Mode;
-pub use manifest::{HookPoint, Manifest, API_VERSION, MANIFEST_FILE};
+pub use manifest::{
+    current_platform, platform_matches, HookPoint, Manifest, API_VERSION, MANIFEST_FILE,
+};
 pub use plugin_hooks::PluginHooks;
 pub use runtime::{load_dir, load_plugin, LoadedPlugin, Job};
 

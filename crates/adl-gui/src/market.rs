@@ -97,6 +97,13 @@ struct RawEntry {
     min_api: u32,
     #[serde(default)]
     needs_trusted: bool,
+    /// 这个包支持哪些系统；空 = 全都支持。
+    ///
+    /// 索引里的插件大多是"带一套自己平台的二进制"的，市场页得在**装之前**
+    /// 就说清楚（用户 m51768 在 Mac 上装了带 `ffmpeg.exe` 的插件，装完才
+    /// 发现跑不了）。取值同 `plugin.toml` 的 `platforms`。
+    #[serde(default)]
+    platforms: Vec<String>,
 }
 
 fn default_api() -> u32 {
@@ -116,6 +123,24 @@ pub struct Entry {
     pub min_api: u32,
     /// 需要信任模式才能用（声明了 exec / 改写请求这类权限）。
     pub needs_trusted: bool,
+    /// 这个包支持的系统；空 = 全都支持。市场页据此标红「不支持当前系统」。
+    pub platforms: Vec<String>,
+}
+
+impl Entry {
+    /// 这个包在当前系统上能不能装/能不能用。
+    ///
+    /// 判定放在市场页而不是安装器里：装还是允许装（用户可能就是想先备着，
+    /// 或者把 zip 拷到另一台机器上），但界面必须说清楚。
+    pub fn platform_ok(&self) -> bool {
+        if self.platforms.is_empty() {
+            return true;
+        }
+        let want = adl_plugin::current_platform();
+        self.platforms
+            .iter()
+            .any(|p| adl_plugin::platform_matches(p, want))
+    }
 }
 
 /// 解析索引文本。
@@ -162,6 +187,7 @@ pub fn parse_index(text: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
             size_mb: e.size_mb,
             min_api: e.min_api,
             needs_trusted: e.needs_trusted,
+            platforms: e.platforms,
         });
     }
     Ok((out, skipped))

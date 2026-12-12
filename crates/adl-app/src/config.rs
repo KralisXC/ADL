@@ -100,6 +100,10 @@ pub fn app_data_dir() -> PathBuf {
 /// 这个目录能不能写（不存在就先建）。用一个探针文件实测，
 /// 而不是只看 ACL —— 有 Deny ACE、只读卷、OneDrive 占位文件这些
 /// 光看权限位判断不出来的情况太多了。
+///
+/// 只有非 macOS 的 `app_data_dir()` 会用它（那边要判断"能不能写在 exe
+/// 旁边"）；macOS 直接走 `~/Library/Application Support`，不需要探测。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn dir_writable(dir: &std::path::Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
