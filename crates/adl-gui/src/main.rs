@@ -811,6 +811,38 @@ const NOTICE_GAP: f32 = 8.0;
 /// 攒到停手 300ms 后写一次，用户感觉不到差别（已读本来也不是分秒必争的状态）。
 const NOTICE_SAVE_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// 把主窗口收起来（"缩到托盘"那个动作）。
+///
+/// 两个平台走的是**两条不同的路**，这是踩过才知道的（用户 m55231/m55285）：
+///
+/// - Windows/Linux：`Visible(false)` 就是 `ShowWindow(SW_HIDE)`，窗口还在，
+///   托盘双击再 `Visible(true)` 能原样捞回来。
+/// - macOS：`Visible(false)` 落到 winit 是 `-[NSWindow orderOut:]`
+///   （`winit platform_impl/macos/window_delegate.rs:904`），窗口从窗口列表里
+///   摘掉而 NSWindow 还活着。麻烦的是 mac 上**没有**一条可靠的路把它
+///   orderFront 回来：`ViewportCommand::Focus` 会被
+///   `focus_window` 的 `if !is_minimized && is_visible` 直接挡掉
+///   （`:1573`），`open .app` 对已经在跑的实例只做 activate 不 orderFront，
+///   点 Dock 图标也不会（eframe 根本没接 `Reopen` 事件，
+///   `winit_integration.rs` 里搜不到）。表现就是用户说的
+///   "任务栏里短暂出现 ADL 下载器，过几秒又没了，界面出不来"。
+///
+/// 所以 mac 上改用 `Minimized(true)` 缩进 Dock —— dock 图标点一下就回来，
+/// 这是 AppKit 自己处理的标准行为，不需要我们去 orderFront。
+fn hide_main_window(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    {
+        // 先真的收进 Dock，再补一个 Visible(true) 保证它是"可见但最小化"，
+        // 而不是"不可见" —— 后者就是我们刚修掉的那个死状态。
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+}
+
 /// 外部程序（转码）进度条目多久没更新就丢掉。
 ///
 /// ffmpeg 每处理一小段就写一行 `out_time_us=`，正常转码期间不会超过几秒；
@@ -2007,7 +2039,7 @@ impl eframe::App for App {
         if self.boot_hidden {
             self.boot_hidden = false;
             if self._tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                hide_main_window(ctx);
                 self.main_hidden = true;
                 logfile::log("[boot] 已缩到托盘");
             } else {
@@ -2177,7 +2209,7 @@ impl eframe::App for App {
                     }
                     "tray" => {
                         self.main_hidden = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        hide_main_window(&ctx);
                     }
                     _ => {
                         // 还没问过：弹窗让用户选，并允许记住
@@ -5129,7 +5161,7 @@ impl App {
             if action == "tray" {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.main_hidden = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                hide_main_window(ctx);
             } else {
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -8036,10 +8068,23 @@ fn install_cjk_font(ctx: &egui::Context) {
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "cjk".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
+            // macOS 自己那两套中文字体（PingFang / Hiragino）的行高比
+            // Windows 的 simhei 松，而 egui 是按 galley 的**顶部**对齐的，
+            // 结果整屏文字看着都往上飘了半个字（用户 m55285「mac版的里面的
+            // 字体好像都偏上一点」）。
+            //
+            // `FontTweak::y_offset_factor` 是"按字号比例下移"（负数上移），
+            // 正数 = 往下压。0.06 相当于 12.5 号字下移 0.75px —— 远看正合适，
+            // 再多就变成字贴着下边框。
+            //
+            // 只在 mac 上压：Windows/Linux 现在看着是正的，一起压反而坏了。
+            let data = egui::FontData::from_owned(bytes);
+            #[cfg(target_os = "macos")]
+            let data = data.tweak(egui::FontTweak {
+                y_offset_factor: 0.06,
+                ..Default::default()
+            });
+            fonts.font_data.insert("cjk".to_owned(), std::sync::Arc::new(data));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
