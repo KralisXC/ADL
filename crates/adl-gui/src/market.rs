@@ -260,6 +260,21 @@ pub async fn download_and_install(
     mirrors: &[String],
     on: Arc<std::sync::Mutex<dyn FnMut(MarketMsg) + Send>>,
 ) -> Result<String, String> {
+    // 界面已经把按钮灰掉了，这里再挡一道：`download_and_install` 还有
+    // 「命令行 / 以后别的入口」会调，29 MB 下完才被解包拒绝太浪费
+    // （用户 m54865「mac 还是可以下载 win 的插件」）。
+    // `install_zip` 里还有一道按**包内 manifest** 判的闸，两道都要。
+    if !entry.platform_ok() {
+        return Err(format!(
+            "「{}」只提供了 {} 的版本，装在这台机器上用不了。",
+            if entry.name.is_empty() {
+                entry.id.as_str()
+            } else {
+                entry.name.as_str()
+            },
+            entry.platforms.join(" / ")
+        ));
+    }
     let cache = cache_dir();
     std::fs::create_dir_all(&cache).map_err(|e| format!("建缓存目录失败: {e}"))?;
     let safe_id: String = entry

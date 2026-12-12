@@ -22,6 +22,17 @@ pub struct Installed {
     pub dir: PathBuf,
 }
 
+/// 报错里说人话的系统名。`current_platform()` 给的是 `macos`，用户看到
+/// 「在 macos 上用不了」会以为是我们内部的词，改成「这台 Mac」。
+fn platform_label() -> &'static str {
+    match adl_plugin::current_platform() {
+        "windows" => "这台 Windows 电脑",
+        "macos" => "这台 Mac",
+        "linux" => "这台 Linux 电脑",
+        _ => "这台机器",
+    }
+}
+
 /// 从 `zip_path` 安装到 `root/<id>/`，成功后删除 `zip_path`。
 pub fn install_zip(zip_path: &Path, root: &Path) -> Result<Installed, String> {
     let file = std::fs::File::open(zip_path)
@@ -52,8 +63,18 @@ pub fn install_zip(zip_path: &Path, root: &Path) -> Result<Installed, String> {
         "压缩包里没找到 plugin.toml（应该在根目录或第一层子目录里）".to_string()
     })?;
 
-    // 从那条 manifest 读出 id，用它当目标目录名。
-    let id = {
+    // 从那条 manifest 读出 id，用它当目标目录名。顺便问一句"这台机器跑得了吗"。
+    //
+    // 🔴 这道闸必须在**装之前**，不能在加载时。早先只有 `build_hooks` 里
+    // `.filter(platform_ok)` 那一道，结果是：mac 上点「安装」→ 下载 29 MB →
+    // 解包成功 → 加载器把它过滤掉 → 插件页里连一张卡片都不出现。用户看到的
+    // 是"点了安装，什么都没发生"，而盘上多了一个永远不生效的目录（用户
+    // m54865「mac 还是可以下载 win 的插件」）。
+    //
+    // 判据取**包里真正的 plugin.toml**，不看索引里的 `platforms`：索引那份是
+    // 发布方填的元数据，可以是空的（老条目就没填）、也可能与实际包不一致。
+    // 装的是什么，就以什么为准。
+    let (id, declared) = {
         let mut f = zip
             .by_index(manifest_idx)
             .map_err(|e| format!("读 plugin.toml 失败: {e}"))?;
@@ -64,8 +85,22 @@ pub fn install_zip(zip_path: &Path, root: &Path) -> Result<Installed, String> {
         // 在这里再写一遍 TOML 解析只会两边慢慢对不上。
         let m = adl_plugin::Manifest::parse(&text)
             .map_err(|e| format!("plugin.toml 解析失败: {e}"))?;
-        m.id.trim().to_string()
+        (m.id.trim().to_string(), m.platforms.clone())
     };
+
+    if !declared.is_empty() {
+        let want = adl_plugin::current_platform();
+        if !declared
+            .iter()
+            .any(|p| adl_plugin::platform_matches(p, want))
+        {
+            return Err(format!(
+                "这个插件只提供了 {} 的版本，在{}上用不了。",
+                declared.join(" / "),
+                platform_label()
+            ));
+        }
+    }
 
     // id 直接当目录名，所以要挡住 `../x` 这类。
     if id.contains('/') || id.contains('\\') || id.contains("..") {
@@ -247,6 +282,66 @@ mod tests {
         assert!(root.join("dev.test.demo/main.js").is_file());
         // 装完包要被删掉
         assert!(!zip_path.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 给别的系统打的包，装到一半才被加载器过滤掉，等于"点了安装什么都没发生"
+    /// 而盘上留一个永远不生效的目录（用户 m54865）。必须在解包之前就拒。
+    #[test]
+    fn refuses_a_package_for_another_os() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        let tmp = base.join("adl-zip-platform");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 挑一个**当前系统之外**的平台写进 manifest。
+        let other = if adl_plugin::current_platform() == "windows" {
+            "macos"
+        } else {
+            "windows"
+        };
+        let zip_path = tmp.join("p.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts: zip::write::SimpleFileOptions =
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+            use std::io::Write;
+            // 🔴 `platforms` 必须在第一个表头**之前**，否则会被解析成某个
+            // 子表的键，顶层永远读不到（TOML 坑，m12538 踩过）。
+            w.start_file("plugin.toml", opts).unwrap();
+            w.write_all(
+                format!(
+                    "id = \"dev.test.other\"\nname = \"O\"\nversion = \"1.0.0\"\n\
+                     api_version = 1\nentry = \"main.js\"\nkind = \"quickjs\"\n\
+                     platforms = [\"{other}\"]\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            w.start_file("main.js", opts).unwrap();
+            w.write_all(b"adl.onResolve(function(){ return {action:'pass'}; });")
+                .unwrap();
+            w.finish().unwrap();
+        }
+
+        let root = tmp.join("plugins");
+        std::fs::create_dir_all(&root).unwrap();
+        // `Installed` 没实现 Debug，`expect_err` 用不了，手动 match。
+        let err = match install_zip(&zip_path, &root) {
+            Ok(_) => panic!("别的系统的包不该装上"),
+            Err(e) => e,
+        };
+        assert!(err.contains(other), "报错里要说清是哪个系统的包：{err}");
+        // 目录不能留下半个
+        assert!(!root.join("dev.test.other").exists());
+        // 用户自己挑的那个 zip 不能替人删掉 —— 那是他的文件，不是我们下的
+        assert!(zip_path.exists(), "本地选的包被误删了");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
