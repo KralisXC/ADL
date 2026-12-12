@@ -53,6 +53,8 @@
 - 自动更新：读 GitHub Releases，走镜像加速，用官方 `digest` 校验后**跑安装包**（`ADL-Setup-x.y.z.exe`）来装，不原地替换 exe。安装包会顺手把 `adl://` 协议、原生消息宿主、`plugins\` 空目录和卸载信息一起理好；只有 release 没挂安装包时才退回替换 exe。
 - 挑镜像看实测吞吐而不是写死的顺序：下载前并发各拉 256 KB，谁快用谁；下载本身走分片引擎（多连接），因为镜像限的是每条连接的速度。
 - `adl://` 协议 + native messaging 宿主，浏览器没开 ADL 也能把它拉起来。
+- 接管**不只认 Edge**：Edge / Chrome / Brave / Vivaldi / Arc / Chromium 六家各写一份宿主登记，把其中任何一家设成默认浏览器都能接上。商店装的和「开发者模式 → 加载已解压」装的都支持 —— 后者的扩展 ID 是按目录绝对路径算出来的（Windows 按 UTF-16、其它系统按 UTF-8），每次启动按当前路径重算。
+- Safari 与 Firefox 不行（扩展体系不通用），设置页里直说。
 
 ### 插件
 
@@ -97,9 +99,10 @@ Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（ef
 | 渲染后端 | 默认 wgpu（走 Metal）；glow 在 macOS 上是已弃用的 OpenGL |
 | `⌘K` | 打开终端页 |
 | `adl://` | 由 `Info.plist` 的 `CFBundleURLTypes` 声明，首次打开应用时由 LaunchServices 登记 |
-| 原生消息宿主 | 写 `~/Library/Application Support/{Microsoft Edge,Google/Chrome}/NativeMessagingHosts/` |
+| 原生消息宿主 | 写 `~/Library/Application Support/<厂商>/NativeMessagingHosts/`，六家（Edge / Chrome / Chromium / Brave / Vivaldi / Arc）各一份 |
 | 托盘 | 菜单栏图标；单击（抬起）即唤醒主窗口 —— `DoubleClick` 事件是 Windows 独占的 |
-| 暂未实现 | 开机自启动、窗口最小化后的「第二实例唤醒」、电源事件（睡眠时暂停） |
+| 自动更新 | 认 release 里的 `ADL-<版本>-macos-arm64.zip`，下完验 sha256，点「重启并安装」后由一个独立 shell 等程序退出、整包替换、`open -a` 拉起 |
+| 暂未实现 | 窗口最小化后的「第二实例唤醒」、电源事件（睡眠时暂停） |
 
 包是 **ad-hoc 签名**（没有 Apple 开发者证书），所以第一次打开会被 Gatekeeper 拦一次：右键 `ADL.app` → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/ADL.app`。
 
@@ -226,7 +229,7 @@ ADL 启动后在本机起一个 HTTP 接口（首选 `127.0.0.1:17800`，被占�
 ### 不闪、不弹框
 
 - **藏掉浏览器下载界面**：`downloads.setUiOptions({enabled:false})`（需 `downloads.ui` 权限），否则即使字节没下，Edge 也已经先画出那个框了。
-- **ADL 没开也不弹确认框**：优先用 **native messaging**（`chrome.runtime.connectNative("com.kralisxc.adl")`，宿主注册在 `HKCU\Software\Microsoft\Edge\NativeMessagingHosts`），这条管道不经过任何浏览器对话框。宿主没注册上才退回 `adl://`，那条路 Chromium 一定会弹提示。
+- **ADL 没开也不弹确认框**：优先用 **native messaging**（`chrome.runtime.connectNative("com.kralisxc.adl")`，宿主登记写在 `HKCU\Software\<厂商>\NativeMessagingHosts`，Edge / Chrome / Chromium / Brave / Vivaldi / Arc 各一份），这条管道不经过任何浏览器对话框。宿主没注册上才退回 `adl://`，那条路 Chromium 一定会弹提示。
 
 ### 站点扩展
 

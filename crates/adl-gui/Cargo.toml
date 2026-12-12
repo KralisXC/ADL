@@ -71,6 +71,9 @@ hex = { workspace = true }
 # 🔴 用 `ring` 而不是 `ed25519-dalek`：ring 已经在依赖树里当 rustls 的加密后端，
 # 引它几乎没有新增编译成本；dalek 是一条全新的依赖链，本机缓存里也没有。
 ring = "0.17.14"
+# 算"解压版扩展的 id"要用 SHA-256（Chrome 就是这么定的），见
+# `platform::unpacked_extension_id`。
+sha2 = { workspace = true }
 base64 = { workspace = true }
 # 插件以 zip 压缩包分发（GitHub Releases），装完就把包删掉。
 # 🔴 default features 会拉 bzip2/lzma/ppmd/zstd/aes，那些 crate 本机缓存里没有，

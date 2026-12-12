@@ -566,6 +566,96 @@ pub fn extension_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+/// 解压版（"开发者模式 → 加载已解压的扩展"）扩展的 ID。
+///
+/// 用户 m53167：「我们这个应该怎么接管呢？在 win 上是有插件那 mac 上怎么说呢？」
+///
+/// 🔴 这是 mac 上接管失败最隐蔽的一处：解压版扩展**没有固定 id**。Chrome / Edge
+/// 会拿"扩展目录的绝对路径"算一遍 SHA-256，取前 16 字节（32 个十六进制位），
+/// 再把每个十六进制位映射成 `a`+n。所以同一个扩展换个位置就是另一个 id：
+///
+/// - Windows `E:\ADL\dist\ADL\browser-extension` → `ejmemccpkfeigjnlfljlkcmmecpnadjn`
+/// - Mac `/Applications/ADL.app/Contents/Resources/browser-extension` → 另一串
+///
+/// 而原生消息宿主的 `allowed_origins` 必须**精确**列出这个源，错一个字符浏览器
+/// 就拒绝建管道（`Access to the specified native messaging host is forbidden`）。
+/// 之前清单里只硬编码了两个 Windows 路径算出来的 id，所以从「打开扩展目录」
+/// 装进去的那份换个位置就接不上 —— mac 上必然如此。
+///
+/// 算法（Chromium `extensions/common/extension_id.cc`）：目录绝对路径（不带
+/// 结尾斜杠）→ SHA-256 → 前 16 字节 → 每半字节映射 `a`..`p`。
+///
+/// 🔴 **编码按平台分开**，这是踩过才知道的：Chromium 拿的是 `base::FilePath`，
+/// 在 Windows 上那是 UTF-16 宽字符，喂给 SHA-256 的是 **UTF-16-LE 的字节**；
+/// 在 POSIX 上是 UTF-8 字节。实测 `E:\ADL\dist\ADL\browser-extension`：
+/// - UTF-16-LE → `ejmemccpkfeigjnlfljlkcmmecpnadjn`（与浏览器里看到的 id 一致 ✅）
+/// - UTF-8      → `dfhehpelcagkhpalddeikalmpcbhddeb`（错）
+///
+/// 只按 UTF-8 算会让 Windows 上刚修好的东西又坏回去。
+pub fn unpacked_extension_id(dir: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    if s.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    #[cfg(windows)]
+    {
+        // UTF-16-LE：逐字符两个字节，小端。不能用 `to_string_lossy` 再转回去，
+        // 那样遇到非 BMP 字符会不一样；不过路径里基本不会有，保持简单。
+        for unit in s.encode_utf16() {
+            hasher.update(unit.to_le_bytes());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        hasher.update(s.as_bytes());
+    }
+    let digest = hasher.finalize();
+
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        out.push((b'a' + (b >> 4)) as char);
+        out.push((b'a' + (b & 0x0f)) as char);
+    }
+    Some(out)
+}
+
+/// 本方所有"可能是解压版扩展"的目录算出来的 id。
+///
+/// 现在只有一个（`extension_dir()` 指的那个），但接口是列表：将来若把扩展
+/// 同时铺到「程序目录」和「用户目录」两处，这里直接 push 就行，调用方不用改。
+pub fn unpacked_extension_ids() -> Vec<String> {
+    extension_dir()
+        .as_deref()
+        .and_then(unpacked_extension_id)
+        .into_iter()
+        .collect()
+}
+
+/// 原生消息宿主清单里的 `allowed_origins`。
+///
+/// = 商店版 id ＋ 解压版 id（按本机实际路径算）＋ 一个历史 id。
+///
+/// 商店 id 两个都留着：Edge 商店那份与早期内部打包那份（用户 m24576 定的、
+/// 扩展 ID 由商店分配，所以商店换号时要在这里补一条）。
+pub fn native_host_origins() -> Vec<String> {
+    let mut v: Vec<String> = vec![
+        // 商店版（Edge Add-ons 分配的 id）。
+        "chrome-extension://ojmgmjjeikafpmldfmlebakickaknmoe/".to_string(),
+        // 早期内部打包/CI 产物算出来的 id，老用户机器上可能还装着。
+        "chrome-extension://ejmemccpkfeigjnlfljlkcmmecpnadjn/".to_string(),
+    ];
+    for id in unpacked_extension_ids() {
+        let o = format!("chrome-extension://{id}/");
+        if !v.contains(&o) {
+            v.push(o);
+        }
+    }
+    v
+}
+
 /// 弹出系统的「选择文件夹」对话框，返回用户选中的目录。
 ///
 /// 🔴 **这个函数会阻塞到用户选完为止**（`SHBrowseForFolderW` 是模态的）。
@@ -632,15 +722,73 @@ pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// 把一段文本变成 AppleScript 字符串字面量（含两边的引号）。
+///
+/// 只需要处理反斜杠和双引号：AppleScript 的字符串转义就这两个，换行之类
+/// 我们的提示语里不会有。不转义会直接语法错 —— 而 `osascript` 语法错和
+/// "用户点了取消"返回的都是非 0 退出码，界面上的表现就是"点了没反应"。
+#[cfg(target_os = "macos")]
+fn applescript_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// macOS 侧用 `osascript` 调系统的选择目录面板。
 ///
 /// 同样会阻塞（等用户点完），调用方照 Windows 那套丢线程里。
+///
+/// 为什么不用 `NSOpenPanel`（那才是纯原生做法）：那要引 objc2/appkit 一整套
+/// Objective-C 绑定，为一个目录选择框不值得。`choose folder` 由 osascript
+/// 自己弹 NSOpenPanel 实现，观感与系统完全一致。
+///
+/// 🔴 三点只有 mac 上才成立的事实（都是踩过才知道的）：
+///
+/// 1. `choose folder` / `choose file` 属于 **Standard Additions**，是 osascript
+///    进程内实现，**不会**向 Finder 发 Apple Event —— 所以不需要用户去
+///    「隐私与安全性 → 自动化」里授权。Info.plist 里的
+///    `NSAppleEventsUsageDescription` 是给别的地方（将来若要
+///    `tell application "Finder" to reveal`）留的，缺了也不影响这里。
+/// 2. 必须带 `default location`。不带的话面板会开在 osascript 的当前目录
+///    （对从 Finder 双击起的 .app 来说是 `/`），用户每次都得从头点进去。
+/// 3. 必须先把 osascript 自己提到前台（`tell me to activate`）。我们是在
+///    后台线程里拉起的子进程，面板会开在其它窗口后面 —— 用户以为"按钮坏了"。
+///    单独一次调用来做这件事，失败了也不影响后面的选择（`activate` 返回错误
+///    的概率极低，但不能让它带崩整条命令）。
 #[cfg(target_os = "macos")]
-pub fn pick_folder(_title: &str) -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new("osascript")
-        .args(["-e", "POSIX path of (choose folder)"])
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    // 先把 osascript 提到前台。结果不管 —— 失败也照常弹面板。
+    let _ = std::process::Command::new("osascript")
+        .args(["-e", "tell me to activate"])
+        .output();
+
+    // 默认位置给「下载」：这个按钮绝大多数时候就是用来选下载目录的。
+    // `path to downloads folder` 同样是 Standard Additions，拿不到时
+    // （极少见，比如被 MDM 改过）退回不带默认位置的写法。
+    let quoted = applescript_string(title);
+    let with_default = format!(
+        "POSIX path of (choose folder with prompt {quoted} default location (path to downloads folder))"
+    );
+    let plain = format!("POSIX path of (choose folder with prompt {quoted})");
+
+    let mut out = std::process::Command::new("osascript")
+        .args(["-e", &with_default])
         .output()
         .ok()?;
+    if !out.status.success() {
+        out = std::process::Command::new("osascript")
+            .args(["-e", &plain])
+            .output()
+            .ok()?;
+    }
     if !out.status.success() {
         // 用户点了取消，osascript 会以非 0 退出，这不是错误。
         return None;
@@ -717,13 +865,45 @@ pub fn pick_file(title: &str, filter: (&str, &str)) -> Option<std::path::PathBuf
 }
 
 /// macOS 侧用 `osascript` 调系统的选择文件面板（同样阻塞）。
+///
+/// `filter` 的语义与 Windows 那份对齐：`(描述, 扩展名不带点)`。mac 上
+/// `choose file` 只认扩展名列表（`of type {"zip"}`），描述串用不上 ——
+/// 但也不能直接丢掉：面板标题里会带上它，否则用户看到的是一个没有上下文的
+/// "选择文件"。
+///
+/// 🔴 `default location` 给「下载」：插件压缩包基本都是从浏览器下来的，
+/// 让人从 `/` 开始点进去是没必要的折磨。同理先 `activate` 避免面板被挡。
 #[cfg(target_os = "macos")]
-pub fn pick_file(_title: &str, _filter: (&str, &str)) -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new("osascript")
-        .args(["-e", "POSIX path of (choose file)"])
+pub fn pick_file(title: &str, filter: (&str, &str)) -> Option<std::path::PathBuf> {
+    let _ = std::process::Command::new("osascript")
+        .args(["-e", "tell me to activate"])
+        .output();
+
+    let quoted = applescript_string(title);
+    // 扩展名列表："zip" → {"zip"}。空扩展名（调用方传 ""）就不限类型。
+    let types = if filter.1.is_empty() {
+        String::new()
+    } else {
+        format!(" of type {{{}}}", applescript_string(filter.1))
+    };
+    let with_default = format!(
+        "POSIX path of (choose file with prompt {quoted}{types} default location (path to downloads folder))"
+    );
+    let plain = format!("POSIX path of (choose file with prompt {quoted}{types})");
+
+    let mut out = std::process::Command::new("osascript")
+        .args(["-e", &with_default])
         .output()
         .ok()?;
     if !out.status.success() {
+        // `default location` 拿不到时（少见）退回不带默认位置的写法。
+        out = std::process::Command::new("osascript")
+            .args(["-e", &plain])
+            .output()
+            .ok()?;
+    }
+    if !out.status.success() {
+        // 取消 / 或两次都语法错，统一当"没选"。
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1377,17 +1557,18 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
     let manifest_path = dir.join(format!("{name}.json"));
 
     // `allowed_origins` 必须精确列出扩展的源，不能用通配。
-    // 商店版与解压版 id 不同，两个都写；换目录后解压版 id 会变，
-    // 设置页的「修复」按钮会带着当前 id 再调一次这里。
+    //
+    // 🔴 解压版扩展的 id 是**按路径算出来的**（见 `unpacked_extension_id`），
+    // 所以不能只写死两个已知 id：同一个扩展放在 Windows 的 `dist\ADL\` 和放在
+    // mac 的 `.app` 里，算出来是两串完全不同的东西。这里每次启动都按**当前**
+    // 实际路径重算一遍，用户换目录 / 换系统都能接上。
+    let origins = native_host_origins();
     let manifest = serde_json::json!({
         "name": name,
         "description": "ADL 下载器原生消息宿主",
         "path": exe,
         "type": "stdio",
-        "allowed_origins": [
-            "chrome-extension://ojmgmjjeikafpmldfmlebakickaknmoe/",
-            "chrome-extension://ejmemccpkfeigjnlfljlkcmmecpnadjn/"
-        ]
+        "allowed_origins": origins
     });
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("序列化清单失败: {e}"))?;
@@ -1397,41 +1578,73 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
             .map_err(|e| format!("写不了 {}: {e}", manifest_path.display()))?;
     }
 
-    let sub = wide(&format!(
-        "Software\\Microsoft\\Edge\\NativeMessagingHosts\\{name}"
-    ));
-    let mut key = std::ptr::null_mut();
-    let rc = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            sub.as_ptr(),
-            0,
-            std::ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            std::ptr::null(),
-            &mut key,
-            std::ptr::null_mut(),
-        )
-    };
-    if rc != 0 {
-        return Err(format!("建不了原生宿主注册项（错误码 {rc}）"));
-    }
-    let data = wide(&manifest_path.display().to_string());
+    // 每个 Chromium 系浏览器都从自己名下的注册表项里找原生宿主，清单文件
+    // 只有一份，注册项要逐家写。
+    //
+    // 原来只写了 Edge。用户 m53167 问「不用 Edge 的默认浏览器怎么接管」，
+    // 那问题不止在 mac —— Windows 上把 Chrome 设成默认浏览器的人一样接不上。
+    // 这几家（Brave / Vivaldi / Chromium）的项名是厂商自己固定的，写下去
+    // 没装的浏览器只是留了个没人读的注册表项，无害。
+    const VENDORS: [&str; 6] = [
+        "Microsoft\\Edge",
+        "Google\\Chrome",
+        "Chromium",
+        "BraveSoftware\\Brave-Browser",
+        "Vivaldi",
+        "Arc",
+    ];
+    let manifest_text = manifest_path.display().to_string();
+    let data = wide(&manifest_text);
     let bytes = data.len() * std::mem::size_of::<u16>();
-    let rc2 = unsafe {
-        RegSetValueExW(
-            key,
-            std::ptr::null(),
-            0,
-            REG_SZ,
-            data.as_ptr() as *const u8,
-            bytes as u32,
-        )
-    };
-    unsafe { RegCloseKey(key) };
-    if rc2 != 0 {
-        return Err(format!("写原生宿主注册值失败（错误码 {rc2}）"));
+    let mut wrote = 0usize;
+    let mut last_err = String::new();
+    for vendor in VENDORS {
+        let sub = wide(&format!(
+            "Software\\{vendor}\\NativeMessagingHosts\\{name}"
+        ));
+        let mut key = std::ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            last_err = format!("建不了原生宿主注册项（{vendor}，错误码 {rc}）");
+            continue;
+        }
+        let rc2 = unsafe {
+            RegSetValueExW(
+                key,
+                std::ptr::null(),
+                0,
+                REG_SZ,
+                data.as_ptr() as *const u8,
+                bytes as u32,
+            )
+        };
+        unsafe { RegCloseKey(key) };
+        if rc2 != 0 {
+            last_err = format!("写原生宿主注册值失败（{vendor}，错误码 {rc2}）");
+            continue;
+        }
+        wrote += 1;
+    }
+    if wrote == 0 {
+        // 一家都没写成才是真失败；至少 Edge 那项一定要通（Edge 是 Windows
+        // 自带浏览器，项一定建得出来）。
+        return Err(if last_err.is_empty() {
+            "没能给任何浏览器注册原生宿主".to_string()
+        } else {
+            last_err
+        });
     }
     Ok(())
 }
@@ -1452,21 +1665,37 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
         "description": "ADL 下载器原生消息宿主",
         "path": exe,
         "type": "stdio",
-        "allowed_origins": [
-            "chrome-extension://ojmgmjjeikafpmldfmlebakickaknmoe/",
-            "chrome-extension://ejmemccpkfeigjnlfljlkcmmecpnadjn/"
-        ]
+        // 🔴 这里的 id 与 Windows 那份**不是同一串**：解压版扩展的 id 是按
+        // 扩展目录路径算 SHA-256 得来的（`unpacked_extension_id`），mac 上
+        // 路径是 `/Applications/ADL.app/Contents/Resources/browser-extension`，
+        // 算出来完全是另一个。写死 Windows 那串等于 mac 永远接不上。
+        "allowed_origins": native_host_origins()
     });
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("序列化清单失败: {e}"))?;
 
     let home = std::env::var("HOME").map_err(|_| "取不到 HOME".to_string())?;
     let support = std::path::PathBuf::from(home).join("Library/Application Support");
-    // Edge 和 Chrome 各写一份：同一个 json，两边都认。写失败不算致命 ——
-    // 用户可能只装了其中一个浏览器，另一个目录建不出来是正常的。
+    // 每个 Chromium 系浏览器各有自己的目录，清单内容完全一样。
+    //
+    // 用户 m53167：「如果 mac 用户用的不是 edge 用的是默认浏览器呢，这个怎么
+    // 接管？」—— 那些能跑同一个扩展的浏览器（Chrome / Brave / Vivaldi / Arc
+    // / Chromium）就在这里逐个铺一遍，谁装了谁就能接上；没装的那个目录建不
+    // 出来是正常的，不算失败。
+    //
+    // Safari 不在这个名单里，也**不能**加：它不支持 nativeMessaging，扩展
+    // 体系是另一套（Safari Web Extensions，需 Xcode 打包签名分发）。
+    const VENDORS: [&str; 6] = [
+        "Microsoft Edge",
+        "Google/Chrome",
+        "Chromium",
+        "BraveSoftware/Brave-Browser",
+        "Vivaldi",
+        "Arc",
+    ];
     let mut wrote = 0usize;
     let mut last_err = String::new();
-    for vendor in ["Microsoft Edge", "Google/Chrome"] {
+    for vendor in VENDORS {
         let dir = support.join(vendor).join("NativeMessagingHosts");
         if std::fs::create_dir_all(&dir).is_err() {
             continue;
@@ -1665,4 +1894,88 @@ pub fn url_scheme_registered() -> bool {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn register_url_scheme() -> Result<(), String> {
     Err("这个平台还没有实现 adl:// 协议注册".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 解压版扩展 id 的算法必须与 Chromium 逐字节一致，否则原生消息宿主
+    /// 的 `allowed_origins` 对不上，浏览器直接拒绝建管道 —— 而且报错发生在
+    /// 浏览器侧，我们这边什么都看不到，只能靠这个测试钉住。
+    ///
+    /// 两边的期望值都是在真机上抓出来的：Windows 那串是浏览器
+    /// `edge://extensions` 里显示的 id，mac 那串由 `probe/eid.py` 按
+    /// POSIX 分支算出来（mac 上编码是 UTF-8）。
+    #[test]
+    fn unpacked_extension_id_matches_chromium() {
+        // Windows：路径按 UTF-16-LE 喂给 SHA-256。
+        #[cfg(windows)]
+        {
+            let p = std::path::Path::new(r"E:\ADL\dist\ADL\browser-extension");
+            assert_eq!(
+                unpacked_extension_id(p).as_deref(),
+                Some("ejmemccpkfeigjnlfljlkcmmecpnadjn"),
+                "Windows 上必须用 UTF-16-LE 的字节算，用 UTF-8 会得到 dfhehpel…"
+            );
+        }
+        // macOS / Linux：路径按 UTF-8 喂给 SHA-256。
+        #[cfg(not(windows))]
+        {
+            let p = std::path::Path::new(
+                "/Applications/ADL.app/Contents/Resources/browser-extension",
+            );
+            assert_eq!(
+                unpacked_extension_id(p).as_deref(),
+                Some("kblcfgeiofehapadjhkapmlhamlobcpf")
+            );
+        }
+    }
+
+    /// 结尾斜杠不能影响结果：用户手填路径、或 `Path::join` 出来带尾斜杠，
+    /// 都得算出同一个 id，否则同一个扩展装两遍会是两个身份。
+    #[test]
+    fn unpacked_extension_id_ignores_trailing_separator() {
+        #[cfg(windows)]
+        let (a, b) = (
+            std::path::Path::new(r"E:\ADL\dist\ADL\browser-extension"),
+            std::path::Path::new(r"E:\ADL\dist\ADL\browser-extension\"),
+        );
+        #[cfg(not(windows))]
+        let (a, b) = (
+            std::path::Path::new("/Applications/ADL.app"),
+            std::path::Path::new("/Applications/ADL.app/"),
+        );
+        assert_eq!(unpacked_extension_id(a), unpacked_extension_id(b));
+    }
+
+    /// 空目录名不该算出 id（返回 None 让调用方跳过），而不是给一串
+    /// SHA-256 空输入的固定结果 —— 那个 id 谁都对不上，纯属噪声。
+    #[test]
+    fn unpacked_extension_id_rejects_empty() {
+        assert_eq!(unpacked_extension_id(std::path::Path::new("")), None);
+    }
+
+    /// `allowed_origins` 里商店 id 与历史 id 必须在，解压版 id 追加在后面
+    /// 且不重复。清单里少一条商店 id 就等于让装了商店版的用户接管失败。
+    #[test]
+    fn native_host_origins_keeps_store_ids() {
+        let v = native_host_origins();
+        assert!(v
+            .iter()
+            .any(|o| o.contains("ojmgmjjeikafpmldfmlebakickaknmoe")));
+        assert!(v
+            .iter()
+            .any(|o| o.contains("ejmemccpkfeigjnlfljlkcmmecpnadjn")));
+        // 每条都以 chrome-extension:// 开头、以 / 结尾 —— Chromium 认这个格式。
+        for o in &v {
+            assert!(o.starts_with("chrome-extension://"), "{o}");
+            assert!(o.ends_with('/'), "{o}");
+        }
+        // 去重：同一个 id 出现两次浏览器不会报错，但说明拼接逻辑有 bug。
+        let mut sorted = v.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), v.len(), "allowed_origins 里有重复项: {v:?}");
+    }
 }

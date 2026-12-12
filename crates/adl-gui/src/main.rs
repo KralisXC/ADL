@@ -6835,6 +6835,64 @@ impl App {
                     ),
                 }
             }
+
+            // ── 哪些浏览器能被接管 ──
+            //
+            // 用户 m53167：「如果 mac 用户使用的不是 edge 用的是默认浏览器呢，
+            // 这个怎么接管？」—— 这个问题的答案不是"我们再多写点代码"，而是
+            // "那个浏览器根本不允许"，得如实说清楚，否则用户会一直以为是
+            // 我们没做好。
+            ui.add_space(12.0);
+            adl_ui::widgets::hairline(ui);
+            ui.add_space(8.0);
+            adl_ui::widgets::section_title(ui, "哪些浏览器能被接管");
+            ui.add_space(4.0);
+
+            if cfg!(target_os = "macos") {
+                // mac 上的默认浏览器就是 Safari，而 Safari **跑不了**这个扩展：
+                // 它不支持 MV3 的后台 service worker，也不支持 nativeMessaging。
+                // Safari 扩展是另一套体系（Safari Web Extensions，要用 Xcode
+                // 打包、用 App Store 或公证分发），换过去等于再做一个产品。
+                ui.label(
+                    egui::RichText::new("Safari 不行 —— 这个扩展用不了。")
+                        .size(12.5)
+                        .color(pal().danger),
+                );
+                adl_ui::widgets::hint(
+                    ui,
+                    "mac 的默认浏览器是 Safari，它不支持扩展的后台服务进程，也不支持程序之间的\
+                     本地通道。要做 Safari 版就得用 Xcode 另写一套并在 App Store 分发，是另一个产品。",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Edge / Chrome / Brave / Vivaldi / Arc 可以。")
+                        .size(12.5)
+                        .color(ink()),
+                );
+                adl_ui::widgets::hint(
+                    ui,
+                    "这些都是 Chromium 内核，同一份扩展通用。装好之后把它们设成默认浏览器，\
+                     点下载就会被接管 —— 是否默认只影响「你用哪个浏览器点下载」，不影响接管本身。",
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Edge / Chrome / Brave / Vivaldi 都可以。")
+                        .size(12.5)
+                        .color(ink()),
+                );
+                adl_ui::widgets::hint(
+                    ui,
+                    "同一份 Chromium 扩展通用。装好之后设成默认浏览器即可，\
+                     是否默认不影响接管本身。",
+                );
+                ui.add_space(6.0);
+                // Firefox 的扩展体系不同（WebExtensions 但用 moz-extension:// 源、
+                // 且后台脚本是常驻页面不是 service worker），我们没做。
+                adl_ui::widgets::hint_was(
+                    ui,
+                    "Firefox 目前不行：它的扩展格式与 Chromium 不通用，还没做适配。",
+                );
+            }
         });
     }
 
@@ -9171,10 +9229,14 @@ fn main() -> eframe::Result {
 
     // 上面那条策略在多数机器上写不进去（`HKCU\Software\Policies` 常被 ACL
     // 锁成只读，本机就是），所以真正的主力是 native messaging：扩展直接和
-    // 这个 exe 开管道，压根不经过协议对话框。注册项在
-    // `HKCU\Software\Microsoft\Edge\NativeMessagingHosts`，不需要管理员。
+    // 这个 exe 开管道，压根不经过协议对话框。
+    //
+    // 注册项要逐家写（`HKCU\Software\<厂商>\NativeMessagingHosts\`）：每套
+    // Chromium 内核的浏览器只认自己那一项。用户 m53167 问的"不用 Edge 的
+    // 默认浏览器怎么接管"，答案就在这儿 —— 装了 Chrome / Brave 且设成默认
+    // 浏览器的人，也得能接上。registry 写法见 `platform::register_native_host`。
     match platform::register_native_host(native_host::HOST_NAME) {
-        Ok(()) => logfile::log("[browser] 原生消息宿主已注册"),
+        Ok(()) => logfile::log("[browser] 原生消息宿主已注册（已装的 Chromium 系浏览器都认）"),
         Err(e) => logfile::log(&format!("[browser] 注册原生消息宿主失败: {e}")),
     }
     let gui = Arc::new(Gui {

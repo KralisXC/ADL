@@ -59,5 +59,46 @@
 
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License · KralisXC</string>
+
+	<!-- ── 隐私权限说明（TCC）─────────────────────────────────────────
+	     用户 m53167：「我们现在 mac 运行会报警，分享给别人的时候我们应该要补全
+	     info.plist 里面的权限说明」。
+
+	     这几个 key 不是"填了更好看"，是**必须填**：macOS 14 起，访问受保护
+	     资源时**没有对应说明串的应用会被系统直接终止**（不是弹个框问一下，
+	     是杀掉），而且失败发生在看不到的地方 —— 用户只知道"点了按钮闪一下
+	     就没了"。填上之后才是正常的"要不要允许"对话框。
+
+	     🔴 NSAppleEventsUsageDescription 尤其关键：我们的「选择文件夹」走的是
+	        `osascript -e 'choose folder'`，那是向 Finder 发 Apple Event。
+	        没有这一条，用户点「选择…」必然失败。 -->
+
+	<!-- 发 Apple Event 给 Finder（选目录面板、在访达里定位文件）。 -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>选择保存目录、或者在访达里显示下载好的文件时，需要请系统面板代为打开。</string>
+
+	<!-- 默认下载目录就是系统的「下载」文件夹。 -->
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>下载的文件默认保存到「下载」文件夹。</string>
+
+	<!-- 下面三条是"用户可以自己把下载目录改到这些地方"，改到了就要能读能写。 -->
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>你可以把下载目录设成「文稿」文件夹里的位置。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>你可以把下载目录设成「桌面」。</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>你可以把下载目录设到 U 盘或移动硬盘上。</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>你可以把下载目录设到网络共享位置。</string>
+
+	<!-- ── 发行相关 ──────────────────────────────────────────────────
+	     显式声明"这是前台应用"：不写的话某些启动路径下 Dock 图标不出现，
+	     而我们是靠托盘+主窗口的。（LSApplicationCategoryType 上面已经有了，
+	     plist 里重复的键后者覆盖前者，但别给自己埋坑。） -->
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<!-- 不要自动加"深色模式"强制外观：界面配色是我们自己画的。 -->
+	<key>NSRequiresAquaSystemAppearance</key>
+	<false/>
 </dict>
 </plist>

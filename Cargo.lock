@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "adl-app"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "adl-core",
  "adl-plugin",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "adl-builtin"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "adl-core",
  "serde_json",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "adl-core"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "adl-gui"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "adl-app",
  "adl-builtin",
@@ -168,6 +168,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tray-icon",
  "windows-sys 0.61.2",
@@ -176,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "adl-plugin"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "adl-core",
  "base64 0.22.1",
@@ -191,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "adl-ui"
-version = "0.3.6"
+version = "0.3.8"
 dependencies = [
  "egui",
 ]
