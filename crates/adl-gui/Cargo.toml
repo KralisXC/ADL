@@ -104,3 +104,38 @@ embed-resource = "3.0.12"
 # 注意这张表必须放在文件最后 —— 表头之后的裸依赖都会并进这张表。
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 tray-icon = { version = "0.25.1", default-features = false, features = ["ksni"] }
+
+# macOS：选目录 / 选文件要用原生 `NSOpenPanel`。
+#
+# 之前那版是 `osascript -e "choose folder ..."`，问题很显眼（用户 m53827：
+# "弹窗会很慢，而且是英文"）：每条命令一个进程、为拿默认目录和兜底要连开
+# 三次，冷启动几百毫秒；而且面板是 osascript 那个进程弹的，按钮文案不跟
+# 系统语言走。自己弹 `NSOpenPanel` 就没这些事。
+#
+# 为什么 feature 列这么长：objc2-app-kit 的 `NSOpenPanel` 类型本身带
+# `#[cfg(all(feature = "NSPanel", "NSResponder", "NSSavePanel", "NSWindow"))]`，
+# 它的 `openPanel()` 还在这之上要这些父类；`runModal()` 与
+# `NSModalResponseOK` 另有一层 `NSApplication` 门。少一个都编译不过。
+#
+# 🔴 不引 `objc2-uniform-type-identifiers`：新版 API 是
+# `setAllowedContentTypes`（要 UTType），而 `setAllowedFileTypes` 只是标了
+# deprecated、仍然有效，扩展名过滤够用，不值得为它多一条依赖链。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSString",
+    "NSURL",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSSavePanel",
+    "NSWindow",
+] }
+# 把选择面板的活搬回主线程（`runModal` 是应用模态的，后台线程弹会崩）。
+dispatch2 = "0.3.1"

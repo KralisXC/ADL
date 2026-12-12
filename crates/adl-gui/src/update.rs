@@ -35,12 +35,21 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 struct RawRelease {
     #[serde(default)]
     tag_name: String,
+    /// 发布标题。**可以是 `null`** —— 发 release 时标题留空就是这个值。
     #[serde(default)]
-    name: String,
+    name: Option<String>,
+    /// 🔴 这个字段必须是 `Option<String>`，不能是 `String`。
+    ///
+    /// `#[serde(default)]` 只在键**缺失**时兜底；GitHub 对"没写正文的 release"
+    /// 发的是 `"body": null`，那仍然要反序列化成 `String` → 整条解析报
+    /// `invalid type: null, expected a string at line 222 column 14`（用户
+    /// m53827 在 mac 上检查更新撞到的就是这个，v0.3.8 恰好没写正文）。
+    /// 同理，凡是 GitHub 可能给 null 的字段（`name`、`html_url` 理论上也可能）
+    /// 都别用裸 `String`。
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
-    html_url: String,
+    html_url: Option<String>,
     #[serde(default)]
     assets: Vec<RawAsset>,
 }
@@ -227,13 +236,14 @@ pub fn parse_release(text: &str) -> Result<ReleaseInfo, String> {
 
     Ok(ReleaseInfo {
         version,
-        title: if raw.name.is_empty() {
-            raw.tag_name.clone()
-        } else {
-            raw.name.clone()
+        title: match raw.name {
+            Some(n) if !n.trim().is_empty() => n,
+            _ => raw.tag_name.clone(),
         },
-        notes: raw.body,
-        page: raw.html_url,
+        notes: raw.body.unwrap_or_default(),
+        // 发布页地址也可能是 null（draft 转换、API 变更都可能），只当提示用，
+        // 缺了就让「打开发布页」按钮自己判断空串。
+        page: raw.html_url.unwrap_or_default(),
         exe,
         exe_sha256,
         setup,
@@ -1281,6 +1291,28 @@ mod tests {
         assert_eq!(size, 200);
         // Windows 那条路不受影响，安装包仍然优先。
         assert_eq!(r.setup.expect("setup").0, "ADL-Setup-0.3.6.exe");
+    }
+
+    #[test]
+    fn null_fields_do_not_kill_the_whole_parse() {
+        // GitHub 对"没写标题/正文/发布页"的 release 发的是 `null` 而不是空串。
+        // 裸 `String` 遇到 null 会让整条反序列化失败，界面上显示的就是
+        // 「发布信息不是合法 JSON: invalid type: null, expected a string at
+        // line 222 column 14」—— 用户看到这句话只会以为更新功能坏了。
+        // 三个可能为 null 的字符串字段（`name`/`body`/`html_url`）都必须能兜住。
+        let text = r#"{
+            "tag_name": "v0.3.9",
+            "name": null,
+            "body": null,
+            "html_url": null,
+            "assets": []
+        }"#;
+        let r = parse_release(text).expect("null 字段不该让解析失败");
+        assert_eq!(r.version, "0.3.9");
+        // 标题退回 tag（去掉 v 之前那串原文），正文与发布页退回空串。
+        assert_eq!(r.title, "v0.3.9");
+        assert_eq!(r.notes, "");
+        assert_eq!(r.page, "");
     }
 
     #[test]

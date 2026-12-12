@@ -3374,11 +3374,22 @@ impl App {
         let cy = band.center().y;
 
         // 折叠/展开侧栏
+        //
+        // 🔴 位置按平台分左右，因为窗口按钮已经分了左右：
+        //   Windows —— 无边框，三键自绘在**右**边（见下面），折叠键留在最左；
+        //   macOS   —— 系统标题栏，红黄绿在**左**上角，折叠键必须在**右**边，
+        //              否则会和红黄绿挤在同一角（用户 m53917：「保留系统的，
+        //              但是我们这个收起怎么放呢在mac上，放在右边吗？」)。
+        //              这个 band 在 mac 上是系统标题栏**下方**那一条，右边空着
+        //              正好放它。
         let tw = 34.0;
-        let toggle_rect = egui::Rect::from_center_size(
-            egui::pos2(band.left() + tw / 2.0, cy),
-            egui::vec2(tw, band.height().min(34.0)),
-        );
+        let th = band.height().min(34.0);
+        #[cfg(target_os = "macos")]
+        let toggle_x = band.right() - tw / 2.0;
+        #[cfg(not(target_os = "macos"))]
+        let toggle_x = band.left() + tw / 2.0;
+        let toggle_rect =
+            egui::Rect::from_center_size(egui::pos2(toggle_x, cy), egui::vec2(tw, th));
         if adl_ui::widgets::sidebar_toggle(ui, toggle_rect, self.sidebar_collapsed) {
             self.sidebar_collapsed = !self.sidebar_collapsed;
             let mut cfg = self.gui.cfg.lock().unwrap();
@@ -3405,15 +3416,23 @@ impl App {
         let max_rect = close_rect.translate(egui::vec2(-bw, 0.0));
         let min_rect = max_rect.translate(egui::vec2(-bw, 0.0));
 
-        // 品牌与拖动区（折叠按钮右侧 → 最小化按钮左侧，留 6px 空隙；
-        // macOS 没有那三个按钮，一直铺到右缘）
+        // 品牌与拖动区：夹在折叠键与窗口三键之间。
+        //
+        //   Windows —— 左边是折叠键、右边是三键 → `[toggle.right, min.left-6]`
+        //   macOS   —— 折叠键已经挪到最右、左边没有三键 → `[band.left, toggle.left-4]`
+        //
+        // mac 上系统标题栏自己负责拖动，这个 drag_rect 其实用不上，但留着更省事：
+        // 万一将来改成 `with_titlebar_transparent(true)`（内容铺到标题栏底下），
+        // 这条横带就能直接接手拖动。
         #[cfg(target_os = "macos")]
-        let drag_right = band.right();
+        let drag_rect = egui::Rect::from_min_max(
+            egui::pos2(band.left(), band.top()),
+            egui::pos2(toggle_rect.left() - 4.0, band.bottom()),
+        );
         #[cfg(not(target_os = "macos"))]
-        let drag_right = min_rect.left() - 6.0;
         let drag_rect = egui::Rect::from_min_max(
             egui::pos2(toggle_rect.right() + 4.0, band.top()),
-            egui::pos2(drag_right, band.bottom()),
+            egui::pos2(min_rect.left() - 6.0, band.bottom()),
         );
         let drag = ui.interact(
             drag_rect,
@@ -8533,6 +8552,15 @@ fn build_hooks(cfg: &Config) -> Arc<hooks_all::GuiHooks> {
             let all = adl_plugin::load_dir(&dir, mode);
             let kept: Vec<_> = all
                 .into_iter()
+                // 当前系统上跑不了的插件**根本不加载**（用户 m53827：「如果用
+                // 不了为啥不给他禁用掉」）。原先只是给它挂一个红徽章，插件照常
+                // 加载、hook 照常挂上去 —— 界面上写着"不支持当前系统"，实际上
+                // 它每次都参与下载流程，跑到 ffmpeg 那一步才失败，用户看到的是
+                // 一个莫名其妙的错误而不是"这个插件在这台机器上用不了"。
+                //
+                // 不加载比加载后过滤 hook 更彻底：QuickJS 运行时都不建，内存和
+                // 启动时间都省了。
+                .filter(|p| p.manifest.platform_ok())
                 // 缺省值取清单里的 enabled_by_default：示例插件写 false，
                 // 免得和一个文件的两条"下载完成"叠在一起（用户 m12538）。
                 .filter(|p| {
@@ -9420,7 +9448,14 @@ fn main() -> eframe::Result {
             //   2. 红黄绿三个按钮是 Mac 用户的肌肉记忆，重画成方块按钮既不像
             //      也用不了（全屏/绿色按钮的行为跟 Windows 的最大化不一样）；
             //   3. 有标题栏才能双击标题栏走系统的"缩放"，那是 Mac 上的惯例。
-            .with_decorations(cfg!(windows)),
+            // 🔴 这里是 `cfg!(target_os = "macos")`，不是 `cfg!(windows)`。
+            //
+            // 曾经写成 `cfg!(windows)`，正好反过来：Windows 上取 true → 系统标题栏
+            // 和自绘的并排出现（用户 m53887 截图里上面两排一模一样的「— ▢ ✕」），
+            // macOS 上取 false → 无边框、方块直角、红黄绿三个键连同系统圆角一起
+            // 消失（用户 m53827 报的「窗口是方的没有圆角」「还是没用最小化关闭」）。
+            // 判定条件要的是「mac 保留系统标题栏」，那就直接拿 mac 判断。
+            .with_decorations(cfg!(target_os = "macos")),
         ..Default::default()
     };
 

@@ -722,83 +722,100 @@ pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
     }
 }
 
-/// 把一段文本变成 AppleScript 字符串字面量（含两边的引号）。
+/// macOS 的目录 / 文件选择，直接用原生 `NSOpenPanel`。
 ///
-/// 只需要处理反斜杠和双引号：AppleScript 的字符串转义就这两个，换行之类
-/// 我们的提示语里不会有。不转义会直接语法错 —— 而 `osascript` 语法错和
-/// "用户点了取消"返回的都是非 0 退出码，界面上的表现就是"点了没反应"。
+/// 早先是走 `osascript -e 'choose folder ...'`，能用但两个毛病都很显眼
+/// （用户 m53827 原话："弹窗会很慢，而且是英文"）：
+///
+/// - **慢**：每条命令是一次 `osascript` 进程，而且为了拿到提醒/默认目录/
+///   兜底还得连开三次；冷启动一次几百毫秒，慢得像卡了一下。
+/// - **英文**：面板按钮、侧栏都是 osascript 那个进程的语言，跟系统语言不走
+///   同一套本地化，中文系统上照样出 "Cancel / Choose"。
+///
+/// 换成自己调 `NSOpenPanel` 之后，面板就是本进程弹的：文案、按钮、语言、
+/// 圆角全都跟系统一致，只有一次调用。
+///
+/// 🔴 三个必须照做的细节：
+///
+/// 1. **必须在主线程**。`runModal` 是应用模态的，从后台线程弹会直接崩
+///    （`NSInternalInconsistencyException`）。我们的调用方一律是
+///    `std::thread::spawn` 出来的（面板阻塞，不能占着 UI 线程），所以这里
+///    用 `DispatchQueue::main().exec_sync` 把活搬回主线程，再把结果用
+///    channel 送回调用它的线程 —— 对外仍然是"阻塞直到用户点完"。
+/// 2. **先把自己提到前台**。面板是从主线程弹的，但我们这个进程可能正躲在
+///    别的窗口后面，不 activate 用户看到的只是"点了没反应"。
+/// 3. **默认目录给「下载」**。插件 zip 基本都是从浏览器下来的；不给的话
+///    面板会开在上次的位置（首次就是 `/`），用户得从头点进去。
+///
+/// `ext` 为 `Some("zip")` 时只放行该扩展名，`None` 表示不限。
 #[cfg(target_os = "macos")]
-fn applescript_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            _ => out.push(c),
+fn mac_pick(title: &str, dir_only: bool, ext: Option<&str>) -> Option<std::path::PathBuf> {
+    use dispatch2::DispatchQueue;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
+    let title = title.to_string();
+    let ext = ext.map(|e| e.to_string());
+
+    DispatchQueue::main().exec_sync(move || {
+        // 已经在主队列上了，`new()` 一定成功；写成 Option 只是不想 unwrap。
+        let Some(mtm) = MainThreadMarker::new() else {
+            let _ = tx.send(None);
+            return;
+        };
+
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(!dir_only);
+        panel.setCanChooseDirectories(dir_only);
+        panel.setAllowsMultipleSelection(false);
+        panel.setResolvesAliases(true);
+
+        let t = NSString::from_str(&title);
+        panel.setTitle(Some(&t));
+
+        if let Some(dir) = adl_app::config::system_download_dir() {
+            let p = NSString::from_str(&dir.to_string_lossy());
+            panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&p)));
         }
-    }
-    out.push('"');
-    out
+
+        if let Some(e) = ext.as_deref() {
+            let e = NSString::from_str(e);
+            let types = NSArray::from_slice(&[&*e]);
+            // `setAllowedFileTypes` 官方标注 deprecated（建议用 UTI），但它
+            // 仍然有效，而且不用额外拉 objc2-uniform-type-identifiers。
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&types));
+        }
+
+        if panel.runModal() != NSModalResponseOK {
+            // 取消不是错误，和"没选"一样对待。
+            let _ = tx.send(None);
+            return;
+        }
+        let urls = panel.URLs();
+        let picked = urls
+            .iter()
+            .next()
+            .and_then(|u| u.path())
+            .map(|s| std::path::PathBuf::from(s.to_string()));
+        let _ = tx.send(picked);
+    });
+
+    // exec_sync 已经把活干完了，这里立刻就能拿到；`.ok().flatten()` 兜住
+    // "主线程那边 panic 了 / 通道断了"这种极端情况。
+    rx.recv().ok().flatten()
 }
 
-/// macOS 侧用 `osascript` 调系统的选择目录面板。
-///
-/// 同样会阻塞（等用户点完），调用方照 Windows 那套丢线程里。
-///
-/// 为什么不用 `NSOpenPanel`（那才是纯原生做法）：那要引 objc2/appkit 一整套
-/// Objective-C 绑定，为一个目录选择框不值得。`choose folder` 由 osascript
-/// 自己弹 NSOpenPanel 实现，观感与系统完全一致。
-///
-/// 🔴 三点只有 mac 上才成立的事实（都是踩过才知道的）：
-///
-/// 1. `choose folder` / `choose file` 属于 **Standard Additions**，是 osascript
-///    进程内实现，**不会**向 Finder 发 Apple Event —— 所以不需要用户去
-///    「隐私与安全性 → 自动化」里授权。Info.plist 里的
-///    `NSAppleEventsUsageDescription` 是给别的地方（将来若要
-///    `tell application "Finder" to reveal`）留的，缺了也不影响这里。
-/// 2. 必须带 `default location`。不带的话面板会开在 osascript 的当前目录
-///    （对从 Finder 双击起的 .app 来说是 `/`），用户每次都得从头点进去。
-/// 3. 必须先把 osascript 自己提到前台（`tell me to activate`）。我们是在
-///    后台线程里拉起的子进程，面板会开在其它窗口后面 —— 用户以为"按钮坏了"。
-///    单独一次调用来做这件事，失败了也不影响后面的选择（`activate` 返回错误
-///    的概率极低，但不能让它带崩整条命令）。
+/// macOS：选目录。见 [`mac_pick`]。
 #[cfg(target_os = "macos")]
 pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
-    // 先把 osascript 提到前台。结果不管 —— 失败也照常弹面板。
-    let _ = std::process::Command::new("osascript")
-        .args(["-e", "tell me to activate"])
-        .output();
-
-    // 默认位置给「下载」：这个按钮绝大多数时候就是用来选下载目录的。
-    // `path to downloads folder` 同样是 Standard Additions，拿不到时
-    // （极少见，比如被 MDM 改过）退回不带默认位置的写法。
-    let quoted = applescript_string(title);
-    let with_default = format!(
-        "POSIX path of (choose folder with prompt {quoted} default location (path to downloads folder))"
-    );
-    let plain = format!("POSIX path of (choose folder with prompt {quoted})");
-
-    let mut out = std::process::Command::new("osascript")
-        .args(["-e", &with_default])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        out = std::process::Command::new("osascript")
-            .args(["-e", &plain])
-            .output()
-            .ok()?;
-    }
-    if !out.status.success() {
-        // 用户点了取消，osascript 会以非 0 退出，这不是错误。
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(std::path::PathBuf::from(s))
-    }
+    mac_pick(title, true, None)
 }
 
 /// 其它平台没有现成实现，返回 `None`，界面上退化成手填路径。
@@ -864,54 +881,18 @@ pub fn pick_file(title: &str, filter: (&str, &str)) -> Option<std::path::PathBuf
     }
 }
 
-/// macOS 侧用 `osascript` 调系统的选择文件面板（同样阻塞）。
+/// macOS：选文件。`filter` 的语义与 Windows 那份对齐：`(描述, 扩展名不带点)`。
 ///
-/// `filter` 的语义与 Windows 那份对齐：`(描述, 扩展名不带点)`。mac 上
-/// `choose file` 只认扩展名列表（`of type {"zip"}`），描述串用不上 ——
-/// 但也不能直接丢掉：面板标题里会带上它，否则用户看到的是一个没有上下文的
-/// "选择文件"。
-///
-/// 🔴 `default location` 给「下载」：插件压缩包基本都是从浏览器下来的，
-/// 让人从 `/` 开始点进去是没必要的折磨。同理先 `activate` 避免面板被挡。
+/// 描述串只在 Windows 的过滤器里出现；mac 的面板标题用 `title`，扩展名走
+/// `setAllowedFileTypes`。`filter.1` 为空时不限类型。
 #[cfg(target_os = "macos")]
 pub fn pick_file(title: &str, filter: (&str, &str)) -> Option<std::path::PathBuf> {
-    let _ = std::process::Command::new("osascript")
-        .args(["-e", "tell me to activate"])
-        .output();
-
-    let quoted = applescript_string(title);
-    // 扩展名列表："zip" → {"zip"}。空扩展名（调用方传 ""）就不限类型。
-    let types = if filter.1.is_empty() {
-        String::new()
-    } else {
-        format!(" of type {{{}}}", applescript_string(filter.1))
-    };
-    let with_default = format!(
-        "POSIX path of (choose file with prompt {quoted}{types} default location (path to downloads folder))"
-    );
-    let plain = format!("POSIX path of (choose file with prompt {quoted}{types})");
-
-    let mut out = std::process::Command::new("osascript")
-        .args(["-e", &with_default])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        // `default location` 拿不到时（少见）退回不带默认位置的写法。
-        out = std::process::Command::new("osascript")
-            .args(["-e", &plain])
-            .output()
-            .ok()?;
-    }
-    if !out.status.success() {
-        // 取消 / 或两次都语法错，统一当"没选"。
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
+    let ext = if filter.1.is_empty() {
         None
     } else {
-        Some(std::path::PathBuf::from(s))
-    }
+        Some(filter.1)
+    };
+    mac_pick(title, false, ext)
 }
 
 /// 其它平台没有现成实现，返回 `None`。

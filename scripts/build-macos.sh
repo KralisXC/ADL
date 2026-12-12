@@ -132,9 +132,12 @@ ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/首次打开请看这里.txt" <<'EOF'
 ADL 下载器 —— 安装方法
 
-1. 把左边的 ADL.app 拖到右边的「Applications」（应用程序）文件夹。
-2. 第一次打开时 macOS 会提示「无法验证开发者」，这是因为我没买
-   Apple 的开发者签名证书（一年 99 美元），不是程序有问题。三种办法选一个：
+最省事：双击「安装 ADL.command」，它会自己把程序放进「应用程序」、
+清掉系统的隔离标记（就是那个"无法验证开发者"的拦截），然后启动。
+
+手动装也行：把左边的 ADL.app 拖到右边的「Applications」（应用程序）
+文件夹。第一次打开时 macOS 会提示「无法验证开发者」，这是因为我没买
+Apple 的开发者签名证书（一年 99 美元），不是程序有问题。三种办法选一个：
 
    · 在「应用程序」里右键点 ADL.app → 选「打开」→ 再点一次「打开」；
    · 或者打开「系统设置 → 隐私与安全性」，往下滚到底，
@@ -144,12 +147,91 @@ ADL 下载器 —— 安装方法
 
    只要这样放行过一次，以后双击就能直接开。
 
-3. 数据（配置、任务列表、历史、插件）都在：
-     ~/Library/Application Support/ADL/
-   换新版本时只要替换 ADL.app，这个目录不会被动。
+数据（配置、任务列表、历史、插件）都在：
+  ~/Library/Application Support/ADL/
+换新版本时只要替换 ADL.app，这个目录不会被动。
 
-4. 卸载：把 ADL.app 拖到废纸篓，再删掉上面那个目录。
+卸载：把 ADL.app 拖到废纸篓，再删掉上面那个目录。
 EOF
+
+# 一键安装脚本。做成 `.command` 是因为 Finder 里双击它就交给「终端」执行，
+# 而终端对用户来说是 macOS 上唯一不需要装东西、也不需要给权限解释的地方。
+#
+# 🔴 必须 `chmod +x`：从 dmg 里拷出来 / 通过 zip 传过一手的文件常常丢执行位，
+# 双击时 Finder 会说"无法打开，因为它是不受信任的"或直接没反应。
+#
+# 脚本自己做了三件事：
+#   1. 把 ADL.app 拷到 /Applications（`ditto` 保留签名与可执行位，`cp -R`
+#      在较老的 macOS 上会丢扩展属性）。
+#   2. `xattr -dr com.apple.quarantine` 清掉隔离标记 —— 用户 m53167 说的
+#      "清理属性隔离那些的"就是这一步。
+#   3. `open` 启动，然后自己退出并关掉终端窗口。
+#
+# 已经在运行的话先让它退出：我们替换的是运行中的 bundle，直接覆盖会留下
+# 一个半新半旧的 app（macOS 允许删正在运行的可执行文件，但内存里的还是旧的，
+# 用户看到的是"更新了但没变"）。
+cat > "$STAGE/安装 ADL.command" <<'INSTALL_EOF'
+#!/bin/bash
+#
+# ADL 下载器一键安装：拖到「应用程序」、清隔离标记、启动。
+# 双击运行即可；不需要 root（/Applications 默认当前用户可写）。
+set -u
+
+SRC="$(cd "$(dirname "$0")" && pwd)/ADL.app"
+DEST="/Applications/ADL.app"
+
+echo "ADL 下载器 —— 安装"
+echo
+
+if [ ! -d "$SRC" ]; then
+  echo "找不到 ADL.app。请把「安装 ADL.command」和 ADL.app 放在同一个文件夹里再运行。"
+  echo
+  read -n 1 -s -r -p "按任意键关闭…"
+  exit 1
+fi
+
+# 已经在跑就先退掉（替换运行中的 bundle 会出现"更新了但界面没变"）。
+if pgrep -f "/Applications/ADL.app/Contents/MacOS/adl-gui" >/dev/null 2>&1; then
+  echo "检测到 ADL 正在运行，先退出它…"
+  osascript -e 'quit app "ADL"' >/dev/null 2>&1 || \
+    pkill -f "/Applications/ADL.app/Contents/MacOS/adl-gui" >/dev/null 2>&1 || true
+  sleep 2
+fi
+
+if [ -d "$DEST" ]; then
+  echo "覆盖已安装的版本…"
+  rm -rf "$DEST"
+fi
+
+echo "复制到 /Applications …"
+# ditto 而不是 cp -R：保留签名、扩展属性、符号链接。
+if ! ditto "$SRC" "$DEST"; then
+  echo
+  echo "复制失败。可以试试手动把 ADL.app 拖到「应用程序」文件夹。"
+  echo
+  read -n 1 -s -r -p "按任意键关闭…"
+  exit 1
+fi
+
+# 清隔离标记：这是"无法验证开发者"和"已损坏，无法打开"两句话的根源。
+# 清掉之后 Gatekeeper 不再对这份 bundle 做首次运行检查。
+echo "清理系统隔离标记…"
+xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+
+echo "启动 ADL…"
+open "$DEST"
+
+echo
+echo "装好了。以后从「启动台」或「应用程序」里打开就行。"
+echo "（这个终端窗口 3 秒后自动关闭）"
+sleep 3
+# 关掉自己所在的终端窗口。`osascript` 失败就留着，不影响安装结果。
+osascript -e 'tell application "Terminal" to close (every window whose name contains "安装 ADL")' \
+  >/dev/null 2>&1 &
+exit 0
+INSTALL_EOF
+
+chmod +x "$STAGE/安装 ADL.command"
 
 # UDZO = zlib 压缩，只读。下载体积比 zip 略大一点点，但双击就是安装窗口。
 #

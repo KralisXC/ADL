@@ -204,6 +204,10 @@ fn disabled_plugin_entries(root: Option<&PathBuf>, known: &[String]) -> Vec<Valu
             "risk_explain": m.risk().explain(),
             "builtin": m.builtin,
             "builtin_fixed": m.builtin_fixed,
+            // 平台判据要带出来：停用的条目也可能是"这台机器上跑不了"，
+            // 那就该继续显示红徽章，而不是让人以为是自已关掉的。
+            "platform_ok": m.platform_ok(),
+            "platforms": m.platforms,
             "pages": m.ui.pages.len(),
             "actions": m.ui.actions.len(),
             "settings": m.ui.settings.len(),
@@ -530,6 +534,14 @@ impl App {
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
                 let card_toggle = can_toggle || (is_builtin(p) && !builtin_fixed);
+                // 当前系统上跑不了的插件不给开关（用户 m53827）。真正的拦截在
+                // `build_hooks` —— 那种插件**不会被加载**，所以这里画了开关也
+                // 只是骗人：打开之后什么都没发生。
+                let plat_ok = p
+                    .get("platform_ok")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true);
+                let card_toggle = card_toggle && plat_ok;
                 // 权限是"声明"，不等于授权：safe 模式下 Transform 类 hook 不生效，
                 // 所以同时显示"声明了几个"和"当前生效几个"。
                 let perms = permission_labels(p.get("permissions"));
@@ -564,7 +576,31 @@ impl App {
                             );
                         }
                         ui.add_space(6.0);
-                        if pending_gone {
+                        // 当前系统上跑不了的插件，状态徽章只留一个"不支持当前系统"。
+                        // 再叠一个"已停用"会让人以为是自己关的、去右边找开关（那里
+                        // 根本没有开关），点来点去也开不起来（用户 m53827）。
+                        let plat_ok = p
+                            .get("platform_ok")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        if !plat_ok {
+                            let want = p
+                                .get("platforms")
+                                .and_then(|x| x.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" / ")
+                                })
+                                .unwrap_or_default();
+                            adl_ui::widgets::badge(ui, "不支持当前系统", pal().danger)
+                                .on_hover_text(if want.is_empty() {
+                                    "这个插件没有为当前系统打包，装了也不会生效。".to_string()
+                                } else {
+                                    format!("这个插件只提供了这些系统的版本：{want}")
+                                });
+                        } else if pending_gone {
                             // 标记打上了但还没删：不显示「已停用」，那会让人以为
                             // 是自己关的。单独一个徽章说明"等重启"。
                             adl_ui::widgets::badge(ui, "待卸载", pal().warn);
@@ -594,32 +630,8 @@ impl App {
                             .unwrap_or("");
                         adl_ui::widgets::badge(ui, risk_label, risk_color)
                             .on_hover_text(risk_tip);
-                        // 不支持当前系统（用户 m51768）：插件市场里跨平台的包不多，
-                        // 媒体转换插件带的 `ffmpeg.exe` 在 Mac 上根本起不来。
-                        // 放在风险徽章旁边而不是标题后面 —— 用户扫一眼这一排
-                        // 徽章就知道"装是装了，这个系统上不能用"。
-                        let plat_ok = p
-                            .get("platform_ok")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(true);
-                        if !plat_ok {
-                            let want = p
-                                .get("platforms")
-                                .and_then(|x| x.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|v| v.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(" / ")
-                                })
-                                .unwrap_or_default();
-                            adl_ui::widgets::badge(ui, "不支持当前系统", pal().danger)
-                                .on_hover_text(if want.is_empty() {
-                                    "这个插件没有为当前系统打包。".to_string()
-                                } else {
-                                    format!("这个插件只提供了这些系统的版本：{want}")
-                                });
-                        }
+                        // 「不支持当前系统」的徽章已经画在上面的状态位（那里才是
+                        // 用户看状态的地方），这里不再重复画一次。
                         if has_ui {
                             adl_ui::widgets::badge(ui, "有界面", pal().accent);
                         }

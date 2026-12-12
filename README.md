@@ -87,7 +87,9 @@ Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（ef
 
 ### macOS（Apple Silicon）
 
-在 Mac 上直接跑 `scripts/build-macos.sh` 就会组装出 `dist/ADL-<版本>-macos-arm64.zip`（内含 `ADL.app`），本机的 `cargo build` 也会把 `adl` 命令行一起编出来。脚本做四件事：按 `aarch64-apple-darwin` 编 → 搭 `.app` 骨架 + 从 `packaging/macos/Info.plist` 生成清单（版本号现填）→ ad-hoc 签名 → `ditto` 打包（用 `ditto` 而不是 `zip`，后者会丢可执行位）。
+在 Mac 上直接跑 `scripts/build-macos.sh` 就会组装出两样东西：`dist/ADL-<版本>-macos-arm64.zip`（内含 `ADL.app`）和 `dist/ADL-<版本>-macos-arm64.dmg`。脚本做五件事：按 `aarch64-apple-darwin` 编 → 搭 `.app` 骨架 + 从 `packaging/macos/Info.plist` 生成清单（版本号现填）→ ad-hoc 签名 → `ditto` 打包（用 `ditto` 而不是 `zip`，后者会丢可执行位）→ `hdiutil` 做 dmg。
+
+dmg 里除了 `ADL.app` 还有两样东西：一个指向 `/Applications` 的替身（能拖），和一个 **`安装 ADL.command`**（能双击）。后者会退出正在跑的实例、把程序 `ditto` 进 `/Applications`、`xattr -dr com.apple.quarantine` 清掉隔离标记、再启动 —— 相当于把"拖 + 右键打开 + 去终端敲 xattr"三步并成一下。`.command` 的注释里写了为什么必须 `chmod +x`：dmg 或 zip 传一手常丢执行位，丢了双击就是没反应。
 
 跨平台差异，用之前值得知道：
 
@@ -101,10 +103,11 @@ Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（ef
 | `adl://` | 由 `Info.plist` 的 `CFBundleURLTypes` 声明，首次打开应用时由 LaunchServices 登记 |
 | 原生消息宿主 | 写 `~/Library/Application Support/<厂商>/NativeMessagingHosts/`，六家（Edge / Chrome / Chromium / Brave / Vivaldi / Arc）各一份 |
 | 托盘 | 菜单栏图标；单击（抬起）即唤醒主窗口 —— `DoubleClick` 事件是 Windows 独占的 |
+| 选目录 / 选文件 | 原生 `NSOpenPanel`，默认开在「下载」，语言跟系统走 |
 | 自动更新 | 认 release 里的 `ADL-<版本>-macos-arm64.zip`，下完验 sha256，点「重启并安装」后由一个独立 shell 等程序退出、整包替换、`open -a` 拉起 |
 | 暂未实现 | 窗口最小化后的「第二实例唤醒」、电源事件（睡眠时暂停） |
 
-包是 **ad-hoc 签名**（没有 Apple 开发者证书），所以第一次打开会被 Gatekeeper 拦一次：右键 `ADL.app` → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/ADL.app`。
+包是 **ad-hoc 签名**（没有 Apple 开发者证书），所以第一次打开会被 Gatekeeper 拦一次：双击 dmg 里的 `安装 ADL.command` 最省事；或者右键 `ADL.app` → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/ADL.app`。
 
 CI 里 `release.yml` 有独立的 `macos` job（`macos-latest` = arm64 runner），打 tag 时会自动产出上面那个 zip 并挂到 release 上。
 
@@ -258,6 +261,10 @@ api_version = 1          # 必须等于 1
 entry = "main.js"
 kind = "quickjs"
 
+# 只给某些系统打包时写这行（不写 = 全平台）。
+# 不匹配当前系统的插件**根本不加载**，界面上标「不支持当前系统」且不给开关。
+platforms = ["windows", "macos", "linux"]
+
 [[hooks]]
 point = "onBeforeRequest"
 priority = 100
@@ -270,6 +277,8 @@ timeout_ms = 3000            # 下载管线里的 hook 预算
 action_timeout_ms = 1800000  # 用户点出来的动作（转码可以跑几分钟）
 memory_mb = 32
 ```
+
+> `platforms` 必须写在**第一个表头之前**，写成 `[permissions]` 之后再写会被解析成 `permissions.platforms`，顶层读不到。
 
 ```js
 adl.onBeforeRequest((ctx) => {
