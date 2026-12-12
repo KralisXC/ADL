@@ -17,7 +17,7 @@
 - 补全了 mac 包里的隐私权限说明（`Info.plist` 里那六条 `NS*UsageDescription`）。少了它们不是"弹框不友好"，是 macOS 14 起**直接终止进程**，用户只看到点了按钮闪一下就没了；其中「选择文件夹」那条最要命，它走的是向访达发 Apple Event。
 - 「以前运行过的程序被系统隔离」这件事没法在程序里自己解决（要能跑起来才删得掉那个标记，而跑不起来的原因就是它）：随包附的 `.command` 安装脚本与说明里都给了做法。
 - 插件现在按系统分类：`plugin.toml` 里写 `platforms`（不写 = 全平台），市场和已装列表里的「安装」按钮会灰掉 —— 媒体转换插件带的是 `ffmpeg.exe` 加一堆 Windows DLL，在 Mac 上本来就起不来。
-- 版本号升到 0.3.8。
+- 版本号升到 0.3.9。
 - macOS 上也能自动更新了：认出 release 里那个 `ADL-<版本>-macos-arm64.zip`（同时挂两个架构时优先 arm64），下完验 sha256，点「重启并安装」后由一个独立的 shell 等程序退出、把旧 `ADL.app` 改名、换上新包、再 `open -a` 拉起来。旧包留到下次启动删，解出来的是半成品就回滚。
 - 换包时按 zip 里记的权限位还原可执行位 —— 少了这一步新包双击就是一闪而过。
 - 加了 macOS（Apple Silicon）版：`scripts/build-macos.sh` 在 Mac 上组装出 `ADL.app` 并打成 zip，CI 里也有独立的 `macos` job，打 tag 时自动把 `ADL-<版本>-macos-arm64.zip` 挂到 release 上。数据放在 `~/Library/Application Support/ADL/`，插件在它的 `plugins/` 下 —— 都写在应用包外面，换新版本时不会跟着丢。
