@@ -24,13 +24,40 @@ param(
     [string]$Repo = 'KralisXC/ADL',
     [string]$Stage = 'E:\ADL\dist\stage',
     [string]$Setup,
-    [switch]$KeepUnsigned
+    [switch]$KeepUnsigned,
+    # Local proxy for api.github.com. Empty = auto-detect ($env:HTTPS_PROXY,
+    # then Clash Verge's 7897). Keep this block ASCII-only: PS 5.1 reads .ps1 as
+    # GBK and any UTF-8 CJK here breaks the param() parse.
+    [string]$Proxy = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 function Fail($text) { Write-Host "ERROR: $text" -ForegroundColor Red; exit 1 }
 function Step($text) { Write-Host ""; Write-Host "=== $text ===" -ForegroundColor Cyan }
+
+# ---- 0a. proxy ------------------------------------------------------------
+#
+# Required on this machine, not an optimisation: `git push` once reported
+# `Connection timed out after 300046 ms` because git and Invoke-RestMethod were
+# both dialling github.com:443 directly while Clash Verge only proxied system
+# traffic. With the proxy the same call returns immediately.
+if (-not $Proxy -and $env:HTTPS_PROXY) { $Proxy = $env:HTTPS_PROXY }
+if (-not $Proxy -and $env:https_proxy) { $Proxy = $env:https_proxy }
+if (-not $Proxy) {
+    foreach ($p in 7897, 7890, 7891, 10809, 1080) {
+        $ok = Test-NetConnection -ComputerName 127.0.0.1 -Port $p -InformationLevel Quiet -WarningAction SilentlyContinue
+        if ($ok) { $Proxy = "http://127.0.0.1:$p"; break }
+    }
+}
+if ($Proxy) {
+    Write-Host "proxy: $Proxy" -ForegroundColor DarkGray
+    $PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $Proxy
+    $PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = $Proxy
+}
+else {
+    Write-Host 'proxy: none (direct; may hang if GitHub is unreachable)' -ForegroundColor Yellow
+}
 
 # ---- 0. token -------------------------------------------------------------
 $in = "protocol=https`nhost=github.com`n`n"

@@ -6900,30 +6900,33 @@ impl App {
             ui.add_space(4.0);
 
             if cfg!(target_os = "macos") {
-                // mac 上的默认浏览器就是 Safari，而 Safari **跑不了**这个扩展：
-                // 它不支持 MV3 的后台 service worker，也不支持 nativeMessaging。
-                // Safari 扩展是另一套体系（Safari Web Extensions，要用 Xcode
-                // 打包、用 App Store 或公证分发），换过去等于再做一个产品。
+                // mac 上的默认浏览器通常是 Safari。Safari 版**有**，但它拿不到
+                // 浏览器的下载事件，只能拦页面里的文件链接 —— 用户 m54865 问到
+                // 底能不能做，答案分两半，这里就按两半说清楚，别让用户以为
+                // 装了 Safari 版就能像 Edge 那样自动接管。
                 ui.label(
-                    egui::RichText::new("Safari 不行 —— 这个扩展用不了。")
+                    egui::RichText::new("Safari：装了能拦链接，但拦不到浏览器自己的下载。")
                         .size(12.5)
-                        .color(pal().danger),
+                        .color(pal().warn),
                 );
                 adl_ui::widgets::hint(
                     ui,
-                    "mac 的默认浏览器是 Safari，它不支持扩展的后台服务进程，也不支持程序之间的\
-                     本地通道。要做 Safari 版就得用 Xcode 另写一套并在 App Store 分发，是另一个产品。",
+                    "Safari 没有 downloads 权限，浏览器自己发起的下载扩展收不到任何通知\
+                     （商业下载器在 Mac 上也一样）。所以 Safari 版改成：你在页面里点一个\
+                     看起来是文件的链接，它把地址交给 ADL 弹「新建下载」。认不出来的链接\
+                     照常由 Safari 自己下。",
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Edge / Chrome / Brave / Vivaldi / Arc 可以。")
+                    egui::RichText::new("Edge / Chrome / Brave / Vivaldi / Arc 可以完整接管。")
                         .size(12.5)
                         .color(ink()),
                 );
                 adl_ui::widgets::hint(
                     ui,
-                    "这些都是 Chromium 内核，同一份扩展通用。装好之后把它们设成默认浏览器，\
-                     点下载就会被接管 —— 是否默认只影响「你用哪个浏览器点下载」，不影响接管本身。",
+                    "这些都是 Chromium 内核，同一份扩展通用，点下载就被接管（先按住浏览器的\
+                     下载、投递成功才取消）。把它们设成默认浏览器，是否默认只影响\
+                     「你用哪个浏览器点下载」，不影响接管本身。",
                 );
             } else {
                 ui.label(

@@ -1664,8 +1664,9 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
     // / Chromium）就在这里逐个铺一遍，谁装了谁就能接上；没装的那个目录建不
     // 出来是正常的，不算失败。
     //
-    // Safari 不在这个名单里，也**不能**加：它不支持 nativeMessaging，扩展
-    // 体系是另一套（Safari Web Extensions，需 Xcode 打包签名分发）。
+    // Safari 不在这个名单里，也**不能**加：它不支持 nativeMessaging。Safari 版
+    // 扩展是另一份清单（packaging/safari/），拉起 ADL 只能走 `adl://` 协议 ——
+    // 那条路 Safari 会问一次「要打开 ADL 吗」，这是它的规矩，绕不过去。
     const VENDORS: [&str; 6] = [
         "Microsoft Edge",
         "Google/Chrome",

@@ -92,6 +92,8 @@ function broadcastEnabled(enabled) {
 // 老版本 Edge 只有 `setShelfEnabled`（需要 `downloads.shelf`），两个都试。
 async function applyUiOptions(enabled) {
   const hide = enabled !== false;
+  // Safari 根本没有 `downloads` 命名空间（苹果明确不支持），整段跳过。
+  if (!chrome.downloads) return;
   try {
     if (chrome.downloads.setUiOptions) {
       await chrome.downloads.setUiOptions({ enabled: !hide });
@@ -218,6 +220,13 @@ const NATIVE_HOST = "com.kralisxc.adl";
 /** 通过原生宿主拉起 ADL；失败返回 false（调用方再退到协议）。 */
 function launchViaNativeHost() {
   return new Promise((resolve) => {
+    // Safari 版没申请 nativeMessaging（见 packaging/safari/manifest.safari.json）：
+    // 那边根本没有 `connectNative`，直接调会抛 TypeError。进程里拉不起 ADL，
+    // 只能靠 `adl://` 协议这条兜底，所以这里立刻认输就行。
+    if (!chrome.runtime.connectNative) {
+      resolve(false);
+      return;
+    }
     let port;
     try {
       port = chrome.runtime.connectNative(NATIVE_HOST);
@@ -662,7 +671,11 @@ function looksResumed(item, bootAt) {
   return false;
 }
 
-chrome.downloads.onCreated.addListener(async (item) => {
+// 🔴 Safari 没有 `downloads` 命名空间（苹果明确表示不支持），整段监听必须包
+// 起来 —— 否则 `chrome.downloads.onCreated` 在 Safari 里直接抛 TypeError，
+// 把整个后台脚本带崩，连"手动发送"都跟着不能用了。Safari 版只保留下面那些
+// 主动投递的路（内容脚本按钮、右键菜单、点图标），不做自动拦截。
+if (chrome.downloads) chrome.downloads.onCreated.addListener(async (item) => {
   // 自己用 chrome.downloads.download 兜底发的，不要再接管回来，否则死循环。
   if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) return;
   if (item.state && item.state !== "in_progress") return;
@@ -858,6 +871,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
   if (!ok) {
     // 交给 ADL 失败就退回浏览器自己的下载，别让用户点了没反应。
+    // Safari 没有 `downloads` 命名空间：退不了，只能记一条失败（用户会
+    // 在 ADL 的消息中心看到原因，而不是以为按钮坏了）。
+    if (!chrome.downloads) {
+      await reportFailure(url, "没能交给 ADL，而这个浏览器又不允许扩展自己下载");
+      return;
+    }
     try {
       await chrome.downloads.download({ url });
     } catch (e) {
@@ -897,7 +916,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     // 要显示按钮前都问这里一句。只回 enabled，不碰网络 —— 这个问答必须够快，
     // 慢一点鼠标划过图片就会闪。
     if (msg.type === "adl-state") {
-      sendResponse({ ok: true, enabled: await getEnabled() });
+      // `safari` 用来告诉内容脚本「这个浏览器没有 downloads 命名空间」——
+      // 那边据此决定要不要去拦链接点击（Safari 拦不到浏览器自己的下载，只能
+      // 在页面层拦）。Chromium 上为 false，内容脚本就完全不碰点击。
+      sendResponse({
+        ok: true,
+        enabled: await getEnabled(),
+        safari: !chrome.downloads,
+      });
       return;
     }
     // 内容脚本点了「↓ ADL」：把这张图 / 这段视频交给 ADL。

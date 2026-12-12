@@ -54,7 +54,7 @@
 - 挑镜像看实测吞吐而不是写死的顺序：下载前并发各拉 256 KB，谁快用谁；下载本身走分片引擎（多连接），因为镜像限的是每条连接的速度。
 - `adl://` 协议 + native messaging 宿主，浏览器没开 ADL 也能把它拉起来。
 - 接管**不只认 Edge**：Edge / Chrome / Brave / Vivaldi / Arc / Chromium 六家各写一份宿主登记，把其中任何一家设成默认浏览器都能接上。商店装的和「开发者模式 → 加载已解压」装的都支持 —— 后者的扩展 ID 是按目录绝对路径算出来的（Windows 按 UTF-16、其它系统按 UTF-8），每次启动按当前路径重算。
-- Safari 与 Firefox 不行（扩展体系不通用），设置页里直说。
+- Safari 单独一份（`packaging/safari/`，产物在 `dist/ADL/browser-extension-safari/`）：Safari 没有 `downloads` 权限，浏览器自己发起的下载**拦不到**，所以那边改成拦页面里「一眼能认定是文件」的链接点击。两份目录刻意不同名，删哪个都不会连着另一个。Firefox 不支持（扩展体系不通用），设置页里直说。
 
 ### 插件
 
@@ -235,6 +235,17 @@ ADL 启动后在本机起一个 HTTP 接口（首选 `127.0.0.1:17800`，被占�
 - **藏掉浏览器下载界面**：`downloads.setUiOptions({enabled:false})`（需 `downloads.ui` 权限），否则即使字节没下，Edge 也已经先画出那个框了。
 - **ADL 没开也不弹确认框**：优先用 **native messaging**（`chrome.runtime.connectNative("com.kralisxc.adl")`，宿主登记写在 `HKCU\Software\<厂商>\NativeMessagingHosts`，Edge / Chrome / Chromium / Brave / Vivaldi / Arc 各一份），这条管道不经过任何浏览器对话框。宿主没注册上才退回 `adl://`，那条路 Chromium 一定会弹提示。
 
+### Safari
+
+Safari 没有 `downloads` 命名空间，**浏览器自己发起的下载拦不到**（连商业下载器在 Mac 上也做不到），所以那边换了条路：
+
+- **拦页面里的文件链接**：内容脚本在捕获阶段听 `click`，只有「一眼能认定是文件」才拦 —— 链接带 `download` 属性，或者路径末尾是本清单内的扩展名（压缩包 / 安装包 / 文档 / 影音 / 字幕）。命中就 `preventDefault()` 并把地址交给 ADL，弹「新建下载」；**没交出去就把这次点击补回来**（新标签打开），不能点了什么都不发生。
+- 认不出来的（普通网页链接、`blob:`、`data:`、跨域跳转、看起来像文件其实不是的路径如 `/v1.2/changelog`）**一律放行让 Safari 自己下** —— 宁可少拦，不能把导航拦坏。
+- 拦不到的：JS 自己发起的 `location.href`、表单提交产生的下载、PDF 预览里的下载按钮。这些在页面层看不到点击。
+- 媒体悬浮按钮、视频站控制条按钮、右键菜单这些照旧能用。
+
+装法见 [`dist/ADL/browser-extension-safari/README.md`](browser-extension/README.md)：Safari 18.4+ 可以「开发 → 允许未签名扩展」直接加目录（重启即失效），长期用则走 `xcrun safari-web-extension-converter` 打成 `.app`。
+
 ### 站点扩展
 
 - **媒体悬浮按钮**：鼠标停在 ≥120px 的视频/图片上，浮出「↓ ADL」按钮（闭合 shadow DOM，不污染页面）。点了有「已发送… / 已提交」的三态反馈。
@@ -246,7 +257,7 @@ ADL 启动后在本机起一个 HTTP 接口（首选 `127.0.0.1:17800`，被占�
 
 本地 API 只绑 `127.0.0.1` + 每次启动随机 token + Origin 校验；只读的 `/ping` `/bridge` 不要 token（扩展刚起来时还不知道 token）。CORS 预检的允许头会**回显**浏览器自报的 `Access-Control-Request-Headers`，插件/扩展加新请求头不用同步改桌面端。
 
-> 扩展源码在 [`browser-extension/`](browser-extension/)，单独的说明见 [browser-extension/README.md](browser-extension/README.md)。
+> 扩展源码在 [`browser-extension/`](browser-extension/)，单独的说明见 [browser-extension/README.md](browser-extension/README.md)。Safari 版共用同一份源码，只换清单（`packaging/safari/manifest.safari.json`），打法是 `scripts/build-safari.sh`。
 
 ---
 
