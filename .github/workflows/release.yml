@@ -109,11 +109,13 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos
-          # zip 和 dmg 都给：dmg 是给普通用户拖进「应用程序」用的，
-          # zip 留着给不方便挂载镜像的场合（CI 冒烟、别人脚本里解包）。
+          # dmg 和 pkg 是给用户的两个入口（拖进去 / 点下一步）。
+          # zip 也得留着 —— 自动更新拿它当更新载荷（见 update.rs 的
+          # `is_app_bundle` / `install_app_bundle`，它只认 zip），别删。
           path: |
-            dist/*.zip
             dist/*.dmg
+            dist/*.pkg
+            dist/*.zip
 
   release:
     needs: build
@@ -160,6 +162,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.zip
             dist/*.dmg
+            dist/*.pkg
+            dist/*.zip
           draft: true

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  安装向导的版面。版本号里写 __VERSION__，build-macos.sh 会替换掉。
+
+  为什么用 productbuild 而不是直接把 pkgbuild 出来的组件包当成品：
+  组件包（component package）双击也能装，但没有欢迎页、不能说明"数据放哪"，
+  而且装完没有任何反馈。这里多一层「产品包」，用户点开后是标准向导：
+  欢迎 → 安装 → 完成。
+
+  enable_localSystem 只留系统级安装（/Applications）：装到用户目录的话
+  `adl://` 协议和 LaunchServices 都只对该用户生效，换个账户就失效。
+-->
+<installer-gui-script minSpecVersion="2">
+    <title>ADL 下载器</title>
+    <organization>com.kralisxc</organization>
+    <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+    <options customize="never" hostArchitectures="arm64,x86_64"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <!--
+        只有一个（不可见的）选项，所以向导不会出现"自定"页面。
+        🔴 别再套一层 <line choice="default">：那个 choice 没有 pkg-ref、
+        productbuild 会报 "no package found for choice 'default'"。扁平写就行。
+    -->
+    <choices-outline>
+        <line choice="com.kralisxc.adl"/>
+    </choices-outline>
+    <choice id="com.kralisxc.adl" visible="false">
+        <pkg-ref id="com.kralisxc.adl"/>
+    </choice>
+    <pkg-ref id="com.kralisxc.adl" version="__VERSION__" onConclusion="none">__COMPONENT__.pkg</pkg-ref>
+</installer-gui-script>

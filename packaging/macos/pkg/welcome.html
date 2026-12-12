@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- 安装向导的欢迎页。productbuild 会把它内联进 distribution。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px/1.55 -apple-system, "PingFang SC", sans-serif; color: #1d1d1f; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  p { margin: 0 0 9px; }
+  .muted { color: #6e6e73; }
+  code { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+         background: #f2f2f4; padding: 1px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h2>ADL 下载器</h2>
+<p>纯 Rust 写的下载器，插件用 JavaScript 扩展。</p>
+<p>点「继续」后会把 <b>ADL.app</b> 装进「应用程序」，同时清掉系统的隔离标记
+   —— 也就是那个"无法验证开发者"的拦截。</p>
+<p class="muted">你的数据（配置、任务列表、历史、已装插件）不在程序包里，放在
+   <code>~/Library/Application Support/ADL/</code>。以后换新版本、或者把程序
+   删掉重装，这个目录都不会被动。</p>
+</body>
+</html>

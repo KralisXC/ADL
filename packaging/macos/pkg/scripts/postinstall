@@ -1,0 +1,27 @@
+#!/bin/bash
+#
+# 安装后清理隔离标记。
+#
+# 为什么安装包还要单独干这件事：pkg 本身签名了，但**包里的 .app 是 ad-hoc
+# 签的**（没有 Apple 开发者证书），Gatekeeper 仍会对它做首次运行检查。用户在
+# "无法验证开发者"那一栏点「打开」也能过，但那是让用户替我们承担一个吓人的
+# 弹窗。这里直接把 quarantine 属性抹掉 —— 属性是随文件走的，装机时在同一台
+# 机器上抹掉是可靠的。
+#
+# 为什么不放在 preinstall 里删旧版：Installer 在写文件前会自己处理旧包
+# （收到同 bundle id 的 .app 就替换），我们插一脚反而可能和它抢。清理标记
+# 必须发生在文件落盘**之后**，所以只能是 postinstall。
+set -u
+
+DEST="/Applications/ADL.app"
+
+if [ -d "$DEST" ]; then
+  /usr/bin/xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+fi
+
+# 装到 /Applications 之后让 LaunchServices 重新认一遍，`adl://` 才会立刻生效
+# （否则用户第一次从浏览器点下载会收到"没有应用能打开此地址"）。
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+  -f "$DEST" >/dev/null 2>&1 || true
+
+exit 0

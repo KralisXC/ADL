@@ -87,9 +87,21 @@ Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（ef
 
 ### macOS（Apple Silicon）
 
-在 Mac 上直接跑 `scripts/build-macos.sh` 就会组装出两样东西：`dist/ADL-<版本>-macos-arm64.zip`（内含 `ADL.app`）和 `dist/ADL-<版本>-macos-arm64.dmg`。脚本做五件事：按 `aarch64-apple-darwin` 编 → 搭 `.app` 骨架 + 从 `packaging/macos/Info.plist` 生成清单（版本号现填）→ ad-hoc 签名 → `ditto` 打包（用 `ditto` 而不是 `zip`，后者会丢可执行位）→ `hdiutil` 做 dmg。
+在 Mac 上直接跑 `scripts/build-macos.sh` 就会组装出三样东西：
 
-dmg 里除了 `ADL.app` 还有两样东西：一个指向 `/Applications` 的替身（能拖），和一个 **`安装 ADL.command`**（能双击）。后者会退出正在跑的实例、把程序 `ditto` 进 `/Applications`、`xattr -dr com.apple.quarantine` 清掉隔离标记、再启动 —— 相当于把"拖 + 右键打开 + 去终端敲 xattr"三步并成一下。`.command` 的注释里写了为什么必须 `chmod +x`：dmg 或 zip 传一手常丢执行位，丢了双击就是没反应。
+| 产物 | 给谁 |
+| --- | --- |
+| `dist/ADL-<版本>-macos-arm64.pkg` | **普通用户**。双击进系统安装向导，点「继续」装完，顺手清掉隔离标记 |
+| `dist/ADL-<版本>-macos-arm64.dmg` | 习惯用 Finder 的人。打开后把 `ADL.app` 拖进「应用程序」，或双击里面的 `安装 ADL.command` |
+| `dist/ADL-<版本>-macos-arm64.zip` | **不要给用户**。自动更新拿它当更新载荷（`update.rs` 只认 zip），顺带供 CI 解包 |
+
+脚本做七件事：按 `aarch64-apple-darwin` 编 → 搭 `.app` 骨架 + 从 `packaging/macos/Info.plist` 生成清单（版本号现填）→ ad-hoc 签名 → `ditto` 打 zip（用 `ditto` 而不是 `zip`，后者会丢可执行位）→ `hdiutil` 做 dmg → `pkgbuild` + `productbuild` 做 pkg。
+
+**为什么还要 pkg**：dmg 是"拖进去"，pkg 是"点下一步"。pkg 的用户什么都不用想，而且它的 `postinstall` 脚本能在文件落盘**之后**做两件事 —— `xattr -dr com.apple.quarantine` 清隔离标记（否则用户第一次打开要自己去隐私设置里点「仍要打开」），以及 `lsregister -f` 让 `adl://` 立刻生效（不然第一次从浏览器点下载会收到"没有应用能打开此地址"）。这两件事 dmg 的 `.command` 也能做，但前提是用户愿意双击它。
+
+pkg 是两层：`pkgbuild` 打「组件包」（只铺文件，没界面），`productbuild` 套上 `packaging/macos/pkg/distribution.xml` 才有欢迎页和完成页。直接发组件包也能装，但装完什么都不说，用户不知道东西放哪、扩展在哪。
+
+dmg 里除了 `ADL.app` 还有两样东西：一个指向 `/Applications` 的替身（能拖），和一个 **`安装 ADL.command`**（能双击）。后者会退出正在跑的实例、把程序 `ditto` 进 `/Applications`、清隔离标记、再启动。`.command` 的注释里写了为什么必须 `chmod +x`：dmg 或 zip 传一手常丢执行位，丢了双击就是没反应。
 
 跨平台差异，用之前值得知道：
 
@@ -108,9 +120,9 @@ dmg 里除了 `ADL.app` 还有两样东西：一个指向 `/Applications` 的替
 | 自动更新 | 认 release 里的 `ADL-<版本>-macos-arm64.zip`，下完验 sha256，点「重启并安装」后由一个独立 shell 等程序退出、整包替换、`open -a` 拉起 |
 | 暂未实现 | 窗口最小化后的「第二实例唤醒」、电源事件（睡眠时暂停） |
 
-包是 **ad-hoc 签名**（没有 Apple 开发者证书），所以第一次打开会被 Gatekeeper 拦一次：双击 dmg 里的 `安装 ADL.command` 最省事；或者右键 `ADL.app` → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/ADL.app`。
+包是 **ad-hoc 签名**（没有 Apple 开发者证书），所以第一次打开会被 Gatekeeper 拦一次。三种装法从省事到麻烦：双击 `.pkg` 走安装向导（推荐，会顺手清隔离标记）；双击 dmg 里的 `安装 ADL.command`；或者手动拖 `ADL.app` 进「应用程序」后右键 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/ADL.app`。
 
-CI 里 `release.yml` 有独立的 `macos` job（`macos-latest` = arm64 runner），打 tag 时会自动产出上面那个 zip 并挂到 release 上。
+CI 里 `release.yml` 有独立的 `macos` job（`macos-latest` = arm64 runner），打 tag 时会自动产出上面三样并挂到 release 上。
 
 ### 打安装包
 

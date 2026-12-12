@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- 安装完成页。说三件事：怎么打开、扩展在哪、怎么卸载。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px/1.55 -apple-system, "PingFang SC", sans-serif; color: #1d1d1f; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  p { margin: 0 0 9px; }
+  ol { margin: 0 0 9px; padding-left: 20px; }
+  .muted { color: #6e6e73; }
+  code { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+         background: #f2f2f4; padding: 1px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h2>装好了</h2>
+<p>从「启动台」或「应用程序」里打开 <b>ADL</b> 就行。</p>
+<p>想接着管浏览器下载，再装一次扩展（程序里「浏览器接管」页有按钮，会直接
+   打开对应目录）：</p>
+<ol>
+  <li>Edge / Chrome / Brave：扩展管理页打开「开发者模式」→「加载已解压的扩展」，
+      选 <code>browser-extension</code> 目录。</li>
+  <li>Safari：<code>browser-extension-safari</code> 目录。<b>注意</b>Safari
+      拦不到浏览器自己的下载，只能在页面里拦文件链接 —— 这是苹果的限制。</li>
+</ol>
+<p class="muted">卸载：把 ADL 从「应用程序」拖进废纸篓，再删掉
+   <code>~/Library/Application Support/ADL/</code>。</p>
+</body>
+</html>

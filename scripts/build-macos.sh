@@ -263,13 +263,63 @@ chmod +x "$STAGE/安装 ADL.command"
 hdiutil create -volname "ADL $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
 
+# ── 8. 安装向导 .pkg ──
+#
+# dmg 是"拖进去"，pkg 是"点下一步"。两种都留：dmg 适合习惯用 Finder 的人，
+# pkg 适合只想双击装完的人（而且能顺手把隔离标记清掉，见 postinstall）。
+#
+# 两层结构是 pkgbuild / productbuild 的分工：
+#   pkgbuild   打「组件包」 —— 只是把文件铺到某个位置，没有界面；
+#   productbuild 打「产品包」 —— 套上 Distribution，才有欢迎页和完成页。
+# 直接发组件包也行，但没有欢迎页、装完什么都不说，用户不知道东西装哪了。
+PKG="$OUT_DIR/ADL-$VERSION-macos-$ARCH.pkg"
+PKDIR="$OUT_DIR/_pkg"
+rm -rf "$PKDIR" "$PKG"
+mkdir -p "$PKDIR/root" "$PKDIR/packages"
+
+# 载荷只有 .app 一个。
+#
+# 🔴 `--install-location` 是「载荷根目录铺在哪儿」，不是「东西装到哪儿」的
+# 终点。载荷根里放的是 `ADL.app`，所以这里必须是 `/Applications` —— 写成
+# `/` 会把程序装到 `/ADL.app`（系统盘根目录），Finder 里根本不在「应用程序」
+# 里，用户以为没装上，卸载也找不到。
+#
+# `ditto` 而不是 `cp -R`：和上面打 zip 时同一个理由，cp 会丢扩展属性。
+ditto "$APP" "$PKDIR/root/ADL.app"
+
+# 🔴 postinstall 必须可执行：pkgbuild 会把脚本原样塞进包，Installer 直接 exec
+# 它。权限位在 Windows 上 checkout 出来常常是 644，装的时候会静默不跑清理。
+chmod +x packaging/macos/pkg/scripts/postinstall
+
+pkgbuild \
+  --root "$PKDIR/root" \
+  --identifier "com.kralisxc.adl" \
+  --version "$VERSION" \
+  --install-location /Applications \
+  --scripts packaging/macos/pkg/scripts \
+  "$PKDIR/packages/adl-component.pkg"
+
+# Distribution 里的版本号和组件包文件名都是占位，这里替换成真的。
+sed -e "s/__VERSION__/$VERSION/g" \
+    -e "s#__COMPONENT__#adl-component#g" \
+    packaging/macos/pkg/distribution.xml > "$PKDIR/distribution.xml"
+
+productbuild \
+  --distribution "$PKDIR/distribution.xml" \
+  --resources packaging/macos/pkg \
+  --package-path "$PKDIR/packages" \
+  "$PKG"
+
+rm -rf "$PKDIR"
+
 echo
-echo "完成：$ZIP"
-ls -l "$ZIP"
 echo "完成：$DMG"
 ls -l "$DMG"
+echo "完成：$PKG"
+ls -l "$PKG"
+echo "（另有一份 $ZIP —— 那是给自动更新用的，不要给用户下）"
 echo
 echo "校验（在 Mac 上）："
-echo "  unzip -q '$ZIP' -d /Applications"
-echo "  如果提示「无法验证开发者」：右键 ADL.app → 打开，或"
+echo "  installer -pkg '$PKG' -target /     # 或直接双击"
+echo "  如果提示「无法验证开发者」：右键 → 打开，或"
 echo "  xattr -dr com.apple.quarantine /Applications/ADL.app"
