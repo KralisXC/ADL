@@ -7,7 +7,7 @@
 
 - **0.3.11 已发布**，mac 版第一次带上 `.pkg`。
 - Mac 版多了一个 **`.pkg` 安装包**：双击进系统安装向导，一路「继续」就装到「应用程序」，装完顺手清掉隔离标记、登记 `adl://` 协议 —— 不用再拖拽、不用再去终端敲 `xattr`。mac 现在三个产物分工明确：`.pkg` 给普通用户、`.dmg` 给习惯用 Finder 的人、`.zip` 不给用户下（那是自动更新用的载荷）。
-- **0.3.12 已发布**，浏览器扩展 0.5.5。
+- **0.3.12 已发布**。浏览器扩展没跟着加版本号（删除的全是 Safari 才走的分支，Chromium 上行为没变），仍是 0.5.4。
 - **Safari 接管不做了**（实测过一整轮之后定的）：`.pkg` 装得对、`adl://` 也注册成功，但 Safari 的扩展拿不到 `downloads`（浏览器自己发起的下载收不到通知），也没有 native messaging，页面层拦链接的效果离「点了就接管」差得远。相关代码与产物全部删掉：Safari 专用清单、`scripts/build-safari.sh`、包里那份 `browser-extension-safari`、内容脚本里的 `safariMode` 与链接点击拦截、后台脚本里的 `!chrome.downloads` 降级分支。设置页「哪些浏览器能被接管」直接写明 Safari 不行、macOS 上请用 Edge / Chrome / Brave / Vivaldi / Arc。
 - 修好了 Mac 上**点了红叉就再也叫不出窗口**：以前「关闭时缩到托盘」在 mac 上走的是 `orderOut`，窗口被摘出窗口列表，而之后无论是点 Dock 图标、点菜单栏图标还是 `open` 都拿不回来（任务栏里能看到 ADL 的名字闪一下又没了，界面始终不出现），只能退干净重开。现在 mac 上改成缩进 Dock —— 点 Dock 图标就回来，这是系统自己的行为。
 - 修好了 Mac 上**整屏文字往上一截**：PingFang / Hiragino 的行高比 Windows 的黑体松，而排版是按行的顶部对齐的。给 mac 的中文字体单独往下压了不到一个像素，Windows 不受影响。
