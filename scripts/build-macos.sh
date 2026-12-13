@@ -98,29 +98,6 @@ else
   echo "警告：仓库里没有 browser-extension/，包里不带扩展"
 fi
 
-# Safari 版单独一份目录（用户 m55869：「一定要分开了，不然到时候不好用需要
-# 删除的时候比较快」）。两份同名目录会让用户在 Safari / Edge 里根本分不清
-# 删的是哪个，所以这里刻意叫 `browser-extension-safari`。
-#
-# 差异全在清单上（去 downloads / downloads.ui / declarativeNetRequest /
-# nativeMessaging），脚本一行不改 —— 降级逻辑在代码里判能力存不存在。
-# 同样必须赶在 codesign 之前。
-if [ -d browser-extension ] && [ -f packaging/safari/manifest.safari.json ]; then
-  SAFARI_DIR="$APP/Contents/Resources/browser-extension-safari"
-  rm -rf "$SAFARI_DIR"
-  mkdir -p "$SAFARI_DIR"
-  cp browser-extension/background.js "$SAFARI_DIR/"
-  cp browser-extension/content.js "$SAFARI_DIR/"
-  cp -R browser-extension/icons "$SAFARI_DIR/icons"
-  cp packaging/safari/manifest.safari.json "$SAFARI_DIR/manifest.json"
-  # 版本号跟 Chromium 版扩展保持一致（注意不是 app 的 $VERSION，两者不同步）。
-  EXT_VERSION="$(grep -m1 '"version"' browser-extension/manifest.json | sed 's/.*: *"\([^"]*\)".*/\1/')"
-  sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"$EXT_VERSION\"/" "$SAFARI_DIR/manifest.json" 2>/dev/null || \
-    sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$EXT_VERSION\"/" "$SAFARI_DIR/manifest.json"
-else
-  echo "警告：缺 packaging/safari/manifest.safari.json，包里不带 Safari 版扩展"
-fi
-
 # ── 5. 临时签名 ──
 # 没有这个，Apple Silicon 上连"右键打开"都可能被拒：arm64 要求所有可执行
 # 代码至少有 ad-hoc 签名。这里用 `-` （即 ad-hoc），不解决 Gatekeeper 的

@@ -6900,21 +6900,23 @@ impl App {
             ui.add_space(4.0);
 
             if cfg!(target_os = "macos") {
-                // mac 上的默认浏览器通常是 Safari。Safari 版**有**，但它拿不到
-                // 浏览器的下载事件，只能拦页面里的文件链接 —— 用户 m54865 问到
-                // 底能不能做，答案分两半，这里就按两半说清楚，别让用户以为
-                // 装了 Safari 版就能像 Edge 那样自动接管。
+                // mac 上的默认浏览器是 Safari，它接管不了 —— 用户 m56544 试过
+                // 一整轮（扩展 + 页面层拦链接 + adl://）之后定的：不做了，如实说。
+                //
+                // 技术原因是硬的：Safari 的扩展体系（Safari Web Extensions）
+                // 没有 `downloads` 命名空间，浏览器自己发起的下载扩展收不到任何
+                // 通知；也没有 native messaging，进程间拉不起 ADL。想在页面层
+                // 拦链接又只能靠扩展，而 Safari 扩展必须走 App Store 或 Xcode
+                // 签名打包，用户装起来比换个浏览器麻烦得多。
                 ui.label(
-                    egui::RichText::new("Safari：装了能拦链接，但拦不到浏览器自己的下载。")
+                    egui::RichText::new("Safari：接管不了（苹果没给这条路）。")
                         .size(12.5)
                         .color(pal().warn),
                 );
                 adl_ui::widgets::hint(
                     ui,
-                    "Safari 没有 downloads 权限，浏览器自己发起的下载扩展收不到任何通知\
-                     （商业下载器在 Mac 上也一样）。所以 Safari 版改成：你在页面里点一个\
-                     看起来是文件的链接，它把地址交给 ADL 弹「新建下载」。认不出来的链接\
-                     照常由 Safari 自己下。",
+                    "Safari 的扩展拿不到浏览器的下载事件，也没有能在进程间叫起 ADL 的通道。\
+                     想自动接管，请用下面这几个浏览器。",
                 );
                 ui.add_space(6.0);
                 ui.label(

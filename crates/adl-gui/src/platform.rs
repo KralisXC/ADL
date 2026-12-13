@@ -1635,8 +1635,8 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
     // macOS 没有注册表那一套：原生消息宿主就是"某个固定目录下的一个 json"，
     // 浏览器启动时自己去那个目录找。
     //    Edge / Chrome：~/Library/Application Support/<厂商>/NativeMessagingHosts/
-    // 清单内容里的 `path` 也必须指向包里的那个可执行文件 —— Safari 之外的
-    // Chromium 系不认 .app 里的相对路径，得给绝对路径。
+    // 清单内容里的 `path` 也必须指向包里的那个可执行文件 —— Chromium 系不认
+    // .app 里的相对路径，得给绝对路径。
     let exe = std::env::current_exe()
         .map_err(|e| format!("拿不到自己的路径: {e}"))?
         .display()
@@ -1664,9 +1664,9 @@ pub fn register_native_host(name: &str) -> Result<(), String> {
     // / Chromium）就在这里逐个铺一遍，谁装了谁就能接上；没装的那个目录建不
     // 出来是正常的，不算失败。
     //
-    // Safari 不在这个名单里，也**不能**加：它不支持 nativeMessaging。Safari 版
-    // 扩展是另一份清单（packaging/safari/），拉起 ADL 只能走 `adl://` 协议 ——
-    // 那条路 Safari 会问一次「要打开 ADL 吗」，这是它的规矩，绕不过去。
+    // Safari 不在这个名单里，也**不能**加：它不支持 nativeMessaging，也没有
+    // `downloads` 命名空间。用户 m56544 试过一整轮（另写一份 Safari 清单 +
+    // 页面层拦链接 + `adl://` 兜底）之后决定不做了 —— 见设置页那段说明。
     const VENDORS: [&str; 6] = [
         "Microsoft Edge",
         "Google/Chrome",

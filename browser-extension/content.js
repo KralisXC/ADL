@@ -40,9 +40,6 @@
   const DONE_MS = 1100;
 
   let enabled = false;
-  // 这个浏览器有没有 `chrome.downloads`（Safari 没有）。为 true 时启用
-  // 「拦页面里的文件链接」那条路，见 interceptClick。Chromium 上恒为 false。
-  let safariMode = false;
   let host = null;
   let btn = null;
   let svgEl = null;
@@ -65,9 +62,6 @@
       chrome.runtime.sendMessage({ type: "adl-state" }, (res) => {
         if (chrome.runtime.lastError) return;
         enabled = Boolean(res && res.enabled);
-        // Safari 没有 `downloads` 命名空间，浏览器自己发起的下载拦不到。
-        // 那边靠内容脚本在页面层拦"长得像文件"的链接点击（见 interceptClick）。
-        safariMode = Boolean(res && res.safari);
         if (!enabled) teardown();
         else refreshSites(false);
       });
@@ -130,109 +124,6 @@
   /** 只是个"这是不是某个站点的视频页"的布尔版，给各处判断用。 */
   function onSiteVideoPage() {
     return Boolean(pageHit());
-  }
-
-  // ── Safari 专用：拦页面里"看起来是文件"的链接点击 ──
-  //
-  // 为什么只有 Safari 需要（用户 m54865/m54882）：Safari 没有 `downloads`
-  // 命名空间，浏览器自己发起的下载拦不到，新建下载窗永远不会弹。所以退一步：
-  // 用户在页面里点时，如果我们能**一眼认定**这是个文件下载，就把它转给 ADL。
-  //
-  // 保守到什么程度（用户 m55885：「加一般可以识别出来的就行了，识别不出来
-  // 那就让他自己下吧」）—— 必须同时满足：
-  //   1. 是 `<a href>` 且链接是 http(s)（blob:/data:/javascript: 一律放行，
-  //      那种地址出了页面就取不到，拦了反而让用户真的下不了）；
-  //   2. 没有 `target=_blank` 之外的复杂情况不管，但**带 `download` 属性
-  //      一定算**（那是开发者明说要下载）；
-  //   3. 否则看路径末尾的扩展名，且必须在白名单里 —— 白名单是硬编码的
-  //      "确定是文件"的扩展名，绝不用"看起来像"去猜（`/v1.2/changelog`
-  //      这种路径会被误判成文件）；
-  //   4. 链接指向别的站点（跨域）时不管：跨域链接点了通常是跳转，不是下载。
-  //
-  // 覆盖不到的（Safari 自己会下）：JS 自己发起的 `location.href`、表单提交、
-  // `blob:` 链接、PDF 预览里的下载按钮。这些在页面层根本看不到点击。
-  const FILE_EXT = [
-    // 压缩包 / 镜像
-    "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "dmg", "pkg",
-    // 安装包 / 可执行
-    "exe", "msi", "msix", "appx", "deb", "rpm", "apk", "ipa", "jar", "whl", "crx", "xpi",
-    // 文档
-    "pdf", "epub", "mobi", "azw3", "djvu", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
-    // 影音 / 字幕
-    "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v", "wmv", "mpg", "mpeg",
-    "mp3", "m4a", "flac", "wav", "ogg", "aac", "opus", "m3u8",
-    "srt", "ass", "vtt",
-    // 其它确定的文件类型
-    "bin", "dat", "db", "sqlite", "torrent", "vhd", "vhdx", "qcow2", "ova", "ovf",
-  ];
-
-  /** 从 URL 路径里取小写扩展名（不吃 query / hash）。 */
-  function extOf(u) {
-    try {
-      const p = new URL(u).pathname;
-      const seg = p.split("/").pop() || "";
-      const dot = seg.lastIndexOf(".");
-      if (dot <= 0 || dot === seg.length - 1) return "";
-      return seg.slice(dot + 1).toLowerCase();
-    } catch (_) {
-      return "";
-    }
-  }
-
-  /** 这个链接是不是"一眼能认定是文件"。 */
-  function looksLikeFile(a, href) {
-    // 开发者写 `download` 属性 = 明说要下载，最可信。
-    if (a.hasAttribute && a.hasAttribute("download")) return true;
-    if (!/^https?:/i.test(href)) return false;
-    return FILE_EXT.includes(extOf(href));
-  }
-
-  /**
-   * 点链接时先问一句：这是文件吗？
-   *
-   * 命中就 `preventDefault()` 并交给 ADL —— 交给 ADL 失败（软件没开、用户
-   * 关了接管）时**必须自己再跳一次**，否则用户点了什么都没发生，比不下还糟。
-   */
-  function interceptClick(e) {
-    if (!enabled || !safariMode) return;
-    // 只认左键单击、不带功能键。中键/Shift 点击是"新标签打开"，别抢。
-    if (e.defaultPrevented || e.button !== 0) return;
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-
-    const a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
-    if (!a) return;
-    const href = a.href || "";
-    if (!href) return;
-
-    // 跨域链接不当下载处理：那通常是跳转。`download` 属性除外（上面已判）。
-    let sameOrigin = true;
-    try {
-      sameOrigin = new URL(href).origin === location.origin;
-    } catch (_) {
-      return;
-    }
-    if (!sameOrigin && !(a.hasAttribute && a.hasAttribute("download"))) return;
-
-    if (!looksLikeFile(a, href)) return;
-
-    // 到这里认定是文件：掐掉浏览器的默认行为，改投 ADL。
-    e.preventDefault();
-    e.stopPropagation();
-
-    const name = (a.getAttribute("download") || "").trim() || undefined;
-    try {
-      chrome.runtime.sendMessage(
-        { type: "adl-deliver", url: href, referer: location.href, out: name },
-        (res) => {
-          if (chrome.runtime.lastError || !(res && res.ok)) {
-            // 没交出去就把这次点击补回来（新建标签打开，避免打断当前页）。
-            window.open(href, "_blank", "noopener");
-          }
-        }
-      );
-    } catch (_) {
-      window.open(href, "_blank", "noopener");
-    }
   }
 
   // ── Shadow DOM 里那颗按钮 ──
@@ -697,9 +588,6 @@
   }
 
   document.addEventListener("mouseover", onOver, true);
-  // Safari 专用：拦"一眼能认定是文件"的链接点击（Chromium 上 safariMode 恒
-  // false，这个监听一进来就 return，不影响原有行为）。
-  document.addEventListener("click", interceptClick, true);
   window.addEventListener("scroll", onScrollOrResize, { passive: true, capture: true });
   window.addEventListener("resize", onScrollOrResize, { passive: true });
   // 页面滚走了、点到别处了，就把按钮收起来，别留一颗"幽灵按钮"。
