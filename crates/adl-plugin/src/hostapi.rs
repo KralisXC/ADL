@@ -960,18 +960,36 @@ mod tests {
 
     #[test]
     fn path_allows_legit_missing_subpaths_only() {
-        let c = ctx(false);
-        let dl = vec!["E:/dl".to_string()];
+        // 必须用本机真实存在的前缀目录：CI 的 Windows runner 没有 E: 盘，
+        // macOS/Linux 上 `E:/dl` 更是普通相对路径，拿它当"存在的前缀"会让
+        // 权限测试随机器变化。这里在 workspace 的 target 下造一个真实目录。
+        let base = review_tmp("allowed-missing");
+        let allowed = base.join("dl");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let prefix = allowed.to_string_lossy().to_string();
+        let dl = vec![prefix.clone()];
+        // 响应型调用还要求 manifest 声明的 fs_read 与这个真实前缀一致。
+        let c = temp_ctx("allowed-missing", dl.clone());
         // 白名单内、文件尚不存在：应通过权限检查。
-        assert!(c.path_allowed("E:/dl/definitely-missing-xyz", &dl));
-        assert!(c.path_allowed("E:/dl/new-sub/deeper/out.bin", &dl));
-        let r = c.respond("fs.exists", r#"{"path":"E:/dl/definitely-missing-xyz"}"#);
+        let missing = allowed.join("definitely-missing-file.bin");
+        assert!(c.path_allowed(&missing.to_string_lossy(), &dl));
+        assert!(c.path_allowed(
+            &allowed.join("new-sub/deeper/out.bin").to_string_lossy(),
+            &dl
+        ));
+        let r = c.respond(
+            "fs.exists",
+            &json!({ "path": missing.to_string_lossy() }).to_string(),
+        );
         assert!(!r.contains("权限不足"), "{r}");
-        // 分量前缀不是字符串前缀：`E:/dlx` 不属于 `E:/dl`。
-        assert!(!c.path_allowed("E:/dlx/file", &dl));
-        assert!(!c.path_allowed("E:/other/x", &dl));
+        // 分量前缀不是字符串前缀：同级的 `dlx` 不属于 `dl`。
+        let sibling = base.join("dlx/file");
+        let other = base.join("other/x");
+        assert!(!c.path_allowed(&sibling.to_string_lossy(), &dl));
+        assert!(!c.path_allowed(&other.to_string_lossy(), &dl));
         // 相对路径的 `..` 同样拒绝。
         assert!(!c.path_allowed("dl/../other", &["dl".to_string()]));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
