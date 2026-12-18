@@ -525,11 +525,25 @@ pub(crate) async fn fetch_with_engine(
         .map_err(|e| e.to_string())
 }
 
+/// 更新下载的失败关闭闸：没有合法的 `sha256:<64 hex>` 就根本不下安装包。
+fn require_update_digest(expect: Option<&str>) -> Result<&str, String> {
+    let Some(sha) = expect else {
+        return Err(
+            "发布信息缺少官方 SHA-256 摘要，已拒绝下载更新包（无法校验时不会安装）".to_string(),
+        );
+    };
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("发布信息的官方 SHA-256 摘要格式不合法，已拒绝下载更新包".to_string());
+    }
+    Ok(sha)
+}
+
 /// 下载新版 exe 到更新目录，返回落盘路径。
 ///
-/// `expect_sha256` 是 GitHub 官方摘要。给了它就**先试镜像**（快得多），
-/// 每一份都当场算哈希，对不上就丢掉换下一个；实在都不行再直连。
-/// 没给摘要时只走直连 —— 宁可慢，也不能让第三方决定我们装的是什么。
+/// `expect_sha256` 是 GitHub 官方摘要，**必须提供且格式有效**。缺失或非法时
+/// 直接拒绝下载：更新包最终会被执行，不能在没有校验目标的情况下先下下来。
+/// 有摘要时先试镜像（快得多），每一份都当场算哈希，对不上就丢掉换下一个；
+/// 实在都不行再直连。
 ///
 /// 实际下载走 `fetch_with_engine`（分片引擎、多连接），所以 11 MB 的 exe
 /// 不再是一条连接慢慢挪。`on` 由引擎的进度回调转成 `DlMsg::Progress`。
@@ -546,6 +560,7 @@ pub async fn download_exe(
     // `'static`（它要跨 await、跨线程存活），借来的 `&mut` 满足不了。
     on: Arc<std::sync::Mutex<dyn FnMut(DlMsg) + Send>>,
 ) -> Result<PathBuf, String> {
+    let expect_sha256 = require_update_digest(expect_sha256)?;
     let dir = update_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败: {e}"))?;
     // 落盘名跟着真实文件名走：安装包叫 `ADL-Setup-0.3.1.exe` 就存成那个名字，
@@ -560,17 +575,15 @@ pub async fn download_exe(
         .to_string();
     let dest = dir.join(&name);
 
-    // 候选顺序：能验签时先镜像后直连；不能验签时只有直连。
+    // 候选顺序：先镜像后直连；每一份都要过官方摘要校验。
     let mut urls: Vec<String> = Vec::new();
-    if expect_sha256.is_some() {
-        urls.extend(mirrors.iter().filter_map(|p| mirror_url(p, url)));
-    }
+    urls.extend(mirrors.iter().filter_map(|p| mirror_url(p, url)));
     urls.push(url.to_string());
 
     // 镜像的可用性每天在变（实测同一天 ghfast.top 0.41 MB/s、gh-proxy.com
     // 0.08、ghproxy.net 已 502），写死的顺序会让"排第一的恰好最慢"变成常态。
     // 所以先各发一个 1 KB 的 Range 探一下，按响应快慢重排；直连永远排最后。
-    let ranked: Vec<(String, &'static str)> = if expect_sha256.is_some() && urls.len() > 2 {
+    let ranked: Vec<(String, &'static str)> = if urls.len() > 2 {
         let mirror_list: Vec<(String, &'static str)> = urls[..urls.len() - 1]
             .iter()
             .map(|u| (u.clone(), "镜像"))
@@ -604,19 +617,17 @@ pub async fn download_exe(
             Ok(r) => {
                 // 引擎自己算过 sha256，不用再读一遍 11 MB 的文件。
                 let got = r.sha256.clone();
-                if let Some(want) = expect_sha256 {
-                    if let Ok(mut f) = on.lock() {
-                        (*f)(DlMsg::Verifying);
-                    }
-                    if !got.eq_ignore_ascii_case(want) {
-                        let _ = std::fs::remove_file(&dest);
-                        last_err = format!(
-                            "{via}下载的内容和 GitHub 给的摘要对不上（期望 {}…，实际 {}…），已丢弃",
-                            &want[..want.len().min(12)],
-                            &got[..got.len().min(12)]
-                        );
-                        continue;
-                    }
+                if let Ok(mut f) = on.lock() {
+                    (*f)(DlMsg::Verifying);
+                }
+                if !got.eq_ignore_ascii_case(expect_sha256) {
+                    let _ = std::fs::remove_file(&dest);
+                    last_err = format!(
+                        "{via}下载的内容和 GitHub 给的摘要对不上（期望 {}…，实际 {}…），已丢弃",
+                        &expect_sha256[..expect_sha256.len().min(12)],
+                        &got[..got.len().min(12)]
+                    );
+                    continue;
                 }
                 // 引擎在重名时会改名成 `xxx (1).exe`；这里统一收回到
                 // `dest`，免得调用方按原文件名找不到。
@@ -1233,6 +1244,24 @@ mod tests {
             r.exe_sha256.as_deref(),
             Some("3a0fb552a5039bcb1a9551bee31eef0bb82a749a5339c63f6c206382f502eb40")
         );
+    }
+
+    #[test]
+    fn refuses_update_without_valid_digest() {
+        let good = "a".repeat(64);
+        assert_eq!(require_update_digest(Some(&good)).unwrap(), good);
+        assert!(require_update_digest(None).unwrap_err().contains("缺少"));
+        for bad in [
+            String::new(),
+            "abc".to_string(),
+            "z".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(
+                require_update_digest(Some(&bad)).is_err(),
+                "非法摘要不该被用于更新: {bad}"
+            );
+        }
     }
 
     #[test]

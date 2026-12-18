@@ -872,12 +872,29 @@ mod tests {
 
     #[test]
     fn fs_prefix_enforced_when_trusted() {
-        let c = ctx(false);
-        let bad = c.respond("fs.read", r#"{"path":"E:/other/x"}"#);
+        // 前缀必须在所有 runner 上都真实存在：Windows runner 没有 E: 盘，
+        // macOS/Linux 上 `E:/dl` 也不是绝对路径。用受控临时目录才测得到
+        // “权限通过、只是文件不存在”，而不是误撞规范化失败。
+        let base = review_tmp("fs-prefix");
+        let allowed = base.join("dl");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let prefix = allowed.to_string_lossy().to_string();
+        let c = temp_ctx("fs-prefix", vec![prefix]);
+        let outside = base.join("other").join("x");
+        let bad = c.respond(
+            "fs.read",
+            &json!({ "path": outside.to_string_lossy() }).to_string(),
+        );
         assert!(bad.contains("\"ok\":false"));
-        let good = c.respond("fs.read", r#"{"path":"E:/dl/definitely-missing-xyz"}"#);
+        let missing = allowed.join("definitely-missing-xyz");
+        let good = c.respond(
+            "fs.read",
+            &json!({ "path": missing.to_string_lossy() }).to_string(),
+        );
         // 路径在白名单内 → 通过权限检查，只是文件不存在
         assert!(!good.contains("权限不足"));
+        assert!(good.contains("读取失败") || good.contains("\"ok\":false"), "{good}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

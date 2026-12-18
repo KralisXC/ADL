@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use serde_json::{json, Value};
@@ -237,6 +237,14 @@ fn snapshot(gui: &Gui) -> Vec<TaskView> {
         .collect()
 }
 
+/// 主页/顶栏只要总数与状态计数，不需要把每条任务的 URL、路径、`runs` 全拷一遍。
+fn task_counts(gui: &Gui) -> (usize, usize, usize) {
+    let tasks = gui.tasks.lock().unwrap();
+    let done = tasks.iter().filter(|t| t.status == "completed").count();
+    let failed = tasks.iter().filter(|t| t.status == "failed").count();
+    (tasks.len(), done, failed)
+}
+
 // ───────────────────────── 应用 ─────────────────────────
 
 #[derive(Clone, PartialEq)]
@@ -390,6 +398,12 @@ struct App {
     // 插件 UI 缓存
     plugin_snapshot: Value,
     plugin_snapshot_at: Instant,
+    /// 停用插件的展示条目 / 市场「已安装」id：只随插件快照刷新，不每帧扫目录。
+    disabled_plugins: Vec<Value>,
+    installed_plugins: Vec<String>,
+    /// `history.json` 缓存：按文件 mtime + 长度失效，避免每秒多次解析同一份 JSON。
+    history_cache_stamp: Option<(SystemTime, u64)>,
+    history_cache: Option<Arc<adl_app::history::History>>,
     plugin_view: Option<Value>,
     plugin_edit: BTreeMap<(String, String), String>,
     // 唤醒/电源标志
@@ -1067,6 +1081,10 @@ impl App {
             status: None,
             plugin_snapshot: json!({}),
             plugin_snapshot_at: Instant::now() - Duration::from_secs(3600),
+            disabled_plugins: Vec::new(),
+            installed_plugins: Vec::new(),
+            history_cache_stamp: None,
+            history_cache: None,
             plugin_view: None,
             plugin_edit: BTreeMap::new(),
             wake,
@@ -1142,6 +1160,33 @@ impl App {
         self.status = Some((msg.into(), err, Instant::now()));
     }
 
+    /// 可见窗口是否有需要 4 Hz 跟进的状态（下载中的速度、提示条淡出、安装/更新流、
+    /// 新建下载小窗等）。空闲时降到 1 Hz，仍能及时收到后台线程的新任务/通知。
+    fn wants_fast_repaint(&self) -> bool {
+        let downloading = self
+            .gui
+            .tasks
+            .lock()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .any(|t| matches!(t.status.as_str(), "downloading" | "queued"))
+            })
+            .unwrap_or(false);
+        downloading
+            || self.status.is_some()
+            || self.toast.is_some()
+            || self.notices_dirty_at.is_some()
+            || self.bulk_convert.is_some()
+            || self.update_downloading
+            || self.update_rx.is_some()
+            || self.update_dl_rx.is_some()
+            || self.market_rx.is_some()
+            || self.market_installing.is_some()
+            || self.market_install_rx.is_some()
+            || !self.add_wins.is_empty()
+    }
+
     /// 记一条消息：落盘 + 立刻弹 toast。
     ///
     /// `set_status` 那条 6 秒就消失，重要事件（下完 / 失败 / 插件通知）
@@ -1169,7 +1214,32 @@ impl App {
             return;
         }
         let hooks = self.gui.hooks.lock().unwrap().clone();
-        self.plugin_snapshot = hooks.ui_snapshot(&load_plugin_settings());
+        let snapshot = hooks.ui_snapshot(&load_plugin_settings());
+        let root = plugins_root();
+        // 停用插件不在 hooks 快照里，市场「已装」还要看目录 / 配置。两件都只在
+        // 快照刷新时扫盘，不再放进每帧绘制函数里反复 read_dir + 解析 manifest。
+        let known: Vec<String> = snapshot
+            .get("all")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.disabled_plugins = plugins::disabled_plugin_entries(root.as_ref(), &known);
+        let mut installed = plugins::installed_ids(root.as_ref());
+        {
+            let cfg = self.gui.cfg.lock().unwrap();
+            // 配置里预留的 id（例如等待卸载的）也算市场口径里的已安装。
+            for id in cfg.plugins.keys().chain(cfg.pending_uninstall.iter()) {
+                if !installed.iter().any(|x| x == id) {
+                    installed.push(id.clone());
+                }
+            }
+        }
+        self.installed_plugins = installed;
+        self.plugin_snapshot = snapshot;
         if std::env::var_os("ADL_DEBUG_PLUGINS").is_some() {
             eprintln!(
                 "[dbg] all = {}",
@@ -1177,6 +1247,19 @@ impl App {
             );
         }
         self.plugin_snapshot_at = Instant::now();
+    }
+
+    /// 取当前历史台账的只读快照。磁盘文件没变时直接复用上次解析结果；
+    /// CLI / 后台任务写入会改 mtime/长度，下一次调用自动重载，不需要手动广播。
+    fn history_cached(&mut self) -> Arc<adl_app::history::History> {
+        let stamp = std::fs::metadata(adl_app::history::history_path())
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        if self.history_cache.is_none() || self.history_cache_stamp != stamp {
+            self.history_cache = Some(Arc::new(adl_app::history::History::load()));
+            self.history_cache_stamp = stamp;
+        }
+        Arc::clone(self.history_cache.as_ref().expect("刚刚已填充"))
     }
 
     fn reload_plugin_view(&mut self) {
@@ -2930,7 +3013,13 @@ impl eframe::App for App {
             self.show_safe_boot_modal(&ctx);
         }
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // 原先无论有没有活动都按 4 Hz 重绘，主页/插件页会跟着每秒多次读盘。
+        // 有活动时保持 250 ms；静止后降到 1 Hz，动画和异步通道各自仍会按需催帧。
+        ctx.request_repaint_after(Duration::from_millis(if self.wants_fast_repaint() {
+            250
+        } else {
+            1000
+        }));
     }
 }
 
@@ -3523,7 +3612,19 @@ impl App {
     /// 入口会让人犹豫"这两个有什么区别"。
     fn topbar(&mut self, ui: &mut egui::Ui) {
         let title = self.page_title();
-        let tasks = snapshot(&self.gui);
+        // 顶栏每帧都在，之前为了几个计数把整张任务表连同 `runs` 全克隆一遍。
+        // 这里只持有锁做聚合；任务弹层只在用户真的展开时才取有界快照。
+        let (total_tasks, running, done, conns) = {
+            let tasks = self.gui.tasks.lock().unwrap();
+            let running = tasks.iter().filter(|t| t.status == "downloading").count();
+            let done = tasks.iter().filter(|t| t.status == "completed").count();
+            let conns: u32 = tasks
+                .iter()
+                .filter(|t| t.status == "downloading")
+                .map(|t| t.connections)
+                .sum();
+            (tasks.len(), running, done, conns)
+        };
 
         // 限速：从配置读当前档位，chip 上直接显示
         let (limit, unit) = {
@@ -3536,17 +3637,10 @@ impl App {
         } else {
             format!("限速 {}", format_speed_unit(limit, &unit))
         };
-        let conns: u32 = tasks
-            .iter()
-            .filter(|t| t.status == "downloading")
-            .map(|t| t.connections)
-            .sum();
-        let running = tasks.iter().filter(|t| t.status == "downloading").count();
-        let done = tasks.iter().filter(|t| t.status == "completed").count();
         let progress_label = if running > 0 {
             format!("剩余 {running} / 完成 {done}")
         } else {
-            format!("完成 {done} 总计 {}", tasks.len())
+            format!("完成 {done} 总计 {total_tasks}")
         };
 
         let mut go_tasks = false;
@@ -3569,6 +3663,7 @@ impl App {
                     .on_hover_text(format!("进行中 {running}，已完成 {done}"));
                 egui::Popup::menu(&pr).show(|ui| {
                     ui.set_min_width(340.0);
+                    let tasks = snapshot(&self.gui);
                     if tasks.is_empty() {
                         adl_ui::widgets::hint(ui, "还没有任务");
                         return;
@@ -5251,16 +5346,14 @@ impl App {
     /// 的任务（包括失败的）—— 中断后没记账的不在内，这与任务列表口径一致。
     fn page_home(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
-        let tasks = snapshot(&self.gui);
-        let total = tasks.len();
-        let done = tasks.iter().filter(|t| t.status == "completed").count();
-        let failed = tasks.iter().filter(|t| t.status == "failed").count();
+        // 统计卡只要三个计数，没必要把每条任务的字符串与活跃 runs 拷一遍。
+        let (total, done, failed) = task_counts(&self.gui);
         // 累计下载看**历史台账**，不看当前任务表。
         //
         // 原来是从 `tasks` 里筛 completed 求和，用户一删任务那个数字就掉下来
         // —— 这跟"累计"两个字自相矛盾（m34668）。历史文件是长期档案，
         // 任务表只是"现在手上有什么"。
-        let hist = adl_app::history::History::load();
+        let hist = self.history_cached();
         let bytes: u64 = hist
             .tasks
             .iter()
@@ -5403,7 +5496,7 @@ impl App {
     /// 任务列表删了，这里还能看到每个任务下载的消耗）。
     fn page_history(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
-        let hist = adl_app::history::History::load();
+        let hist = self.history_cached();
         // 最近优先（`recent` 已按 id 降序排过）。
         let all: Vec<adl_app::history::TaskRecord> =
             hist.recent(usize::MAX).into_iter().cloned().collect();
@@ -5482,6 +5575,8 @@ impl App {
             let mut h = adl_app::history::History::load();
             h.tasks.clear();
             h.save();
+            self.history_cache = None;
+            self.history_cache_stamp = None;
             self.notify(
                 notice::Level::Info,
                 "已清空下载历史",

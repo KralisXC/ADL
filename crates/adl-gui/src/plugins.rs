@@ -124,7 +124,7 @@ pub(crate) fn plugins_root() -> Option<PathBuf> {
 /// "插件目录已存在"拒一次（用户 m42685 报的就是这个）。
 ///
 /// 装没装这件事，唯一的真相是**目录里有没有 `plugin.toml`**。
-fn installed_ids(root: Option<&PathBuf>) -> Vec<String> {
+pub(crate) fn installed_ids(root: Option<&PathBuf>) -> Vec<String> {
     let Some(root) = root else {
         return Vec::new();
     };
@@ -149,7 +149,7 @@ fn installed_ids(root: Option<&PathBuf>) -> Vec<String> {
 /// 快照里的 `all` 来自**已加载**的插件，而 `build_hooks` 在加载阶段就把停用的
 /// 插件过滤掉了 —— 于是停用一次，这个插件就会从清单里彻底消失，再也点不到
 /// 「启用」。这里直接扫目录读 `plugin.toml`，把清单里没有的补成停用条目。
-fn disabled_plugin_entries(root: Option<&PathBuf>, known: &[String]) -> Vec<Value> {
+pub(crate) fn disabled_plugin_entries(root: Option<&PathBuf>, known: &[String]) -> Vec<Value> {
     let Some(root) = root else {
         return Vec::new();
     };
@@ -297,13 +297,10 @@ impl App {
         let root = plugins_root();
 
         // 停用的插件不在快照里（没被加载），得从目录补回来，否则停用一次
-        // 就再也点不到「启用」了。
+        // 就再也点不到「启用」了。这份清单在刷新快照时已经扫过盘，这里只
+        // 克隆缓存，不在每帧绘制里重新 read_dir / 解析 plugin.toml。
         {
-            let known: Vec<String> = all
-                .iter()
-                .filter_map(|p| p.get("id").and_then(|x| x.as_str()).map(String::from))
-                .collect();
-            all.extend(disabled_plugin_entries(root.as_ref(), &known));
+            all.extend(self.disabled_plugins.iter().cloned());
 
             // 启用的排前面，同组按 id 排，列表才不会因为开关一次就跳动。
             let enabled_map: Vec<bool> = {
@@ -826,16 +823,8 @@ impl App {
                     // 判据是**磁盘上的目录**（`installed_ids`），不是
                     // `cfg.plugins` —— 后者只在手动拨开关时才写，从市场装完
                     // 根本不会留痕，于是「装完还能再装」。
-                    let installed: Vec<String> = {
-                        let mut v = installed_ids(root.as_ref());
-                        let cfg = self.gui.cfg.lock().unwrap();
-                        for id in cfg.plugins.keys().chain(cfg.pending_uninstall.iter()) {
-                            if !v.iter().any(|x| x == id) {
-                                v.push(id.clone());
-                            }
-                        }
-                        v
-                    };
+                    // 已在 refresh_plugin_snapshot 里按“目录 + 配置预留 id”算好缓存。
+                    let installed = self.installed_plugins.clone();
                     let entries = self.market_entries.clone();
                     // 正在装的那一条：阶段文字 + 下载进度条。
                     //

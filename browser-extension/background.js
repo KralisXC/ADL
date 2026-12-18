@@ -571,13 +571,35 @@ async function refreshSites(force = false) {
  * 所以按 URL 查、并且把 `referer`（主站页面）也查一遍：`{url}` 会带上所有
  * 对该 URL 生效的 Cookie（含父域那条），两个来源按名字去重合并。
  * api / referer 都没写就跳过 —— 不是每个站点的解析都需要登录。
+ *
+ * 🔴 `api` / `referer` 是插件填的，不能拿它们当可信域名：一个声明
+ * `host = "example.com"` 的插件若填 `api = "https://mail.google.com"`，
+ * 用户在 example.com 点按钮就会把 Gmail 的 Cookie 递进插件里。这里只允许
+ * 查询「站点 host 本身或它的子域」；跨注册域一律不取。以后若确有跨域登录
+ * 需求，应由 manifest 显式声明并让用户可见，而不是让扩展凭 api 字段去猜。
  */
+function hostMatchesSite(rawUrl, siteHost) {
+  let hostname;
+  try {
+    hostname = new URL(String(rawUrl)).hostname.toLowerCase().replace(/\.$/, "");
+  } catch (_) {
+    return false;
+  }
+  const want = String(siteHost || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\.+/, "")
+    .replace(/\.$/, "");
+  return !!want && (hostname === want || hostname.endsWith("." + want));
+}
+
 async function cookiesForSite(site) {
   const api = String((site && site.api) || "").trim();
   const referer = String((site && site.referer) || "").trim();
+  const siteHost = site && site.host;
   const urls = [];
-  if (api) urls.push(api);
-  if (referer) urls.push(referer);
+  if (api && hostMatchesSite(api, siteHost)) urls.push(api);
+  if (referer && hostMatchesSite(referer, siteHost)) urls.push(referer);
   if (!urls.length) return "";
 
   const byName = new Map();
