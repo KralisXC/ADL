@@ -31,6 +31,12 @@ pub struct ControlFile {
     pub bitfield: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// 探测阶段服务器声明的摘要。必须跟着控制文件走：续传时不会再探测，
+    /// 没有这两个字段，收尾校验就会被无声跳过，坏文件可能被当成成功。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_md5: Option<String>,
 }
 
 impl ControlFile {
@@ -44,6 +50,8 @@ impl ControlFile {
             piece_length,
             bitfield: hex::encode(table.to_bitfield(piece_length)),
             sha256: None,
+            digest_sha256: None,
+            content_md5: None,
         }
     }
 
@@ -70,13 +78,12 @@ impl ControlFile {
             }
         }
 
-        let json = serde_json::to_vec_pretty(self)?;
+        let json = serde_json::to_vec(self)?;
         std::fs::write(&tmp, &json)?;
 
-        // Windows 上 rename 到已存在的目标会失败，先删
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
+        // `std::fs::rename` 在 Windows 上用 ReplaceExisting 语义，可以直接
+        // 覆盖旧文件。先删再 rename 会留下一段"控制文件不存在"的窗口，
+        // 崩溃在那里就等于白白丢掉全部断点。
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }

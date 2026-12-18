@@ -26,15 +26,26 @@ use crate::segment::{SegState, SegmentTable};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 /// 进度回调的批量粒度：64 KB 上报一次。
 const PROGRESS_BATCH: u64 = 64 * 1024;
+/// 向 UI / 插件真正派发进度的最小间隔。
+///
+/// worker 的 64 KB 只是记账粒度，不是通知粒度：几十条高速连接每秒会产生
+/// 上千个事件，而每个事件都要全表统计完成量并重建活跃区间。通知压到
+/// 10 Hz 后界面依然流畅，调度器却少做两个数量级的无用扫描。
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// 断点控制文件的最短落盘间隔（暂停、失败、完成时仍立即保存）。
+/// 200ms 一次远够崩溃续传用，同时把"每完成 1 MiB 就重建整份位图并写盘"
+/// 从上百次/秒压到个位数/秒。
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(200);
 /// 读超时：多久没收到任何字节就算超时。
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// 调度器 tick：僵死检测 / 进度刷新 / 控制文件落盘检查。
@@ -382,14 +393,34 @@ pub async fn download(
     let mut existing: Option<(PathBuf, ControlFile)> = None;
     if !opts.restart {
         if let Some(p) = &guess_path {
-            if let Some(cf) = ControlFile::load(p)? {
-                existing = Some((p.clone(), cf));
+            match ControlFile::load(p) {
+                Ok(Some(cf)) => {
+                    if target_matches_control(p, &cf) {
+                        existing = Some((p.clone(), cf));
+                    } else {
+                        // 半成品已经被删掉/截断/换成别的文件：位图里的 Done
+                        // 不再可信。作废旧控制文件重新探测，绝不能新建一个
+                        // 零文件后跳过 Done 分片，留下静默空洞。
+                        eprintln!(
+                            "[engine] 作废控制文件（目标不存在或长度不符）: {}",
+                            p.display()
+                        );
+                        ControlFile::remove(p);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // 坏 JSON 只影响它自己，不能让整个下载直接失败；没有可用
+                    // 进度就从头来，且留着坏文件只会让每次重试都撞同一堵墙。
+                    eprintln!("[engine] 忽略损坏的控制文件 {}: {e}", p.display());
+                    ControlFile::remove(p);
+                }
             }
         }
         // 名字可能来自 Content-Disposition / 服务器 302，和 URL 猜名不一致；
         // 再按 URL 扫一遍目录里的 .adl，保证跨进程续传不因改名而丢失（用户 m01907）。
         if existing.is_none() {
-            existing = find_control_by_url(&opts.dir, &url)?;
+            existing = find_control_by_url(&opts.dir, &url);
         }
     }
 
@@ -407,6 +438,8 @@ pub async fn download(
                     etag: cf.etag.clone(),
                     last_modified: cf.last_modified.clone(),
                     final_url: cf.url.clone(),
+                    digest_sha256: cf.digest_sha256.clone(),
+                    content_md5: cf.content_md5.clone(),
                     ..Default::default()
                 },
                 cf.total,
@@ -532,6 +565,8 @@ pub async fn download(
     let mut cf = ControlFile::new(&url, total, &table, opts.piece_length);
     cf.etag = meta.etag.clone();
     cf.last_modified = meta.last_modified.clone();
+    cf.digest_sha256 = meta.digest_sha256.clone();
+    cf.content_md5 = meta.content_md5.clone();
     cf.save(&target_path)?;
 
     // ── 7. 并发调度 ─────────────────────────────────────────────────
@@ -547,6 +582,7 @@ pub async fn download(
     // 打开目录看一眼，或者中途删任务连半成品一起删。以前要等到下载成功
     // 才由 `DownloadResult` 带出路径，那些情形下界面拿到的都是 `None`
     // （用户 m48623：目录打不开、`.adl` 删不掉）。
+    let mut last_emit = Instant::now();
     emit_progress(&table, total, &speed, 0, &hooks, &on_progress, &target_path);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<WorkerEvent>();
@@ -701,11 +737,12 @@ pub async fn download(
                             last_any_progress = now;
                         }
                         hard_failures = 0;
-                        emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
-                        if newly > 0 || last_save.elapsed() >= Duration::from_secs(2) {
-                            cf.update_from(&table);
-                            let _ = cf.save(&target_path);
-                            last_save = Instant::now();
+                        // `newly` 只用于确认分片已完整落账；通知和存盘统一走
+                        // 时间节流，避免每 64 KB / 每 1 MiB 都做一遍全表工作。
+                        let _ = newly;
+                        if last_emit.elapsed() >= PROGRESS_MIN_INTERVAL {
+                            emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
+                            last_emit = Instant::now();
                         }
                     }
 
@@ -723,10 +760,13 @@ pub async fn download(
                         }
                         hard_failures = 0;
                         last_any_progress = Instant::now();
-                        cf.update_from(&table);
-                        let _ = cf.save(&target_path);
-                        last_save = Instant::now();
                         emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
+                        last_emit = Instant::now();
+                        if last_save.elapsed() >= CHECKPOINT_INTERVAL {
+                            cf.update_from(&table);
+                            let _ = cf.save(&target_path);
+                            last_save = Instant::now();
+                        }
                     }
 
                     WorkerEvent::Stopped { id, token, written } => {
@@ -738,6 +778,7 @@ pub async fn download(
                         let _ = cf.save(&target_path);
                         last_save = Instant::now();
                         emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
+                        last_emit = Instant::now();
                     }
 
                     WorkerEvent::Failed { id, token, error } => {
@@ -867,7 +908,8 @@ pub async fn download(
                 }
 
                 emit_progress(&table, total, &speed, active.len(), &hooks, &on_progress, &target_path);
-                if last_save.elapsed() >= Duration::from_secs(2) {
+                last_emit = Instant::now();
+                if last_save.elapsed() >= CHECKPOINT_INTERVAL {
                     cf.update_from(&table);
                     let _ = cf.save(&target_path);
                     last_save = Instant::now();
@@ -881,6 +923,11 @@ pub async fn download(
         for r in active.values() {
             let _ = r.stop_tx.send(true);
         }
+        // 失败退出前把已经完整写进磁盘的分片记下来，下次还能续传。
+        if table.completed() > 0 {
+            cf.update_from(&table);
+            let _ = cf.save(&target_path);
+        }
         // 一点数据都没下到（例如插件拒绝了响应、服务器返回 HTML 错误页）时，
         // 预分配出来的空文件和控制文件都是垃圾，直接清掉，避免看起来像"下了一半"。
         if table.completed() == 0 {
@@ -893,7 +940,14 @@ pub async fn download(
         return Err(AdlError::Unknown("下载循环提前结束但未完成".into()));
     }
 
-    let sha256 = hash_file(&target_path)?;
+    // 整文件校验可能是几十 GB 的读。放到阻塞线程池算，别让大文件收尾
+    // 把 Tokio 的异步工作线程堵死、拖慢其它任务和暂停响应。
+    let sha256 = {
+        let p = target_path.clone();
+        tokio::task::spawn_blocking(move || hash_file(&p))
+            .await
+            .map_err(|e| AdlError::Unknown(format!("计算 SHA-256 的后台任务失败: {e}")))??
+    };
     // 服务器若通过 Digest 头声明了 SHA256 就核对（用户 m02040：带就校验，不带不验）。
     if let Some(expect) = &meta.digest_sha256 {
         if !expect.eq_ignore_ascii_case(&sha256) {
@@ -908,7 +962,12 @@ pub async fn download(
     }
     // 服务器若声明了 MD5（部分资源站/盗版游戏校验用）也核对。
     if let Some(expect) = &meta.content_md5 {
-        let actual = crate::md5::md5_file(&target_path)?;
+        let actual = {
+            let p = target_path.clone();
+            tokio::task::spawn_blocking(move || crate::md5::md5_file(&p))
+                .await
+                .map_err(|e| AdlError::Unknown(format!("计算 MD5 的后台任务失败: {e}")))??
+        };
         if !expect.eq_ignore_ascii_case(&actual) {
             let _ = std::fs::remove_file(&target_path);
             ControlFile::remove(&target_path);
@@ -1092,11 +1151,15 @@ async fn do_run(job: &WorkerJob, ctx: &WorkerCtx) -> std::result::Result<(), Wor
     }
 
     // ── 写盘 ────────────────────────────────────────────────────────
-    let mut file = match open_target_rw(&ctx.target).await {
+    let std_file = match open_target_rw(&ctx.target).await {
         Ok(f) => f,
         Err(e) => return Err(WorkerAbort::Failed(e)),
     };
-    if let Err(e) = file.seek(SeekFrom::Start(job.byte_start)) {
+    // tokio::fs 把 seek/write 交给阻塞线程池：网络多连接时即使磁盘卡顿，
+    // 也不会把异步运行时的工作线程一起钉住。每次 write_all 返回即已交给
+    // 操作系统，记账的 written 仍然代表真正落盘的字节。
+    let mut file = tokio::fs::File::from_std(std_file);
+    if let Err(e) = file.seek(SeekFrom::Start(job.byte_start)).await {
         return Err(WorkerAbort::Failed(AdlError::Io(e)));
     }
 
@@ -1118,7 +1181,7 @@ async fn do_run(job: &WorkerJob, ctx: &WorkerCtx) -> std::result::Result<(), Wor
                 match chunk {
                     None => break,
                     Some(Ok(bytes)) => {
-                        if let Err(e) = file.write_all(&bytes) {
+                        if let Err(e) = file.write_all(&bytes).await {
                             return Err(WorkerAbort::Failed(if is_disk_full(&e) {
                                 AdlError::DiskFull
                             } else {
@@ -1145,7 +1208,7 @@ async fn do_run(job: &WorkerJob, ctx: &WorkerCtx) -> std::result::Result<(), Wor
         }
     }
 
-    let _ = file.flush();
+    let _ = file.flush().await;
     drop(file);
 
     if stopped {
@@ -1192,8 +1255,14 @@ async fn download_unknown_length(
         })
         .unwrap_or_else(path::fallback_timestamp_name);
 
-    let target = path::to_long_path(&opts.dir.join(path::sanitize_name(&name)));
-    let mut file = std::fs::File::create(&target)?;
+    let base = opts.dir.join(path::sanitize_name(&name));
+    // 与已知总长的路径保持同一重名策略：除非显式 --restart，不覆盖已有文件。
+    let target = path::to_long_path(&if opts.restart {
+        base
+    } else {
+        path::unique_path(&base)
+    });
+    let mut file = tokio::fs::File::create(&target).await?;
 
     let mut req = client
         .get(url)
@@ -1201,6 +1270,9 @@ async fn download_unknown_length(
         .timeout(READ_TIMEOUT);
     for (k, v) in &opts.headers {
         req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(r) = opts.referer.as_deref().filter(|s| !s.is_empty()) {
+        req = req.header("Referer", r);
     }
 
     let resp = req.send().await.map_err(map_reqwest)?;
@@ -1217,11 +1289,12 @@ async fn download_unknown_length(
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut last_report = 0u64;
+    let mut last_emit = Instant::now();
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(map_reqwest)?;
-        file.write_all(&chunk)?;
+        file.write_all(&chunk).await?;
         hasher.update(&chunk);
         total += chunk.len() as u64;
         speed_tracker.add(chunk.len() as u64);
@@ -1229,8 +1302,11 @@ async fn download_unknown_length(
             lim.consume(chunk.len() as u64).await;
         }
 
-        if total - last_report >= PROGRESS_BATCH {
+        if total - last_report >= PROGRESS_BATCH
+            && last_emit.elapsed() >= PROGRESS_MIN_INTERVAL
+        {
             last_report = total;
+            last_emit = Instant::now();
             let p = Progress {
                 completed: total,
                 total: 0,
@@ -1247,7 +1323,7 @@ async fn download_unknown_length(
             }
         }
     }
-    file.flush()?;
+    file.flush().await?;
     drop(file);
 
     let sha256 = hex::encode(hasher.finalize());
@@ -1261,7 +1337,12 @@ async fn download_unknown_length(
         }
     }
     if let Some(expect) = &meta.content_md5 {
-        let actual = crate::md5::md5_file(&target)?;
+        let actual = {
+            let p = target.clone();
+            tokio::task::spawn_blocking(move || crate::md5::md5_file(&p))
+                .await
+                .map_err(|e| AdlError::Unknown(format!("计算 MD5 的后台任务失败: {e}")))??
+        };
         if !expect.eq_ignore_ascii_case(&actual) {
             let _ = std::fs::remove_file(&target);
             return Err(AdlError::ChecksumMismatch {
@@ -1383,12 +1464,28 @@ async fn open_target_rw(path: &Path) -> Result<std::fs::File> {
     ))
 }
 
+/// 控制文件对应的目标文件是否还值得信任。
+///
+/// 只核对"存在 + 普通文件 + 长度等于记录的总长"。同长度的外部篡改靠服务器
+/// 摘要兜底；缺失/截断/被换成别的文件则是常见操作（手工删半成品、磁盘清理），
+/// 这类情况下 Done 位图一定不再可信，必须整单重下。
+fn target_matches_control(target: &Path, cf: &ControlFile) -> bool {
+    let p = path::to_long_path(target);
+    match std::fs::metadata(&p) {
+        Ok(md) => md.is_file() && md.len() == cf.total,
+        Err(_) => false,
+    }
+}
+
 /// 在下载目录里按 URL 找匹配的控制文件（落盘名可能与 URL/--out 猜出的名字不同，
 /// 例如名字来自 Content-Disposition 或 302 后的地址）。保证跨进程续传不因改名丢失。
-fn find_control_by_url(dir: &Path, url: &str) -> Result<Option<(PathBuf, ControlFile)>> {
+///
+/// 扫描是尽力而为：单个坏文件 / 读不了的条目只跳过它自己，绝不让同一目录里
+/// 的无关 `.adl` 把新下载拦死。
+fn find_control_by_url(dir: &Path, url: &str) -> Option<(PathBuf, ControlFile)> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(_) => return Ok(None),
+        Err(_) => return None,
     };
     for e in rd.flatten() {
         let p = e.path();
@@ -1396,13 +1493,27 @@ fn find_control_by_url(dir: &Path, url: &str) -> Result<Option<(PathBuf, Control
             continue;
         }
         let data = p.with_extension("");
-        if let Some(cf) = ControlFile::load(&data)? {
-            if cf.url == url {
-                return Ok(Some((data, cf)));
+        match ControlFile::load(&data) {
+            Ok(Some(cf)) if cf.url == url => {
+                if target_matches_control(&data, &cf) {
+                    return Some((data, cf));
+                }
+                eprintln!(
+                    "[engine] 跳过失效的续传记录（目标不存在或长度不符）: {}",
+                    data.display()
+                );
+                ControlFile::remove(&data);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "[engine] 扫描时忽略损坏的控制文件 {}: {err}",
+                    p.display()
+                );
             }
         }
     }
-    Ok(None)
+    None
 }
 
 pub(crate) fn map_reqwest(e: reqwest::Error) -> AdlError {    if e.is_timeout() {
