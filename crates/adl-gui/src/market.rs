@@ -29,13 +29,15 @@ pub const DEFAULT_INDEX_URL: &str =
 
 /// 校验索引签名用的 ed25519 公钥（32 字节，base64）。
 ///
-/// 私钥只在我这边离线保存（`probe/adl-index-priv.pem`，不入库）。发布索引时用
-/// `scripts/sign-index.js` 生成 `index.json.sig`（对 `index.json` 的**原始字节**
+/// 私钥保存在仓库之外、仅当前用户可读写的受控目录，绝不放进工作区或入库。
+/// 发布索引时用 `scripts/sign-index.js` 显式指定仓库外的私钥路径（或
+/// `ADL_INDEX_KEY`）生成 `index.json.sig`（对 `index.json` 的**原始字节**
 /// 签名，base64 编码），一起推到 `adl-extensions` 的 main 分支。
 ///
-/// 🔴 换密钥等于让所有老版本失去校验能力，只能靠发新版本换公钥 —— 所以这把
-/// 密钥要留着，别随手重新生成。
-pub const INDEX_PUBKEY_B64: &str = "arrI2a/wB7xEnYy3JCAoZ6SAqBhSXlwqXVS5QUOwwUw=";
+/// 🔴 2026-12-18 已轮换：旧公钥 `arrI2a/wB7xEnYy3JCAoZ6SAqBhSXlwqXVS5QUOwwUw=`
+/// 对应的私钥曾留在工作区，已备份到仓库外并从工程目录移除，不再用于签名。
+/// 换密钥会让所有老版本拒绝新索引，必须同时发新版本内置上面的新公钥。
+pub const INDEX_PUBKEY_B64: &str = "PcZK7fuxC1ZNrtyrQez44QSnMyK2QV3hkS5sZsK37do=";
 
 /// 宿主支持的插件 API 版本（与 `adl_plugin::manifest` 里的 `API_VERSION` 对齐）。
 pub const HOST_API: u32 = adl_plugin::manifest::API_VERSION;

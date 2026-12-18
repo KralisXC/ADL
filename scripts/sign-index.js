@@ -6,10 +6,12 @@
 // 所以索引本身要用 ed25519 私钥签名，ADL 里内置对应的公钥
 // （`crates/adl-gui/src/market.rs` 的 `INDEX_PUBKEY_B64`）做校验。
 //
-// 用法（私钥文件不要入库、不要外传）：
-//   node scripts/sign-index.js <index.json> [私钥.pem]
+// 用法（私钥只放仓库外的受控目录，不要入库、不要外传）：
+//   $env:ADL_INDEX_KEY = 'E:\secure\adl-index-priv.pem'
+//   node scripts/sign-index.js <index.json>
+// 或 node scripts/sign-index.js <index.json> <仓库外的私钥.pem>
 //
-// 私钥默认读 $ADL_INDEX_KEY 或 ./adl-index-priv.pem。
+// 不再默认读工作区里的 ./adl-index-priv.pem，避免密钥文件又被放回工程目录。
 // 输出写到 <index.json>.sig（base64 单行，末尾带换行）。
 //
 // 🔴 签的是文件的**原始字节**，所以别在签名之后再跑格式化工具；
@@ -25,11 +27,15 @@ function main() {
     process.exit(2);
   }
   const indexPath = args[0];
-  const keyPath = args[1] || process.env.ADL_INDEX_KEY || "adl-index-priv.pem";
+  const keyPath = args[1] || process.env.ADL_INDEX_KEY || "";
 
   if (!fs.existsSync(indexPath)) {
     console.error("找不到索引文件: " + indexPath);
     process.exit(1);
+  }
+  if (!keyPath) {
+    console.error("必须用第二个参数或 ADL_INDEX_KEY 指定仓库外的私钥路径（不能留空）");
+    process.exit(2);
   }
   if (!fs.existsSync(keyPath)) {
     console.error("找不到私钥: " + keyPath);
