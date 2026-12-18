@@ -75,7 +75,21 @@ jobs:
           output-artifact-directory: signed
 
   macos:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 两套都出。arm64 由 Intel runner 交叉编译（workflow 已安装两个 Rust
+          # target），ADL_MACOS_ARCH 让脚本选 aarch64 / x86_64 并写进产物文件名。
+          - os: macos-15-intel
+            arch: x86_64
+            artifact: macos-intel
+          - os: macos-15-intel
+            arch: arm64
+            artifact: macos-arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      ADL_MACOS_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,7 +122,7 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: macos
+          name: ${{ matrix.artifact }}
           # dmg 和 pkg 是给用户的两个入口（拖进去 / 点下一步）。
           # zip 也得留着 —— 自动更新拿它当更新载荷（见 update.rs 的
           # `is_app_bundle` / `install_app_bundle`，它只认 zip），别删。
@@ -155,7 +169,8 @@ jobs:
       - name: 取回产物
         uses: actions/download-artifact@v4
         with:
-          name: macos
+          pattern: macos-*
+          merge-multiple: true
           path: dist
 
       - name: 发版（追加 macOS 资产）

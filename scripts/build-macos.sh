@@ -21,7 +21,7 @@ echo "版本 $VERSION"
 # ── 1. 先按正确的 target 编 ──
 # 不指定 target 的话，Intel 机器上跑出来的是 x86_64，Apple Silicon 得靠
 # Rosetta 转 —— 用户要的是 M 芯片原生。
-ARCH="$(uname -m)"
+ARCH="${ADL_MACOS_ARCH:-$(uname -m)}"
 if [ "$ARCH" = "arm64" ]; then
   TARGET="aarch64-apple-darwin"
 else
