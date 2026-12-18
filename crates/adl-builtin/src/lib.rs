@@ -19,6 +19,7 @@
 
 mod hooks;
 mod plugins;
+pub mod resolver;
 
 pub use hooks::{human_size, BuiltinHooks, NotifyFn, BROWSER_UA};
 pub use plugins::{BuiltinInfo, CATALOG};

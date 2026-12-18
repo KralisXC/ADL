@@ -261,6 +261,9 @@ pub struct UiSetting {
     pub options: Vec<String>,
     #[serde(default)]
     pub default: String,
+    /// 设置项下方的人话说明 / 风险提示（可选）。
+    #[serde(default)]
+    pub note: String,
 }
 
 fn default_setting_kind() -> String {

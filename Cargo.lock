@@ -129,7 +129,9 @@ name = "adl-builtin"
 version = "0.4.0"
 dependencies = [
  "adl-core",
+ "reqwest",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -148,6 +150,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

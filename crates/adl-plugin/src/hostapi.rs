@@ -20,6 +20,27 @@ use std::sync::{Arc, Mutex, OnceLock};
 static GRANTS: OnceLock<Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
     OnceLock::new();
 
+/// 宿主加载的插件设置快照（plugin_id -> key -> value）。
+///
+/// 设置文件由界面进程管理；这里存最近一次成功保存后的值，让插件在动作里
+/// `adl.settings.get(key, 默认)` 真能读到用户选项，而不是永远拿到默认值。
+/// 仍然只在 Trusted 或用户放行后放行，安全模式读不到。
+static SETTINGS_VALUES: OnceLock<Mutex<crate::ui::SettingsValues>> = OnceLock::new();
+
+pub fn set_settings_values(values: crate::ui::SettingsValues) {
+    let lock = SETTINGS_VALUES.get_or_init(|| Mutex::new(crate::ui::SettingsValues::new()));
+    if let Ok(mut current) = lock.lock() {
+        *current = values;
+    }
+}
+
+fn setting_for(plugin: &str, key: &str) -> Option<String> {
+    SETTINGS_VALUES
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|values| values.get(plugin).and_then(|m| m.get(key)).cloned())
+}
+
 fn grant_slot(plugin_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
     let map = GRANTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut g = match map.lock() {
@@ -252,8 +273,10 @@ impl HostCtx {
                 }
                 let key = p.get("key").and_then(Value::as_str).unwrap_or("");
                 let def = p.get("default").cloned().unwrap_or(Value::Null);
-                let _ = key;
-                self.ok_data(def)
+                match setting_for(&self.plugin_id, key) {
+                    Some(v) => self.ok_data(Value::String(v)),
+                    None => self.ok_data(def),
+                }
             }
             "httpGet" => {
                 // 插件联网是显式能力：manifest 必须写 `net = true`，且只有
@@ -853,6 +876,39 @@ mod tests {
     fn log_always_allowed() {
         let r = ctx(true).respond("log", r#"{"msg":"hi"}"#);
         assert!(r.contains("\"ok\":true"));
+    }
+
+    #[test]
+    fn settings_get_reads_saved_values_after_trust_and_denies_safe() {
+        let mut values = crate::ui::SettingsValues::new();
+        let mut one = std::collections::BTreeMap::new();
+        one.insert("greeting".to_string(), "hello-saved".to_string());
+        values.insert("settings-probe".to_string(), one);
+        set_settings_values(values);
+        let trusted = HostCtx::new(
+            "settings-probe".into(),
+            Permissions::default(),
+            Mode::Trusted,
+        );
+        let r = trusted.respond(
+            "settings.get",
+            r#"{"key":"greeting","default":"fallback"}"#,
+        );
+        assert!(r.contains("hello-saved"), "{r}");
+        // 未声明/默认值：键不存在仍返回调用方默认。
+        let d = trusted.respond("settings.get", r#"{"key":"missing","default":"fallback"}"#);
+        assert!(d.contains("fallback"), "{d}");
+        let safe = HostCtx::new(
+            "settings-probe-safe".into(),
+            Permissions::default(),
+            Mode::Safe,
+        );
+        let denied = safe.respond(
+            "settings.get",
+            r#"{"key":"greeting","default":"fallback"}"#,
+        );
+        assert!(denied.contains("\"ok\":false"), "{denied}");
+        assert!(!denied.contains("hello-saved"), "{denied}");
     }
 
     #[test]

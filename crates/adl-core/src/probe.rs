@@ -180,8 +180,17 @@ async fn probe_once(
         }
     }
 
-    // 让探测响应自己读干净，否则连接无法复用
-    let _ = resp.bytes().await;
+    // 206/416 的探测正文最多只有几个字节，读干净无妨。
+    // 但 200 表示服务器忽略了 Range：chunked / 未知长度时响应体可能是**整份文件**，
+    // 以前在这里 `resp.bytes().await` 会把整份内容先读进内存，然后再走
+    // download_unknown_length 重新下一遍 —— 大文件直接双倍流量甚至 OOM。
+    // 我们的池配置 pool_max_idle_per_host(0) 本来就不复用连接，200 探测直接
+    // 丢弃响应关闭连接即可，正文一个字节都不要读。
+    if matches!(probe, Probe::Ranged { .. } | Probe::Unsatisfiable { .. }) {
+        let _ = resp.bytes().await;
+    } else {
+        drop(resp);
+    }
     meta.final_url = meta.final_url.clone();
     Ok((probe, meta))
 }

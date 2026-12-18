@@ -77,6 +77,10 @@ impl GuiHooks {
     /// 站点解析（`resolve.rs`）是插件干的活，动手之前要问一句 —— 没装就得
     /// 告诉用户去市场装，装了没放行就得弹确认框，别让占位窗干等着。
     pub fn plugin_allowed(&self, plugin: &str) -> bool {
+        // 内置解析引擎不经 QuickJS、没有插件权限闸：它是固定常开能力。
+        if plugin == adl_builtin::resolver::ID {
+            return true;
+        }
         self.plugins.allowed_by_id(plugin)
     }
 
@@ -87,10 +91,26 @@ impl GuiHooks {
     /// 这里只做 `ui_snapshot` 的取字段动作。
     pub fn sites(&self) -> Vec<serde_json::Value> {
         let snap = self.ui_snapshot(&adl_plugin::ui::SettingsValues::new());
-        snap.get("sites")
+        let mut out = adl_builtin::resolver::sites();
+        let extra = snap.get("sites")
             .and_then(|x| x.as_array())
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for s in extra {
+            // 内置解析引擎优先：旧用户装过的 com.kralisxc.site-resolver 仍可
+            // 留着给其他站点用，但同一个站点（id+host）不能重复下发，否则
+            // 扩展会看到两个相同按钮来源。
+            let id = s.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let host = s.get("host").and_then(|x| x.as_str()).unwrap_or("");
+            let duplicate = out.iter().any(|b| {
+                b.get("id").and_then(|x| x.as_str()) == Some(id)
+                    && b.get("host").and_then(|x| x.as_str()) == Some(host)
+            });
+            if !duplicate {
+                out.push(s);
+            }
+        }
+        out
     }
 }
 
@@ -236,5 +256,19 @@ mod tests {
             h.on_response(0, 200, Some("text/html")).unwrap(),
             ResponseVerdict::Allow
         );
+    }
+
+    #[test]
+    fn builtin_resolver_is_available_without_any_external_plugin() {
+        let h = GuiHooks::new(
+            BuiltinHooks::all_enabled(),
+            Arc::new(PluginHooks::new(Vec::new())),
+        );
+        assert!(h.plugin_allowed(adl_builtin::resolver::ID));
+        let sites = h.sites();
+        assert_eq!(sites.len(), 1, "没有外部插件时也应下发内置站点");
+        assert_eq!(sites[0]["plugin"], adl_builtin::resolver::ID);
+        assert_eq!(sites[0]["id"], "mse");
+        assert_eq!(sites[0]["host"], "bilibili.com");
     }
 }

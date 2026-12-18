@@ -29,6 +29,61 @@ pub enum PowerEvent {
     Other,
 }
 
+/// 当前供电状态（只读快照）。取不到时 `known = false`，调用方按插电性能运行。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PowerStatus {
+    pub known: bool,
+    pub on_ac: bool,
+    pub battery_percent: Option<u8>,
+    pub battery_saver: bool,
+}
+
+impl PowerStatus {
+    /// 电池供电或系统开了节能模式时降低界面动画帧率/刷新开销。
+    pub fn low_power(&self) -> bool {
+        self.known && (!self.on_ac || self.battery_saver)
+    }
+}
+
+static LOW_POWER_HINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 主界面刷新电源状态后写入这里，供队列/进度回调线程读取（不必各自调 Win32）。
+pub fn set_low_power_hint(on: bool) {
+    LOW_POWER_HINT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn low_power_hint() -> bool {
+    LOW_POWER_HINT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 读取一次电源状态。Windows 走 `GetSystemPowerStatus`；其它平台暂按插电处理。
+#[cfg(windows)]
+pub fn power_status() -> PowerStatus {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: 只传一个有效的本栈结构体指针，API 失败时不读取未初始化以外的字段。
+    unsafe {
+        let mut raw: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        if GetSystemPowerStatus(&mut raw) == 0 {
+            return PowerStatus::default();
+        }
+        let known = raw.ACLineStatus != 255;
+        let on_ac = raw.ACLineStatus == 1;
+        let battery_percent = (raw.BatteryLifePercent <= 100).then_some(raw.BatteryLifePercent);
+        PowerStatus {
+            known,
+            on_ac,
+            battery_percent,
+            battery_saver: raw.SystemStatusFlag != 0,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn power_status() -> PowerStatus {
+    PowerStatus::default()
+}
+
 /// 把 Rust 字符串转成 Windows API 要的 UTF-16 + NUL 结尾。
 ///
 /// 只有 `#[cfg(windows)]` 的那些函数用得到（注册表、`SHBrowseForFolderW`、
@@ -111,6 +166,81 @@ pub fn integrity_level() -> String {
 #[cfg(not(windows))]
 pub fn integrity_level() -> String {
     "非 Windows，不适用".to_string()
+}
+
+/// 当前进程是否已经提升（管理员 High / System 完整性）。
+pub fn is_elevated_process() -> bool {
+    let s = integrity_level();
+    s.contains("(High)") || s.contains("(System)")
+}
+
+/// 当前是否被外壳/脚本降到了 Low 完整性（Low 下大量设置与托盘 API 会被拒）。
+pub fn is_low_integrity() -> bool {
+    integrity_level().contains("(Low)")
+}
+
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(slashes * 2 + 1));
+            out.push('"');
+            slashes = 0;
+        } else {
+            out.push_str(&"\\".repeat(slashes));
+            slashes = 0;
+            out.push(ch);
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
+/// 以管理员身份重新拉起同一个 exe（UAC）。用户取消时返回 false，调用方继续
+/// 以当前（中等）权限运行；不会在拒绝后反复弹框（调用方先落 prompted 标记）。
+#[cfg(windows)]
+pub fn relaunch_elevated(args: &[String]) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params_text = args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = if params_text.is_empty() {
+        None
+    } else {
+        Some(wide(&params_text))
+    };
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ref().map(|p| p.as_ptr()).unwrap_or(std::ptr::null()),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (h as isize) > 32
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_elevated(_args: &[String]) -> bool {
+    false
 }
 
 // ───────────────────────── 单实例 ─────────────────────────
@@ -1959,5 +2089,42 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), v.len(), "allowed_origins 里有重复项: {v:?}");
+    }
+
+    #[test]
+    fn low_power_only_for_known_battery_or_energy_saver() {
+        // 取不到状态、或明确插电且没开节能：保持全速动画节奏。
+        assert!(!PowerStatus::default().low_power());
+        assert!(!PowerStatus {
+            known: true,
+            on_ac: true,
+            battery_percent: Some(80),
+            battery_saver: false,
+        }
+        .low_power());
+        // 电池供电，或插电但系统开了节能模式：都进入省电节奏。
+        assert!(PowerStatus {
+            known: true,
+            on_ac: false,
+            battery_percent: Some(55),
+            battery_saver: false,
+        }
+        .low_power());
+        assert!(PowerStatus {
+            known: true,
+            on_ac: true,
+            battery_percent: Some(80),
+            battery_saver: true,
+        }
+        .low_power());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_relaunch_argument_quoting_preserves_spaces_and_quotes() {
+        assert_eq!(quote_windows_arg("--wait-lock"), "--wait-lock");
+        assert_eq!(quote_windows_arg("C:\\a b\\c.zip"), "\"C:\\a b\\c.zip\"");
+        assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_windows_arg("C:\\dir with space\\"), "\"C:\\dir with space\\\\\"");
     }
 }

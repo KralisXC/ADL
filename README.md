@@ -72,6 +72,13 @@
 
 ---
 
+## Windows 权限策略
+
+- 安装包按当前用户安装，本身不强制 UAC；**安装后第一次在全新数据目录启动**时默认请求一次管理员权限（推荐）。用户拒绝则继续以当前中等完整性运行，不会反复弹窗。
+- 平时双击按 Windows 普通令牌（中完整性）运行；右键「以管理员身份运行」或从已提升终端启动时保持高完整性。
+- 自动更新用 `--wait-lock` 重启，默认保持中权限，不额外弹 UAC。
+- 若被外部脚本/受限父进程降为 Low 完整性，会在启动日志写明并尝试恢复管理员；`ADL_NO_FIRST_RUN_ELEVATE=1` 可在自动化测试中跳过首次询问。
+
 ## 构建
 
 需要 Rust 稳定版（本仓在 `rustc 1.99` / MSVC 工具链上开发）。Windows 上要能离线构建，请确保本机有 VS 的 `cl.exe`（`rquickjs` 用它编译内嵌的 QuickJS C 源码）。
@@ -81,7 +88,7 @@ cargo build --release -p adl-gui    # 界面（target/release/adl-gui.exe）
 cargo build --release -p adl-app    # 命令行（target/release/adl.exe）
 ```
 
-体积优化已在根 `Cargo.toml` 配好（`opt-level="z"` + `lto="fat"` + `panic="abort"` + `strip`），默认 `crt-static`，不依赖 VC++ 运行库。产物约 14 MB（界面）/ 3.4 MB（命令行）。
+发布配置在根 `Cargo.toml`（`opt-level=3` + `lto="fat"` + `codegen-units=1` + `panic="abort"` + `strip`）：0.4.0 起从偏体积的 `opt-level="z"` 换成偏运行速度，仍保持单 exe、十几 MB 级别；默认 `crt-static`，不依赖 VC++ 运行库。实测体积以 `dist/` 或 release 产物为准。
 
 Linux / BSD 需要额外装 `libxkbcommon`、`wayland`、`x11` 的头文件（eframe 的 `x11`/`wayland` feature 已开，`tray-icon` 在 Linux 走 `ksni`，不依赖 GTK）。
 
@@ -260,7 +267,7 @@ macOS 上自动接管请用 Edge / Chrome / Brave / Vivaldi / Arc。
 
 - **媒体悬浮按钮**：鼠标停在 ≥120px 的视频/图片上，浮出「↓ ADL」按钮（闭合 shadow DOM，不污染页面）。点了有「已发送… / 已提交」的三态反馈。
 - **视频站**：按钮直接插进播放器控制条右侧、画中画左边，跟原生图标同尺寸（36×22）。
-- **站点知识在插件里**：认页、调接口、挑画质、探节点都由 [`com.kralisxc.site-resolver`](plugins/com.kralisxc.site-resolver/) 干，插件用 `[[ui.sites]]` 声明"认哪个域、视频号在路径哪、接口和 Referer、按钮插哪儿"，桌面端把这张表经 `/bridge` 下发给扩展。**本体和扩展里一个站点名都没有** —— 站点改版更新插件就行，不用等发版。
+- **内置解析引擎 + 可扩展站点**：0.4.0 起视频站解析由 `adl-builtin::resolver`（Rust 原生 async）随包内置、固定常开，不需要去市场装插件。它**直接调用视频站自己的公开接口**（如 B 站的 `api.bilibili.com/x/web-interface/view` 与 `/x/player/playurl`），再在本机探测 CDN 是否支持 Range，**不使用第三方解析地址/代理**；只有用户在网页上点下载按钮时才使用扩展带来的同域登录 Cookie。旧的外部 [`com.kralisxc.site-resolver`](plugins/com.kralisxc.site-resolver/) 插件仍可给其他站点或旧版 ADL 用，重复的内置站点会被去重。
 - **高清画质**：走播放接口的 dash 分轨，选最高画质并自动降级（没登录一般到 480P，登录后更高；登录 Cookie 由扩展从浏览器取来一起递过去）。CDN 节点轮换且有坏节点，视频轨和音频轨**各自**找第一个可用的，都探不通才重新问接口。下载完由转换插件的 ffmpeg 合并成 mp4、删掉中间文件。
 
 ### 安全

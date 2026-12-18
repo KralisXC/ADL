@@ -208,6 +208,7 @@ pub fn collect(plugins: &[LoadedPlugin], values: &SettingsValues, trusted: bool)
                 "kind": if s.kind.is_empty() { "string" } else { &s.kind },
                 "options": s.options,
                 "default": s.default,
+                "note": s.note,
                 "value": setting_value(values, &p.id, &s.key, &s.default),
                 // 能改 = 信任模式、或用户放过行。以前只有 trusted 一种途径，
                 // 于是 safe 模式下所有插件设置都是灰的 —— 连"关掉通知"都做不到。

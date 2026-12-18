@@ -1,25 +1,17 @@
-//! 站点解析的调度层：问插件"这条视频该下哪个地址"，再把结果填回占位窗。
+//! 站点解析的调度层：问解析引擎"这条视频该下哪个地址"，再把结果填回占位窗。
 //!
-//! ## 为什么这里只剩这么点代码
+//! ## 当前架构（0.4.0 起）
 //!
-//! 早先这一整套（认页面、调接口、挑画质、探节点、算文件名）都写在浏览器扩展
-//! 里，改一次站点就得重发扩展、等几天审核（用户 m46506）。后来一度想搬进
-//! 本体，但用户 m46604 定了更彻底的办法：
+//! **核心解析引擎内置**：`adl_builtin::resolver` 是 Rust 原生 async 实现，
+//! 随安装包固定提供、不需要市场安装也不能关闭。它直接调用视频站自己的公开
+//! 接口、由本机探测 CDN，不使用任何第三方解析服务；站点与按钮位置由内置
+//! `sites()` 经 `/bridge` 下发给扩展。
 //!
-//! > 「解析 bilibili 下载的我觉得可以变成插件扩展（用户自己安装的），就是放到
-//! > 插件中心去，好的话就用，不好的话就不用」
+//! **外部插件仍可扩展另外的站点**：启用了的 QuickJS 插件可通过
+//! `[[ui.sites]]` + `onAction("resolve-media")` 接入；与内置站点重复的条目
+//! 由 `GuiHooks::sites()` 过滤，内置优先。
 //!
-//! 于是站点知识 100% 归插件所有 —— **本体里一个站点名都不出现**：
-//!
-//! - 哪个站点、怎么认视频号、接口地址、Referer、按钮插哪：插件 `plugin.toml`
-//!   的 `[[ui.sites]]`（见 `adl_plugin::manifest::UiSite`），经 `/bridge`
-//!   下发给扩展。
-//! - 怎么换出地址：插件 `onAction("resolve-media", { site, vid, cookies })`，
-//!   返回 `{ ok, url, audio, out, quality }`。
-//!
-//! 这里只负责三件机械的事：找到干这活的插件、等一次权限放行、把结果塞回
-//! 那个已经摆在屏幕上的占位窗。站点改版 → 用户更新插件（或换一个），
-//! 改不动 exe。
+//! 这里负责调度：找到解析人、外部插件先等权限放行、把结果塞回屏幕上的占位窗。
 
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -180,18 +172,33 @@ pub fn spawn_fill(gui: Arc<Gui>, key: String, spec: Value, ua: String) {
         }
     }
 
-    // 解析要调插件的动作，而动作在插件自己的 OS 线程上同步跑，几百毫秒到
-    // 几秒 —— 绝不能占着界面线程。丢给一个普通线程：`run_action` 内部会
-    // 自己处理 tokio 上下文（`Handle::try_current` 拿不到就直接同步跑）。
+    let payload = json!({
+        "site": site,
+        "vid": vid,
+        "cookies": cookies,
+        "referer": referer,
+        "userAgent": ua,
+    });
+
+    // 内置解析引擎是 async Rust 原生实现：丢到 GUI 的 tokio runtime，
+    // 网络等待不占界面线程，也不经过 QuickJS 的同步动作线程。
+    if plugin == adl_builtin::resolver::ID {
+        let ua2 = ua.clone();
+        let referer2 = referer.clone();
+        let handle = gui.rt.handle().clone();
+        let gui2 = gui.clone();
+        handle.spawn(async move {
+            let res = Some(adl_builtin::resolver::resolve(&payload).await);
+            finish(&gui2, &key, &ua2, &referer2, res);
+            gui2.resolving.lock().unwrap().remove(&key);
+        });
+        return;
+    }
+
+    // 外部解析插件的动作在插件自己的 OS 线程上同步跑，几百毫秒到几秒 ——
+    // 绝不能占着界面线程。丢给普通线程；`run_action` 自己处理 tokio 上下文。
     std::thread::spawn(move || {
         let hooks = gui.hooks.lock().unwrap().clone();
-        let payload = json!({
-            "site": site,
-            "vid": vid,
-            "cookies": cookies,
-            "referer": referer,
-            "userAgent": ua,
-        });
         let res = hooks.run_action(&plugin, RESOLVE_ACTION, &payload);
         finish(&gui, &key, &ua, &referer, res);
         // 🔴 不管成功失败都要撤掉这个坑。

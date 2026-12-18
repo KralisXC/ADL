@@ -80,6 +80,15 @@ pub const CATALOG: &[BuiltinInfo] = &[
         enabled_by_default: true,
         hooks: &["onComplete"],
     },
+    BuiltinInfo {
+        id: "com.adl.site-resolver",
+        name: "视频站解析",
+        description: "内置解析引擎：直连视频站公开接口挑画质、探 CDN，不使用第三方解析服务",
+        version: "1.0.0",
+        fixed: true,
+        enabled_by_default: true,
+        hooks: &["onAction"],
+    },
 ];
 
 #[cfg(test)]
@@ -102,7 +111,7 @@ mod tests {
 
     #[test]
     fn first_three_are_fixed_and_on_by_default() {
-        assert_eq!(CATALOG.len(), 5);
+        assert_eq!(CATALOG.len(), 6);
         for info in &CATALOG[..3] {
             assert!(info.fixed, "{} 应该是固定不可关的", info.id);
             assert!(info.enabled_by_default, "{} 应该默认开启", info.id);
@@ -127,6 +136,20 @@ mod tests {
         assert!(g.fixed, "媒体守卫固定常开，不给用户关");
         assert!(g.enabled_by_default);
         assert_eq!(g.hooks, &["onComplete"]);
+    }
+
+    #[test]
+    fn builtin_site_resolver_is_fixed_and_on_by_default() {
+        let r = CATALOG
+            .iter()
+            .find(|i| i.id == adl_site_resolver_id())
+            .expect("内置视频站解析必须在目录里");
+        assert!(r.fixed && r.enabled_by_default);
+        assert_eq!(r.hooks, &["onAction"]);
+    }
+
+    fn adl_site_resolver_id() -> &'static str {
+        crate::resolver::ID
     }
 
     /// 除了「完成通知」，其余内置插件都应该固定不可关。

@@ -32,21 +32,21 @@ use crate::Gui;
 
 /// 小窗宽度（逻辑像素）。窗口整体按"一张固定大小的卡片"来做，
 /// 用户只能拖动位置、不能拉伸 —— 所以他 m27685 说的"固定大小的卡片"。
-pub const WIN_W: f32 = 440.0;
+pub const WIN_W: f32 = 460.0;
 /// 高级选项收起时的高度。
-pub const COLLAPSED_H: f32 = 320.0;
-/// 高级选项展开时的高度（四个输入框 + 一句 hint）。
-pub const EXPANDED_H: f32 = 520.0;
+pub const COLLAPSED_H: f32 = 392.0;
+/// 高级选项展开时的高度（UA / Referer / Cookie 三个输入框 + 说明）。
+pub const EXPANDED_H: f32 = 612.0;
 /// 黄条（"还差一步才能用"）出现时额外需要的高度。
 ///
 /// 窗口是固定两档的卡片（用户 m27685），黄条不是浮层而是真的占位置，
 /// 所以必须把这一截加进目标高度里 —— 否则它会把底部的「开始下载」挤出
 /// 可视区，用户看得见提示却点不到按钮。
-pub const BAR_EXTRA_H: f32 = 66.0;
+pub const BAR_EXTRA_H: f32 = 80.0;
 /// 放行卡片占的高度。比黄条高（多一段标题 + 指定对象 + 两个按钮）。
-pub const GRANT_EXTRA_H: f32 = 132.0;
+pub const GRANT_EXTRA_H: f32 = 160.0;
 /// 窗口允许长到的最大高度（展开档 + 高的那条）。
-pub const MAX_H: f32 = EXPANDED_H + GRANT_EXTRA_H;
+pub const MAX_H: f32 = EXPANDED_H + GRANT_EXTRA_H + 120.0;
 
 /// 探测结果（窗口里显示"文件名 + 大小"）。
 #[derive(Debug, Clone, Default)]
@@ -109,6 +109,9 @@ pub struct AddWin {
     pub resolving: bool,
     /// 解析失败/放弃时的一句话（解析成功则为空串）。
     pub note: String,
+    /// 本窗内的表单错误（地址不合法、提交失败等）：显示在窗内，不能只丢
+    /// 到被小窗挡住的主窗口状态栏里。用户一改动任意字段就清掉。
+    pub error: String,
     /// 有值 = 这一帧要在窗里画放行卡片（`GrantView`）。
     pub grant: Option<GrantView>,
     /// 高级选项手风琴展开没有。
@@ -163,6 +166,7 @@ impl AddWin {
             key: String::new(),
             resolving: false,
             note: String::new(),
+            error: String::new(),
             grant: None,
             advanced: false,
             probe: ProbeOut::default(),
@@ -218,6 +222,7 @@ impl AddWin {
         !u.is_empty()
             && !self.resolving
             && !self.probing
+            && !u.contains('\n')
             && self.probe_key() != self.probed_url
             && (u.starts_with("http://") || u.starts_with("https://"))
     }
@@ -251,6 +256,83 @@ pub fn display_name_of_url(url: &str) -> String {
         Some(s) => adl_core::path::percent_decode(s),
         None => String::new(),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlInput {
+    Empty,
+    SingleValid,
+    SingleInvalid,
+    Batch { valid: usize, invalid: usize },
+}
+
+/// 与提交路径同一套规则：单条必须 http(s)，多行按 `add_batch` 的约定
+/// 忽略空行与 `#` 注释、逐行判断。这样输入时就能在窗内提示，而不是点了
+/// 开始下载后只把错误写到背后的主窗口状态栏。
+fn analyze_url_input(raw: &str) -> UrlInput {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return UrlInput::Empty;
+    }
+    if !trimmed.contains('\n') && !trimmed.starts_with('#') {
+        return if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            UrlInput::SingleValid
+        } else {
+            UrlInput::SingleInvalid
+        };
+    }
+    let mut valid = 0usize;
+    let mut invalid = 0usize;
+    let mut seen: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || seen.contains(&line) {
+            continue;
+        }
+        seen.push(line);
+        if line.starts_with("http://") || line.starts_with("https://") {
+            valid += 1;
+        } else {
+            invalid += 1;
+        }
+    }
+    if valid == 0 && invalid == 0 {
+        UrlInput::Empty
+    } else if valid == 0 {
+        UrlInput::SingleInvalid
+    } else if seen.len() == 1 {
+        UrlInput::SingleValid
+    } else {
+        UrlInput::Batch { valid, invalid }
+    }
+}
+
+/// 圆角输入框外壳（白底细边框，聚焦/非法时换强调色/危险色）。
+/// 内部 TextEdit 关掉自带的方框/下划线，让独立小窗和主卡片风格一致。
+fn input_frame<R>(
+    ui: &mut egui::Ui,
+    focused: bool,
+    invalid: bool,
+    pal: &adl_ui::theme::Palette,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let stroke = if invalid {
+        egui::Stroke::new(1.3, pal.danger)
+    } else if focused {
+        egui::Stroke::new(1.4, pal.accent)
+    } else {
+        egui::Stroke::new(1.0, pal.line)
+    };
+    egui::Frame::new()
+        .fill(pal.card)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0));
+            add(ui)
+        })
+        .inner
 }
 
 /// 在一个「新建下载」小窗里点出来的动作。窗口画完由主循环执行，
@@ -393,6 +475,10 @@ pub fn draw(
     let mut bar_shown = false;
 
     ui.set_opacity(1.0);
+    // Esc 取消（和系统对话框一致）；正在问权限时先不让它误关掉请求。
+    if w.grant.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = Some(WinAction::Cancel);
+    }
 
     // 🔴 独立 viewport 是**新的原生窗口**，主窗口那套面板/框架一个都没有，
     // 不自己铺底就是 eframe 的默认清屏色 `rgba(12,12,12,180)` —— 深色，
@@ -481,6 +567,7 @@ pub fn draw(
         egui::pos2(full.left() + 14.0, full.top() + 34.0),
         egui::pos2(full.right() - 14.0, full.bottom() - 12.0),
     );
+    let mut used_bottom = inner.bottom();
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
 
     // 探测结果回收（每帧看一眼，别阻塞）。放在最前面：同一帧就能显示出来。
@@ -537,6 +624,8 @@ pub fn draw(
     if w.probing {
         ctx.request_repaint_after(Duration::from_millis(120));
     }
+    let url_input = analyze_url_input(&w.url);
+    let first_frame = w.size_for == 0.0;
 
     // ── 头部：文件名（大字）+ 大小 ───────────────────────────────
     let shown_name = if !w.out.trim().is_empty() {
@@ -594,9 +683,28 @@ pub fn draw(
         // 放行卡片自己会说清楚，这里不再叠一句。
     } else if w.resolving {
         adl_ui::widgets::hint(ui, "正在解析视频地址，稍等一下…");
+    } else if !w.error.trim().is_empty() {
+        ui.label(
+            egui::RichText::new(w.error.trim())
+                .small()
+                .color(pal.danger),
+        );
     } else if !w.note.trim().is_empty() {
         // 解析失败（占位窗被收尾了）：得说清楚，不然窗口一直转圈。
         adl_ui::widgets::hint(ui, w.note.trim());
+    } else if url_input == UrlInput::SingleInvalid {
+        ui.label(
+            egui::RichText::new("地址要以 http:// 或 https:// 开头，粘贴错了可以直接改。")
+                .small()
+                .color(pal.danger),
+        );
+    } else if let UrlInput::Batch { valid, invalid } = url_input {
+        let mut msg = format!("检测到 {valid} 条链接，将批量添加（每行一条，# 开头为注释）");
+        if invalid > 0 {
+            msg.push_str(&format!("；另外 {invalid} 行不是 http/https，会被跳过"));
+        }
+        msg.push_str("。批量时文件名/目录/请求头不使用。");
+        ui.label(egui::RichText::new(msg).small().color(pal.muted));
     } else if let Some(e) = &w.probe.error {
         adl_ui::widgets::hint(ui, &format!("预取文件信息失败（不影响下载）：{e}"));
     } else if !w.probing && w.probe.total.is_some() {
@@ -607,6 +715,20 @@ pub fn draw(
             } else {
                 "服务器不支持分段，只能单连接顺序下载。"
             },
+        );
+    } else if url_input == UrlInput::SingleValid {
+        adl_ui::widgets::hint(
+            ui,
+            if w.probing {
+                "正在读取文件名与大小…"
+            } else {
+                "支持直链、m3u8 播放列表和视频页链接。"
+            },
+        );
+    } else if !w.resolving {
+        adl_ui::widgets::hint(
+            ui,
+            "粘贴 http/https 下载地址；多行粘贴可批量添加。",
         );
     }
 
@@ -750,43 +872,132 @@ pub fn draw(
         }
     }
 
-    ui.add_space(8.0);
-
-    // ── 地址 ────────────────────────────────────────────────────
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut w.url)
-            .hint_text("https://…")
-            .desired_width(f32::INFINITY),
+    ui.add_space(4.0);
+    let mut form_edited = false;
+    let url_invalid = matches!(
+        url_input,
+        UrlInput::SingleInvalid | UrlInput::Batch { valid: 0, .. }
     );
+
+    // ── 下载地址（主角）────────────────────────────────────────
+    ui.label(
+        egui::RichText::new("下载地址")
+            .size(th.text.small)
+            .strong()
+            .color(pal.ink),
+    );
+    ui.add_space(2.0);
+    let url_id = ui.scope_id().with("adl_add_url_input");
+    let url_focused = ui.memory(|m| m.has_focus(url_id));
+    let r = input_frame(ui, url_focused, url_invalid, &pal, |ui| {
+        ui.add_enabled(
+            !w.resolving,
+            egui::TextEdit::singleline(&mut w.url)
+                .id(url_id)
+                .frame(egui::Frame::NONE)
+                .hint_text(if w.resolving {
+                    "正在解析视频地址…"
+                } else {
+                    "粘贴直链、m3u8 或视频页链接"
+                })
+                .desired_width(f32::INFINITY),
+        )
+    });
+    if first_frame && !w.resolving && w.url.trim().is_empty() {
+        r.request_focus();
+    }
     if r.changed() {
         w.last_edit = Instant::now();
         w.probed_url.clear();
         // 用户手改了地址，之前探测出的文件名就不作数了。
         w.probe = ProbeOut::default();
+        form_edited = true;
     }
-    // 地址框里按回车 = 直接开始（和旧弹窗一致的习惯）。
-    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    let default_dir = gui.cfg.lock().map(|c| c.dir.clone()).unwrap_or_default();
+    let can_start_url = !w.resolving
+        && matches!(
+            url_input,
+            UrlInput::SingleValid | UrlInput::Batch { valid: _, .. }
+        )
+        && !matches!(url_input, UrlInput::Batch { valid: 0, .. });
+    // 地址框里按回车 = 直接开始（和旧弹窗一致）；非法地址绝不提交。
+    if r.lost_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        && can_start_url
+    {
         action = Some(WinAction::Start);
     }
 
+    // ── 文件名（从高级选项里提出来，主流程一眼能改）────────────
     ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [70.0, 30.0],
+            egui::Label::new(egui::RichText::new("文件名").color(pal.muted)),
+        );
+        let out_id = ui.scope_id().with("adl_add_out_input");
+        let out_focused = ui.memory(|m| m.has_focus(out_id));
+        let resp = input_frame(ui, out_focused, false, &pal, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut w.out)
+                    .id(out_id)
+                    .frame(egui::Frame::NONE)
+                    .hint_text("留空自动使用服务器给出的名字")
+                    .desired_width(f32::INFINITY),
+            )
+        });
+        if resp.changed() {
+            form_edited = true;
+        }
+    });
 
     // ── 保存到 ──────────────────────────────────────────────────
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("保存到").color(pal.muted));
-        let pick_w = 62.0;
-        let edit_w = (ui.available_width() - pick_w - 8.0).max(80.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut w.dir)
-                .hint_text("默认下载目录")
-                .desired_width(edit_w),
+        ui.add_sized(
+            [70.0, 30.0],
+            egui::Label::new(egui::RichText::new("保存到").color(pal.muted)),
         );
-        if ui.button("选择…").clicked() {
+        let pick_w = 66.0;
+        let gap = 6.0;
+        let field_w = (ui.available_width() - pick_w - gap).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(field_w, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(field_w);
+                let dir_id = ui.scope_id().with("adl_add_dir_input");
+                let dir_focused = ui.memory(|m| m.has_focus(dir_id));
+                let resp = input_frame(ui, dir_focused, false, &pal, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut w.dir)
+                            .id(dir_id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(if default_dir.trim().is_empty() {
+                                "默认下载目录"
+                            } else {
+                                &default_dir
+                            })
+                            .desired_width(f32::INFINITY),
+                    )
+                });
+                if resp.changed() {
+                    form_edited = true;
+                }
+            },
+        );
+        if ui
+            .add_sized(
+                [pick_w, 30.0],
+                egui::Button::new("选择…").corner_radius(egui::CornerRadius::same(8)),
+            )
+            .clicked()
+        {
             w.pick_rx = Some(crate::start_pick_folder());
         }
     });
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     // ── 高级选项（手风琴）──────────────────────────────────────
     //
@@ -814,7 +1025,11 @@ pub fn draw(
             .add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
         let lbl = ui.add(
             egui::Label::new(
-                egui::RichText::new("高级选项")
+                egui::RichText::new(if w.advanced {
+                    "高级选项（点击收起）"
+                } else {
+                    "高级选项 · UA / Referer / Cookie"
+                })
                     .size(th.text.small)
                     .color(if resp.hovered() {
                         pal.accent
@@ -834,89 +1049,123 @@ pub fn draw(
     }
 
     if w.advanced {
-        ui.add_space(4.0);
-        // 缩进一点，视觉上从属于「高级选项」。
+        ui.add_space(2.0);
+        // 缩进一点，视觉上从属于「高级选项」；文件名已经提到主流程。
         ui.indent("adl_add_adv", |ui| {
-            let fw = (ui.available_width() - 74.0).max(100.0);
-
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [70.0, 20.0],
-                    egui::Label::new(egui::RichText::new("文件名").color(pal.muted)),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut w.out)
-                        .hint_text("留空自动推断")
-                        .desired_width(fw),
-                );
-            });
+            let row = |ui: &mut egui::Ui,
+                       label: &str,
+                       value: &mut String,
+                       hint: &str,
+                       key: &str,
+                       form_edited: &mut bool| {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [70.0, 28.0],
+                        egui::Label::new(egui::RichText::new(label).color(pal.muted)),
+                    );
+                    let id = ui.scope_id().with(key);
+                    let focused = ui.memory(|m| m.has_focus(id));
+                    let resp = input_frame(ui, focused, false, &pal, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .id(id)
+                                .frame(egui::Frame::NONE)
+                                .hint_text(hint)
+                                .desired_width(f32::INFINITY),
+                        )
+                    });
+                    if resp.changed() {
+                        *form_edited = true;
+                    }
+                });
+            };
+            row(
+                ui,
+                "User-Agent",
+                &mut w.ua,
+                "留空用设置里的默认 UA",
+                "adl_add_ua_input",
+                &mut form_edited,
+            );
+            ui.add_space(3.0);
+            row(
+                ui,
+                "Referer",
+                &mut w.referer,
+                "防盗链站点需要",
+                "adl_add_referer_input",
+                &mut form_edited,
+            );
+            ui.add_space(3.0);
+            row(
+                ui,
+                "Cookie",
+                &mut w.cookies,
+                "需要登录的站点",
+                "adl_add_cookies_input",
+                &mut form_edited,
+            );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [70.0, 20.0],
-                    egui::Label::new(egui::RichText::new("User-Agent").color(pal.muted)),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut w.ua)
-                        .hint_text("留空用设置里的默认 UA")
-                        .desired_width(fw),
-                );
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [70.0, 20.0],
-                    egui::Label::new(egui::RichText::new("Referer").color(pal.muted)),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut w.referer)
-                        .hint_text("防盗链站点需要")
-                        .desired_width(fw),
-                );
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [70.0, 20.0],
-                    egui::Label::new(egui::RichText::new("Cookie").color(pal.muted)),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut w.cookies)
-                        .hint_text("需要登录的站点")
-                        .desired_width(fw),
-                );
-            });
-            ui.add_space(2.0);
             adl_ui::widgets::hint(
                 ui,
-                "浏览器接管时会自动带上这些，不用手填；这里改只影响这一单。",
+                "仅影响这一单；浏览器接管时会自动带上，通常不用手填。",
             );
         });
     }
+    if form_edited {
+        w.error.clear();
+    }
 
     // ── 底部按钮 ────────────────────────────────────────────────
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.separator();
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         // 地址还在解析时不能开始：那会儿 `w.url` 是空串（这类站点要等接口和
         // CDN 探测），点下去只会报"不是 http/https 地址"。
-        let can_start = !w.url.trim().is_empty() && !w.resolving;
-        if ui
-            .add_enabled(can_start, egui::Button::new("开始下载"))
-            .clicked()
-        {
+        let can_start = can_start_url;
+        let start_fill = if can_start { pal.accent } else { pal.accent_soft };
+        let start_text = if can_start {
+            egui::Color32::WHITE
+        } else {
+            pal.muted
+        };
+        let start_resp = ui.add_enabled(
+            can_start,
+            egui::Button::new(
+                egui::RichText::new("开始下载")
+                    .strong()
+                    .color(start_text),
+            )
+                .fill(start_fill)
+                .corner_radius(egui::CornerRadius::same(8))
+                .min_size(egui::vec2(108.0, 32.0)),
+        );
+        if start_resp.clicked() {
             action = Some(WinAction::Start);
         }
-        if ui.button("取消").clicked() {
+        if ui
+            .add(
+                egui::Button::new("取消")
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(64.0, 32.0)),
+            )
+            .clicked()
+        {
             action = Some(WinAction::Cancel);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if w.probing || w.resolving {
-                ui.spinner();
+                // 默认 spinner 是浅色描边，在浅色卡片上几乎看不见；显式用主题主色。
+                ui.add(
+                    egui::Spinner::new()
+                        .size(18.0)
+                        .color(pal.accent),
+                );
             }
         });
     });
+    used_bottom = ui.min_rect().bottom();
 
     }); // scope_builder(inner)
 
@@ -936,8 +1185,12 @@ pub fn draw(
     } else {
         0.0
     };
-    let want_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H } + extra;
-    if w.size_for != want_h {
+    let base_h = if w.advanced { EXPANDED_H } else { COLLAPSED_H } + extra;
+    // 固定档位只是最小高度；字体渲染/长错误提示/高 DPI 让内容更高时自动补足，
+    // 保证底部按钮永远在窗口内（之前展开高级选项底栏被裁掉了一截）。
+    let measured_h = (used_bottom - full.top() + 14.0).ceil();
+    let want_h = base_h.max(measured_h).min(MAX_H);
+    if (w.size_for - want_h).abs() > 0.5 {
         w.size_for = want_h;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIN_W, want_h)));
     }
@@ -957,4 +1210,52 @@ pub fn to_args(w: &AddWin) -> Value {
         "cookies": if blank(&w.cookies) { Value::Null } else { json!(w.cookies.trim()) },
         "audio": if blank(&w.audio) { Value::Null } else { json!(w.audio.trim()) },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_rules_accept_http_https_and_explain_invalid() {
+        assert_eq!(analyze_url_input("  \n "), UrlInput::Empty);
+        assert_eq!(
+            analyze_url_input("https://example.com/a.zip"),
+            UrlInput::SingleValid
+        );
+        assert_eq!(
+            analyze_url_input("http://example.com/a.zip"),
+            UrlInput::SingleValid
+        );
+        assert_eq!(
+            analyze_url_input("ftp://example.com/a.zip"),
+            UrlInput::SingleInvalid
+        );
+        assert_eq!(analyze_url_input("随便一段文字"), UrlInput::SingleInvalid);
+    }
+
+    #[test]
+    fn url_rules_match_batch_comments_dedupe_and_invalid_lines() {
+        let text = "# 注释\nhttps://a.example/1.zip\n\nhttps://a.example/1.zip\nhttp://b.example/2.zip\nnot-a-url\n";
+        assert_eq!(
+            analyze_url_input(text),
+            UrlInput::Batch {
+                valid: 2,
+                invalid: 1
+            }
+        );
+        assert_eq!(
+            analyze_url_input("# 只有注释\n\n"),
+            UrlInput::Empty
+        );
+        assert_eq!(
+            analyze_url_input("not-a-url\nftp://x/y"),
+            UrlInput::SingleInvalid
+        );
+        // 只有一条有效 + 注释/空行仍当单条，避免显示“批量”。
+        assert_eq!(
+            analyze_url_input("# note\nhttps://a.example/1.zip\n"),
+            UrlInput::SingleValid
+        );
+    }
 }

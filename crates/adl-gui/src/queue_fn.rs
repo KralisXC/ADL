@@ -12,6 +12,28 @@ use adl_core::{download, DownloadOptions, Progress};
 
 use crate::{display_name_of_url, format_bytes, notice, Gui, Task};
 
+/// 界面任务表接收引擎进度的最小间隔。
+///
+/// 引擎 5 Hz 派发只是给观察者/插件用的；界面不需要跟着每 200ms 重算整页。
+/// 插电 350ms（约 3 Hz）、电池/节能 600ms（约 1.7 Hz）足够让进度条顺眼，
+/// 同时把每帧任务快照/GPU 重绘压力压低，对电池供电的轻薄本尤其明显。
+/// 速度本身在引擎里已是 1s 窗 EWMA，放慢刷新不会变成冻结。
+const GUI_PROGRESS_MIN_MS: u64 = 350;
+const GUI_PROGRESS_LOW_POWER_MS: u64 = 600;
+/// 速度数字的界面刷新间隔：引擎每秒算一次平滑速度，但面板/顶栏每 2 秒
+/// 才换一次显示值。进度条仍按上面的 350/600ms 动，两者解耦后速度不再
+/// "一秒一跳"，同时不影响实时进度和 30fps 边框动画。
+const GUI_SPEED_MIN_MS: u64 = 2000;
+
+fn speed_display_due(now_ms: u64, last_ms: u64) -> bool {
+    // 首个样本满 1 秒先让用户看到速度，之后固定每 2 秒才允许再改显示。
+    if last_ms == 0 {
+        now_ms >= 1000
+    } else {
+        now_ms.saturating_sub(last_ms) >= GUI_SPEED_MIN_MS
+    }
+}
+
 /// 串行化任务表落盘的进程级写锁。
 ///
 /// 🔴 `save_tasks` 会被 UI 线程和多个 tokio 任务并发调用。以前快照在锁外取，
@@ -26,6 +48,9 @@ static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 不跟着进度每秒写 —— 进度本来就能从 `.adl` 控制文件恢复，丢最后一点点
 /// 进度无所谓，而下载时每秒写几十次盘是纯浪费。
 pub(crate) fn save_tasks(gui: &Arc<Gui>) {
+    // 任何可见状态变更（入队、暂停、完成、删除、队列拉起）都会走到这里；
+    // 推进版本让任务页快照失效，而纯动画帧不失效。
+    gui.task_rev.fetch_add(1, Ordering::Release);
     // 即使某次保存在持锁时 panic 过，也不让锁中毒把后续保存全部拖死。
     let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = {
@@ -175,15 +200,28 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
         let start = Instant::now();
         let last_emit = Arc::new(AtomicU64::new(0));
         let last_emit2 = last_emit.clone();
+        let last_speed_emit = Arc::new(AtomicU64::new(0));
+        let last_speed_emit2 = last_speed_emit.clone();
         let progress: adl_core::ProgressFn = Arc::new(move |p: Progress| {
             let ms = start.elapsed().as_millis() as u64;
-            if ms.saturating_sub(last_emit2.load(Ordering::Relaxed)) >= 150 {
+            let min_ms = if crate::platform::low_power_hint() {
+                GUI_PROGRESS_LOW_POWER_MS
+            } else {
+                GUI_PROGRESS_MIN_MS
+            };
+            if ms.saturating_sub(last_emit2.load(Ordering::Relaxed)) >= min_ms {
                 last_emit2.store(ms, Ordering::Relaxed);
+                let last_speed_ms = last_speed_emit2.load(Ordering::Relaxed);
+                let speed_due = speed_display_due(ms, last_speed_ms);
+                let mut touched = false;
                 if let Ok(mut tasks) = gui3.tasks.lock() {
                     if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
                         t.completed = p.completed;
                         t.total = p.total;
-                        t.speed = p.speed_bps;
+                        if speed_due {
+                            t.speed = p.speed_bps;
+                            last_speed_emit2.store(ms, Ordering::Relaxed);
+                        }
                         t.connections = p.connections;
                         t.runs = p.runs.clone();
                         // 引擎一探测完就把目标路径报上来了（还早于第一个
@@ -193,7 +231,11 @@ fn launch_task(gui: &Arc<Gui>, id: u64) {
                         if let Some(pp) = &p.path {
                             t.path = Some(pp.to_string_lossy().to_string());
                         }
+                        touched = true;
                     }
+                }
+                if touched {
+                    gui3.task_rev.fetch_add(1, Ordering::Release);
                 }
             }
         });
@@ -1076,5 +1118,23 @@ fn auto_ext_of(url: &str) -> String {
     match last.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_display_waits_for_first_second_then_changes_every_two() {
+        // 首个显示值：未满 1 秒不动，满 1 秒才上屏。
+        assert!(!speed_display_due(600, 0));
+        assert!(speed_display_due(1000, 0));
+        // 之后即使进度每 350ms 回调，速度字符串也要等满 2 秒。
+        assert!(!speed_display_due(1350, 1000));
+        assert!(!speed_display_due(2000, 1000));
+        assert!(!speed_display_due(2999, 1000));
+        assert!(speed_display_due(3000, 1000));
+        assert!(speed_display_due(3600, 1000));
     }
 }

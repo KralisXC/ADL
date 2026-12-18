@@ -31,7 +31,7 @@ jobs:
 
       # 仓库里没提交 target/ 和 data/，构建是干净的。
       # 🔴 不要在这里开 LTO 的 profile 覆盖：release profile 已在 Cargo.toml
-      # 里定好（opt-level="z", lto="fat", panic="abort", strip=true）。
+      # 里定好（opt-level=3, lto="fat", panic="abort", strip=true）。
       - name: 构建（GUI + CLI）
         run: |
           cargo build --release -p adl-gui

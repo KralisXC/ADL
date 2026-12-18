@@ -6,4 +6,8 @@ license.workspace = true
 
 [dependencies]
 adl-core = { path = "../adl-core" }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -274,6 +274,7 @@ impl App {
         // 补进来，让插件页和以前长得一样（用户 m32088：「内置插件都是像终端
         // 那种的」，即"看起来是插件、实际是本体功能"）。
         for info in adl_builtin::CATALOG {
+            let resolves_sites = info.id == adl_builtin::resolver::ID;
             all.push(json!({
                 "id": info.id,
                 "builtin": true,
@@ -285,9 +286,16 @@ impl App {
                 "hooks": info.hooks,
                 "active_hooks": info.hooks,
                 "permissions": json!({
-                    "net": false, "exec": false, "notify": info.id == "com.adl.notify-on-complete",
+                    "net": resolves_sites, "exec": false, "notify": info.id == "com.adl.notify-on-complete",
                     "fs_read": Vec::<String>::new(), "fs_write": Vec::<String>::new()
                 }),
+                "risk": if resolves_sites { "medium" } else { "low" },
+                "risk_label": if resolves_sites { "中风险" } else { "低风险" },
+                "risk_explain": if resolves_sites {
+                    "只联网调用视频站公开接口与探测 CDN，不执行外部程序、不读写任意文件；登录 Cookie 仅在用户点击解析时使用。"
+                } else {
+                    "只做固定的本地策略或通知，不联网执行外部程序。"
+                },
                 "enabled_by_default": info.enabled_by_default,
                 "builtin_fixed": info.fixed,
             }));
@@ -491,10 +499,25 @@ impl App {
                 },
             );
             ui.add_space(8.0);
-            for p in list {
+            // 卡片墙：每排两张（窗口窄时至少保底 220px 一列），扫一眼能看到
+            // 更多插件；旧版一条横卡占满整行，四个内置插件就要滚半天。
+            let grid_cols = 2usize;
+            let grid_gap = 12.0f32;
+            let col_w = ((ui.available_width() - grid_gap * (grid_cols - 1) as f32)
+                / grid_cols as f32)
+                .max(220.0);
+            for row in list.chunks(grid_cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = grid_gap;
+                    for p in row {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                            ui.set_width(col_w);
                 let id = p.get("id").and_then(|x| x.as_str()).unwrap_or("");
                 if id.is_empty() {
-                    continue;
+                    return;
                 }
                 let name = p.get("name").and_then(|x| x.as_str()).unwrap_or(id);
                 let version = p.get("version").and_then(|x| x.as_str()).unwrap_or("");
@@ -531,6 +554,7 @@ impl App {
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
                 let card_toggle = can_toggle || (is_builtin(p) && !builtin_fixed);
+                let builtin_card = is_builtin(p);
                 // 当前系统上跑不了的插件不给开关（用户 m53827）。真正的拦截在
                 // `build_hooks` —— 那种插件**不会被加载**，所以这里画了开关也
                 // 只是骗人：打开之后什么都没发生。
@@ -553,6 +577,8 @@ impl App {
                     .any(|x| x == id);
 
                 adl_ui::widgets::card(ui, |ui| {
+                    // 双列卡片用统一最小高度让同排白卡底边齐平；内容长的自动长高。
+                    ui.set_min_height(140.0);
                     ui.horizontal(|ui| {
                         // 必须显式给色：`.strong()` 走 `visuals.strong_text_color()`，
                         // 也就是 `widgets.active.text_color()` —— 我们的主题把 active 设为
@@ -572,7 +598,22 @@ impl App {
                                     .color(muted()),
                             );
                         }
-                        ui.add_space(6.0);
+                        // 开关放第一行最右：半宽卡片里标题+徽章全挤一行会顶出
+                        // 卡片；状态/风险徽章挪到第二行换行排列，开关永远露着。
+                        if card_toggle {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if adl_ui::widgets::switch(ui, enabled).clicked() {
+                                        toggle = Some((id.to_string(), !enabled));
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                         // 当前系统上跑不了的插件，状态徽章只留一个"不支持当前系统"。
                         // 再叠一个"已停用"会让人以为是自己关的、去右边找开关（那里
                         // 根本没有开关），点来点去也开不起来（用户 m53827）。
@@ -601,6 +642,19 @@ impl App {
                             // 标记打上了但还没删：不显示「已停用」，那会让人以为
                             // 是自己关的。单独一个徽章说明"等重启"。
                             adl_ui::widgets::badge(ui, "待卸载", pal().warn);
+                        } else if builtin_card {
+                            // 随包内置、由我们自己测试维护：不显示“安全模式/中风险”
+                            // 这类给外部插件看的分级，避免内置网络能力被误读成
+                            // 不可信或自相矛盾。
+                            if enabled {
+                                adl_ui::widgets::badge(
+                                    ui,
+                                    if builtin_fixed { "内置常开" } else { "内置已开启" },
+                                    pal().accent,
+                                );
+                            } else {
+                                adl_ui::widgets::badge(ui, "已停用", pal().muted);
+                            }
                         } else if !enabled {
                             adl_ui::widgets::badge(ui, "已停用", pal().muted);
                         } else if trusted {
@@ -611,41 +665,29 @@ impl App {
                         // 信息分级（用户 m29085）：只按 manifest 声明算，
                         // 让用户在开信任模式之前先看见"它想要什么"。
                         // 低=灰、中=黄、高=红，悬停给一句人话解释。
-                        let risk_v = p.get("risk").and_then(|x| x.as_str()).unwrap_or("low");
-                        let risk_label = p
-                            .get("risk_label")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("低风险");
-                        let risk_color = match risk_v {
-                            "high" => pal().danger,
-                            "medium" => pal().warn,
-                            _ => pal().muted,
-                        };
-                        let risk_tip = p
-                            .get("risk_explain")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("");
-                        adl_ui::widgets::badge(ui, risk_label, risk_color)
-                            .on_hover_text(risk_tip);
+                        // 风险分级只对外部插件展示。内置插件由项目自己测试维护。
+                        if !builtin_card {
+                            let risk_v = p.get("risk").and_then(|x| x.as_str()).unwrap_or("low");
+                            let risk_label = p
+                                .get("risk_label")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("低风险");
+                            let risk_color = match risk_v {
+                                "high" => pal().danger,
+                                "medium" => pal().warn,
+                                _ => pal().muted,
+                            };
+                            let risk_tip = p
+                                .get("risk_explain")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            adl_ui::widgets::badge(ui, risk_label, risk_color)
+                                .on_hover_text(risk_tip);
+                        }
                         // 「不支持当前系统」的徽章已经画在上面的状态位（那里才是
                         // 用户看状态的地方），这里不再重复画一次。
                         if has_ui {
                             adl_ui::widgets::badge(ui, "有界面", pal().accent);
-                        }
-                        // 开关放最右：和 DSH 的插件页一致（名称在左、开关在右），
-                        // 一排扫下去就能看出哪些开着。
-                        // 内置插件照常显示整张卡片，只是右边**什么都不画** ——
-                        // 原来这里放一个「内置」badge，用户 m11933 说看着像
-                        // 另一种东西，不如让它们和普通插件长一样、单纯没有开关。
-                        if card_toggle {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if adl_ui::widgets::switch(ui, enabled).clicked() {
-                                        toggle = Some((id.to_string(), !enabled));
-                                    }
-                                },
-                            );
                         }
                     });
 
@@ -675,7 +717,9 @@ impl App {
                             }
                         });
                     }
-                    if !perms.is_empty() {
+                    // 内置插件不给用户看权限徽章：它们随包固定提供、不能改，
+                    // 多一行权限还会让同排卡片底边/内容高低不齐。外部插件照旧展示。
+                    if !builtin_card && !perms.is_empty() {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -725,9 +769,13 @@ impl App {
                         });
                     }
 
-                });
-                ui.add_space(8.0);
-            }
+                                });
+                                ui.add_space(8.0);
+                            });
+                        }
+                    });
+                    ui.add_space(grid_gap);
+                }
             ui.add_space(4.0);
         }
 
@@ -861,97 +909,154 @@ impl App {
                             }
                             market::MarketMsg::Done(_) => ("安装结束".to_string(), 1.0, true),
                         });
-                    for e in &entries {
-                        let is_installed = installed.iter().any(|x| x == &e.id);
-                        let installing = self.market_installing.as_deref() == Some(e.id.as_str());
-                        // 市场里也得先说是哪个系统的包（用户 m51768）。索引里带
-                        // `platforms` 才判，没写的当"全平台"——老索引照常能用。
-                        let plat_ok = e.platform_ok();
-                        adl_ui::widgets::card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(if e.name.is_empty() {
-                                        e.id.as_str()
-                                    } else {
-                                        e.name.as_str()
-                                    })
-                                    .strong()
-                                    .color(pal().ink),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("v{}", e.version))
-                                        .small()
-                                        .color(muted()),
-                                );
-                                if e.needs_trusted {
-                                    adl_ui::widgets::badge(ui, "需信任模式", pal().warn);
-                                }
-                                if !plat_ok {
-                                    adl_ui::widgets::badge(ui, "不支持当前系统", pal().danger)
-                                        .on_hover_text(format!(
-                                            "这个包只提供了这些系统的版本：{}",
-                                            e.platforms.join(" / ")
-                                        ));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
+                    // 市场同样用双列卡片墙；条目多时比一长串横条少滚很多。
+                    let grid_cols = 2usize;
+                    let grid_gap = 12.0f32;
+                    let col_w = ((ui.available_width() - grid_gap * (grid_cols - 1) as f32)
+                        / grid_cols as f32)
+                        .max(220.0);
+                    for row in entries.chunks(grid_cols) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = grid_gap;
+                            for e in row {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
-                                        if is_installed {
-                                            adl_ui::widgets::badge(ui, "已安装", pal().accent);
-                                        } else if installing {
+                                        ui.set_width(col_w);
+                                        let is_installed =
+                                            installed.iter().any(|x| x == &e.id);
+                                        let installing =
+                                            self.market_installing.as_deref() == Some(e.id.as_str());
+                                        // 市场里也得先说是哪个系统的包（用户 m51768）。索引里带
+                                        // `platforms` 才判，没写的当"全平台"——老索引照常能用。
+                                        let plat_ok = e.platform_ok();
+                                        adl_ui::widgets::card(ui, |ui| {
+                                            ui.set_min_height(124.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(if e.name.is_empty() {
+                                                        e.id.as_str()
+                                                    } else {
+                                                        e.name.as_str()
+                                                    })
+                                                    .strong()
+                                                    .color(pal().ink),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!("v{}", e.version))
+                                                        .small()
+                                                        .color(muted()),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if is_installed {
+                                                            adl_ui::widgets::badge(
+                                                                ui,
+                                                                "已安装",
+                                                                pal().accent,
+                                                            );
+                                                        } else if installing {
+                                                            ui.label(
+                                                                egui::RichText::new("安装中…")
+                                                                    .small()
+                                                                    .color(muted()),
+                                                            );
+                                                        } else if ui
+                                                            .add_enabled(
+                                                                // 别的系统的包装了也用不了，按钮直接灰掉，
+                                                                // 免得用户装完才发现（不是禁止：真要拷去别的
+                                                                // 机器，还有「从压缩包安装」那条路）。
+                                                                self.market_installing.is_none()
+                                                                    && plat_ok,
+                                                                egui::Button::new("安装"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            install_id = Some(e.id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            if e.needs_trusted || !plat_ok {
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        egui::vec2(5.0, 4.0);
+                                                    if e.needs_trusted {
+                                                        adl_ui::widgets::badge(
+                                                            ui,
+                                                            "需信任模式",
+                                                            pal().warn,
+                                                        );
+                                                    }
+                                                    if !plat_ok {
+                                                        adl_ui::widgets::badge(
+                                                            ui,
+                                                            "不支持当前系统",
+                                                            pal().danger,
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "这个包只提供了这些系统的版本：{}",
+                                                            e.platforms.join(" / ")
+                                                        ));
+                                                    }
+                                                });
+                                            }
+                                            if !e.description.is_empty() {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(&e.description)
+                                                        .size(12.5)
+                                                        .color(pal().ink),
+                                                );
+                                            }
+                                            ui.add_space(4.0);
                                             ui.label(
-                                                egui::RichText::new("安装中…").small().color(muted()),
+                                                egui::RichText::new(format!(
+                                                    "{} · {:.1} MB · API {}+",
+                                                    e.id, e.size_mb, e.min_api
+                                                ))
+                                                .small()
+                                                .color(muted()),
                                             );
-                                        } else if ui
-                                            .add_enabled(
-                                                // 别的系统的包装了也用不了，按钮直接灰掉，
-                                                // 免得用户装完才发现（不是禁止：真要拷去别的
-                                                // 机器，还有「从压缩包安装」那条路）。
-                                                self.market_installing.is_none() && plat_ok,
-                                                egui::Button::new("安装"),
-                                            )
-                                            .clicked()
-                                        {
-                                            install_id = Some(e.id.clone());
-                                        }
+                                            // 只有正在装的那一张卡显示进度。
+                                            if installing {
+                                                if let Some((text, frac, done)) = &stage_text {
+                                                    ui.add_space(6.0);
+                                                    ui.add(
+                                                        egui::ProgressBar::new(*frac)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .desired_height(6.0)
+                                                            .corner_radius(
+                                                                egui::CornerRadius::same(3),
+                                                            )
+                                                            .fill(if *done {
+                                                                pal().warn
+                                                            } else {
+                                                                pal().accent
+                                                            }),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                    ui.label(
+                                                        egui::RichText::new(text)
+                                                            .size(12.0)
+                                                            .color(muted()),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(8.0);
                                     },
                                 );
-                            });
-                            if !e.description.is_empty() {
-                                ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new(&e.description)
-                                        .size(12.5)
-                                        .color(pal().ink),
-                                );
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · {:.1} MB · API {}+",
-                                    e.id, e.size_mb, e.min_api
-                                ))
-                                .small()
-                                .color(muted()),
-                            );
-                            // 只有正在装的那一张卡显示进度。
-                            if installing {
-                                if let Some((text, frac, done)) = &stage_text {
-                                    ui.add_space(6.0);
-                                    ui.add(
-                                        egui::ProgressBar::new(*frac)
-                                            .desired_width(ui.available_width().min(320.0))
-                                            .desired_height(6.0)
-                                            .corner_radius(egui::CornerRadius::same(3))
-                                            .fill(if *done { pal().warn } else { pal().accent }),
-                                    );
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        egui::RichText::new(text).size(12.0).color(muted()),
-                                    );
-                                }
                             }
                         });
+                        ui.add_space(grid_gap);
                     }
 
                     if let Some(id) = install_id {
@@ -973,7 +1078,7 @@ impl App {
             // 「插件中心的换源没地方改，你在设置添加一下」）。这里只负责把
             // 人送过去，别在插件页再放一套输入框 —— 三处地址（更新接口 /
             // 市场索引 / 加速镜像）放在一起才好解释。
-            self.tab = Tab::Settings;
+            self.switch_tab(Tab::Settings);
             self.set_status("在「设置 → 换源」里可以改插件市场索引地址", false);
         }
     }
@@ -1023,6 +1128,73 @@ impl App {
     /// 单个插件的设置页（侧栏入口点进来的那个）。
     pub(crate) fn page_plugin_settings(&mut self, ui: &mut egui::Ui, plugin_id: &str) {
         ui.add_space(2.0);
+        let plugin_info = self
+            .plugin_snapshot
+            .get("all")
+            .and_then(|x| x.as_array())
+            .and_then(|a| {
+                a.iter()
+                    .find(|p| p.get("id").and_then(|x| x.as_str()) == Some(plugin_id))
+                    .cloned()
+            });
+        // 高风险权限（尤其是 exec / 任意路径读写）在设置页顶部再明确提醒一次：
+        // 设置能改不等于可以放松警惕；执行外部程序仍只在信任/放行后生效。
+        if let Some(info) = &plugin_info {
+            let exec = info
+                .get("permissions")
+                .and_then(|p| p.get("exec"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let any_fs = |k: &str| {
+                info.get("permissions")
+                    .and_then(|p| p.get(k))
+                    .and_then(|x| x.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            };
+            if exec || any_fs("fs_read") || any_fs("fs_write") {
+                let risk_label = info
+                    .get("risk_label")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("高风险");
+                let risk_tip = info
+                    .get("risk_explain")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                egui::Frame::new()
+                    .fill(pal().warn_bg)
+                    .stroke(egui::Stroke::new(1.0, pal().warn))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
+                            adl_ui::widgets::badge(ui, risk_label, pal().warn);
+                            ui.label(
+                                egui::RichText::new("此插件的设置只在信任模式或本次放行后可用")
+                                    .strong()
+                                    .color(pal().ink),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let mut line = String::new();
+                        if exec {
+                            line.push_str("它会调用本机外部程序（可执行文件）；");
+                        }
+                        if any_fs("fs_read") || any_fs("fs_write") {
+                            line.push_str("并可按插件声明读取/写入你选择的文件。");
+                        }
+                        line.push_str("请只使用来源可信的插件；首次执行动作时仍会弹出权限确认。");
+                        ui.label(egui::RichText::new(line).size(12.5).color(pal().ink));
+                        if !risk_tip.is_empty() {
+                            ui.add_space(2.0);
+                            adl_ui::widgets::hint(ui, risk_tip);
+                        }
+                    });
+                ui.add_space(10.0);
+            }
+        }
         let settings: Vec<Value> = self
             .plugin_snapshot
             .get("settings")
@@ -1042,7 +1214,7 @@ impl App {
 
         let mut pending: Vec<(String, String, String)> = Vec::new();
         adl_ui::widgets::card(ui, |ui| {
-            for s in &settings {
+            for (si, s) in settings.iter().enumerate() {
                 let plugin = s.get("plugin").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let key = s.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let label = s.get("label").and_then(|x| x.as_str()).unwrap_or(&key).to_string();
@@ -1056,21 +1228,18 @@ impl App {
                 let editable = s.get("editable").and_then(|x| x.as_bool()).unwrap_or(false);
                 let note = s.get("note").and_then(|x| x.as_str()).map(|v| v.to_string());
 
-                // 一行一项：左标签固定窄列，右边控件吃掉剩余宽度。
-                //
-                // 🔴 原来是 `label_cell(210) + cell(280) + 行内 hint`，三者
-                // 在 `ui.horizontal` 里**不折行**，210+12+280 再加上"要信任
-                // 模式…"那句提示就超出卡片可用宽度，卡片右侧被顶出容器
-                // （用户 m34668 报的"卡片超出了右边，没对齐"）。
-                // 现在：标签 160、控件用 `available_width()`，提示文字另起
-                // 一行 —— 内容再长也只是往下长，不会横向顶出去。
-                const LABEL_W: f32 = 160.0;
-                const GAP: f32 = 12.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    adl_ui::widgets::label_cell(ui, LABEL_W, &label);
-                    let ctrl_w = (ui.available_width() - 4.0).max(120.0);
-                    adl_ui::widgets::cell(ui, ctrl_w, |ui| match kind.as_str() {
+                // 标签在上、控件和说明在下：新增的说明可能很长，旧的
+                // 160px 标签列会把长标题顶到控件里去；纵向排布不会横向顶出。
+                ui.label(
+                    egui::RichText::new(&label)
+                        .size(13.5)
+                        .strong()
+                        .color(pal().ink),
+                );
+                ui.add_space(4.0);
+                ui.with_layout(
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| match kind.as_str() {
                         "boolean" => {
                             let mut b = value == "true";
                             let r = ui.add_enabled_ui(editable, |ui| {
@@ -1122,21 +1291,24 @@ impl App {
                                 pending.push((plugin.clone(), key.clone(), buf.clone()));
                             }
                         }
-                    });
-                });
+                    },
+                );
                 if !editable {
-                    ui.horizontal(|ui| {
-                        ui.add_space(LABEL_W + GAP);
-                        adl_ui::widgets::hint(ui, "（要信任模式，或先在任务上点一次它的动作并允许）");
-                    });
+                    ui.add_space(3.0);
+                    adl_ui::widgets::hint(
+                        ui,
+                        "要信任模式，或先在任务上点一次它的动作并允许，才能修改。",
+                    );
                 }
                 if let Some(n) = note {
-                    ui.horizontal(|ui| {
-                        ui.add_space(LABEL_W + GAP);
-                        adl_ui::widgets::hint(ui, &n);
-                    });
+                    ui.add_space(3.0);
+                    adl_ui::widgets::hint(ui, &n);
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                if si + 1 < settings.len() {
+                    ui.separator();
+                    ui.add_space(8.0);
+                }
             }
         });
 
@@ -1150,6 +1322,7 @@ impl App {
             self.set_status(e, true);
             return;
         }
+        adl_plugin::hostapi::set_settings_values(load_plugin_settings());
         self.plugin_snapshot_at = Instant::now() - Duration::from_secs(3600);
     }
 }

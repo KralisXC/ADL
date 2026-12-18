@@ -17,6 +17,7 @@ mod addwin;
 mod api_server;
 mod boot;
 mod hooks_all;
+mod hub;
 mod install;
 mod logfile;
 mod market;
@@ -106,6 +107,9 @@ pub(crate) struct Task {
 pub(crate) struct Gui {
     pub(crate) tasks: Mutex<Vec<Task>>,
     pub(crate) next_id: AtomicU64,
+    /// 任务可见状态版本：每轮界面进度落表或 save_tasks 时 +1。
+    /// 页面快照只在版本变化时重建；持续边框动画的中间帧直接复用。
+    pub(crate) task_rev: AtomicU64,
     pub(crate) rt: tokio::runtime::Runtime,
     pub(crate) cfg: Mutex<Config>,
     /// 引擎用的钩子：Rust 原生内置插件 + 用户装的 QuickJS 插件（见 `hooks_all`）。
@@ -214,27 +218,37 @@ fn task_open_dir(t: &TaskView) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+fn task_view_of(t: &Task) -> TaskView {
+    TaskView {
+        id: t.id,
+        url: t.url.clone(),
+        status: t.status.clone(),
+        completed: t.completed,
+        total: t.total,
+        speed: t.speed,
+        connections: t.connections,
+        runs: t.runs.clone(),
+        dir: t.dir.clone(),
+        path: t.path.clone(),
+        error: t.error.clone(),
+        added_unix: t.added_unix,
+        stopping: t.stopping,
+    }
+}
+
 fn snapshot(gui: &Gui) -> Vec<TaskView> {
+    gui.tasks.lock().unwrap().iter().map(task_view_of).collect()
+}
+
+/// 只取一条任务的只读副本。详情页在下载期间跟着圆角边框动效持续重绘，
+/// 之前每帧把整张任务表连同活跃 runs 全克隆一遍只为找这一条，任务多时白做功。
+fn snapshot_one(gui: &Gui, id: u64) -> Option<TaskView> {
     gui.tasks
         .lock()
         .unwrap()
         .iter()
-        .map(|t| TaskView {
-            id: t.id,
-            url: t.url.clone(),
-            status: t.status.clone(),
-            completed: t.completed,
-            total: t.total,
-            speed: t.speed,
-            connections: t.connections,
-            runs: t.runs.clone(),
-            dir: t.dir.clone(),
-            path: t.path.clone(),
-            error: t.error.clone(),
-            added_unix: t.added_unix,
-            stopping: t.stopping,
-        })
-        .collect()
+        .find(|t| t.id == id)
+        .map(task_view_of)
 }
 
 /// 主页/顶栏只要总数与状态计数，不需要把每条任务的 URL、路径、`runs` 全拷一遍。
@@ -404,12 +418,18 @@ struct App {
     /// `history.json` 缓存：按文件 mtime + 长度失效，避免每秒多次解析同一份 JSON。
     history_cache_stamp: Option<(SystemTime, u64)>,
     history_cache: Option<Arc<adl_app::history::History>>,
+    /// 任务列表页只读快照：按 `Gui::task_rev` 复用，25fps 边框动画中间帧不重拷全表。
+    task_view_cache: Option<(u64, Arc<Vec<TaskView>>)>,
     plugin_view: Option<Value>,
     plugin_edit: BTreeMap<(String, String), String>,
     // 唤醒/电源标志
     wake: Arc<AtomicBool>,
     suspend: Arc<AtomicBool>,
     resume: Arc<AtomicBool>,
+    /// 供电状态缓存：电池 / 节能模式下降低持续动效帧率，3 秒刷新一次。
+    power_checked_at: Instant,
+    power_status: platform::PowerStatus,
+    low_power: bool,
     /// 终端页状态（Ctrl+K 进入）
     term: TerminalState,
     /// 插件页当前分段（已安装 / 插件市场 / 发现）
@@ -1085,11 +1105,15 @@ impl App {
             installed_plugins: Vec::new(),
             history_cache_stamp: None,
             history_cache: None,
+            task_view_cache: None,
             plugin_view: None,
             plugin_edit: BTreeMap::new(),
             wake,
             suspend,
             resume,
+            power_checked_at: Instant::now() - Duration::from_secs(30),
+            power_status: platform::PowerStatus::default(),
+            low_power: false,
             term: TerminalState::default(),
             plugins_tab: PluginsTab::Installed,
             _tray: tray,
@@ -1187,6 +1211,34 @@ impl App {
             || !self.add_wins.is_empty()
     }
 
+    /// 每 3 秒读一次电源状态；Windows 电池或系统节能模式时，让 adl-ui 的
+    /// 持续边框动效自动降帧（插电 30fps / 省电 15fps）。`ADL_LOW_POWER=1`
+    /// 可强制开启省电节奏，方便插电时也能对比验证。
+    fn refresh_power_mode(&mut self, ctx: &egui::Context) {
+        if self.power_checked_at.elapsed() >= Duration::from_secs(3) {
+            self.power_status = platform::power_status();
+            let forced = std::env::var("ADL_LOW_POWER")
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    !(v.is_empty() || v == "0" || v == "off" || v == "false")
+                })
+                .unwrap_or(false);
+            let low = forced || self.power_status.low_power();
+            if low != self.low_power {
+                logfile::log(&format!(
+                    "[power] low_power={low} ac={} battery={:?}% saver={}",
+                    self.power_status.on_ac,
+                    self.power_status.battery_percent,
+                    self.power_status.battery_saver
+                ));
+            }
+            self.low_power = low;
+            self.power_checked_at = Instant::now();
+        }
+        platform::set_low_power_hint(self.low_power);
+        adl_ui::widgets::set_low_power_mode(ctx, self.low_power);
+    }
+
     /// 记一条消息：落盘 + 立刻弹 toast。
     ///
     /// `set_status` 那条 6 秒就消失，重要事件（下完 / 失败 / 插件通知）
@@ -1210,7 +1262,10 @@ impl App {
     }
 
     fn refresh_plugin_snapshot(&mut self) {
-        if self.plugin_snapshot_at.elapsed() < Duration::from_millis(1200) {
+        // 插件清单/设置不会自己凭空变化：配置改动、安装卸载都会把
+        // `plugin_snapshot_at` 拨回过去强制立刻刷新。常驻兜底轮询从 1.2s
+        // 放宽到 5s，省掉下载动画期间每两秒一轮的目录扫描 + manifest 解析。
+        if self.plugin_snapshot_at.elapsed() < Duration::from_secs(5) {
             return;
         }
         let hooks = self.gui.hooks.lock().unwrap().clone();
@@ -1262,6 +1317,21 @@ impl App {
         Arc::clone(self.history_cache.as_ref().expect("刚刚已填充"))
     }
 
+    /// 任务页的只读快照按版本号缓存。下载动画以 25fps 重绘整窗，但任务表
+    /// 只在进度落表（350/600ms）或增删/状态转换时变化；中间帧直接拿同一个
+    /// `Arc<Vec<TaskView>>`，不再每帧锁表克隆所有 URL/路径/runs。
+    fn tasks_cached(&mut self) -> Arc<Vec<TaskView>> {
+        let rev = self.gui.task_rev.load(Ordering::Acquire);
+        if let Some((cached_rev, data)) = &self.task_view_cache {
+            if *cached_rev == rev {
+                return Arc::clone(data);
+            }
+        }
+        let data = Arc::new(snapshot(&self.gui));
+        self.task_view_cache = Some((rev, Arc::clone(&data)));
+        data
+    }
+
     fn reload_plugin_view(&mut self) {
         if let Tab::Plugin(plugin, page) = self.tab.clone() {
             let hooks = self.gui.hooks.lock().unwrap().clone();
@@ -1280,6 +1350,9 @@ impl App {
         };
         let url = w.url.trim().to_string();
         if url.is_empty() {
+            if let Some(w) = self.add_wins.iter_mut().find(|w| w.id == wid) {
+                w.error = "请先粘贴下载地址（http/https）。".to_string();
+            }
             self.set_status("请填写下载地址", true);
             return;
         }
@@ -1287,6 +1360,9 @@ impl App {
         if url.contains('\n') {
             let (ok, errs) = add_batch(&self.gui, &url);
             if ok == 0 && !errs.is_empty() {
+                if let Some(w) = self.add_wins.iter_mut().find(|w| w.id == wid) {
+                    w.error = format!("一条都没加进去：{}", errs[0]);
+                }
                 self.set_status(format!("一条都没加进去：{}", errs[0]), true);
                 return;
             }
@@ -1297,7 +1373,7 @@ impl App {
             };
             self.set_status(msg, false);
             self.add_wins.retain(|w| w.id != wid);
-            self.tab = Tab::Tasks;
+            self.switch_tab(Tab::Tasks);
             return;
         }
         let args = addwin::to_args(w);
@@ -1311,9 +1387,16 @@ impl App {
                     self.set_status(format!("已添加任务 #{id}"), false);
                 }
                 self.add_wins.retain(|w| w.id != wid);
-                self.tab = Tab::Tasks;
+                self.switch_tab(Tab::Tasks);
             }
-            Err(e) => self.set_status(e, true),
+            Err(e) => {
+                // 独立小窗在后台/置顶时，主窗口状态栏可能完全看不见；
+                // 把失败原因也写回同一扇窗，用户才知道要改哪里。
+                if let Some(w) = self.add_wins.iter_mut().find(|w| w.id == wid) {
+                    w.error = e.clone();
+                }
+                self.set_status(e, true);
+            }
         }
     }
 
@@ -1730,9 +1813,7 @@ impl App {
     /// 有配套音频轨的那一单，标题直接说人话：用户此刻最需要知道的是
     /// "这条下载还缺声音"，而不是插件叫什么名字。
     fn task_action_words(&self, plugin: &str, action: &str, id: u64) -> (String, String) {
-        let name = snapshot(&self.gui)
-            .into_iter()
-            .find(|t| t.id == id)
+        let name = snapshot_one(&self.gui, id)
             .map(|t| display_name(&t))
             .unwrap_or_default();
         let has_audio = self
@@ -1853,7 +1934,7 @@ impl App {
     }
 
     fn do_run_task_action(&mut self, plugin: &str, action: &str, id: u64) {
-        let task = snapshot(&self.gui).into_iter().find(|t| t.id == id);
+        let task = snapshot_one(&self.gui, id);
         let Some(t) = task else {
             self.set_status(format!("任务 #{id} 已经不在了"), true);
             return;
@@ -2262,6 +2343,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.refresh_power_mode(&ctx);
 
         // 界面缩放：每帧对齐一次配置（`set_zoom_factor` 内部会判等，
         // 值没变就是空操作，不触发重排）。
@@ -2331,9 +2413,9 @@ impl eframe::App for App {
         // 正好拧着 —— 实测 `ctrl` 在 macOS 上仍然为真，但没人会那么按。
         if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.command) {
             if self.tab == Tab::Terminal {
-                self.tab = Tab::Tasks;
+                self.switch_tab(Tab::Tasks);
             } else {
-                self.tab = Tab::Terminal;
+                self.switch_tab(Tab::Terminal);
                 self.term.focus = true;
             }
         }
@@ -3200,28 +3282,28 @@ impl App {
         };
 
         if track(ui, self.tab == Tab::Home, "主页") {
-            self.tab = Tab::Home;
+            self.switch_tab(Tab::Home);
         }
         ui.add_space(2.0);
         if track(ui, self.tab == Tab::Tasks, "任务列表") {
-            self.tab = Tab::Tasks;
+            self.switch_tab(Tab::Tasks);
         }
         ui.add_space(2.0);
         // 常驻插件页：装了什么、启用没启用、声明了哪些 hook，都在这儿看。
         // 它上面的"插件页面"分组是插件自己声明的页，两者不冲突。
         if track(ui, self.tab == Tab::Plugins, "插件") {
-            self.tab = Tab::Plugins;
+            self.switch_tab(Tab::Plugins);
         }
         ui.add_space(2.0);
         // 终端：原 Ctrl+K 命令面板改成的独立页面，有滚动历史。
         if track(ui, self.tab == Tab::Terminal, "终端") {
-            self.tab = Tab::Terminal;
+            self.switch_tab(Tab::Terminal);
             self.term.focus = true;
         }
         ui.add_space(2.0);
         // 浏览器接管：扩展那边只有一个开关，其余设置全在这一页（m24075）。
         if track(ui, self.tab == Tab::Browser, "浏览器接管") {
-            self.tab = Tab::Browser;
+            self.switch_tab(Tab::Browser);
         }
 
         // ── 插件：页面 + 最多 5 个设置入口，超出的走"更多设置" ──
@@ -3298,7 +3380,7 @@ impl App {
                 let selected =
                     matches!(&self.tab, Tab::Plugin(pl, pg) if pl == &plugin && pg == &id);
                 if track(ui, selected, &title) {
-                    self.tab = Tab::Plugin(plugin.clone(), id.clone());
+                    self.switch_tab(Tab::Plugin(plugin.clone(), id.clone()));
                     self.plugin_view = None;
                     self.reload_plugin_view();
                 }
@@ -3310,13 +3392,13 @@ impl App {
                     matches!(&self.tab, Tab::Plugin(pl, pg) if pl == "adl" && pg == &tab_id);
                 let label = format!("{name} 设置");
                 if track(ui, selected, &label) {
-                    self.tab = Tab::Plugin("adl".to_string(), tab_id);
+                    self.switch_tab(Tab::Plugin("adl".to_string(), tab_id));
                 }
                 ui.add_space(2.0);
             }
             if has_more {
                 if track(ui, false, "更多设置…") {
-                    self.tab = Tab::Settings;
+                    self.switch_tab(Tab::Settings);
                 }
                 ui.add_space(2.0);
             }
@@ -3354,7 +3436,7 @@ impl App {
             ui.add_space(8.0);
             // 设置钉在左下角
             if track(ui, self.tab == Tab::Settings, "设置") {
-                self.tab = Tab::Settings;
+                self.switch_tab(Tab::Settings);
             }
             ui.add_space(2.0);
             // 消息紧挨在设置上方：`bottom_up` 里后加的在上，所以放在设置之后。
@@ -3366,7 +3448,7 @@ impl App {
                 "消息".to_string()
             };
             if track(ui, self.tab == Tab::Notices, &label) {
-                self.tab = Tab::Notices;
+                self.switch_tab(Tab::Notices);
             }
             ui.add_space(4.0);
         });
@@ -3413,6 +3495,23 @@ impl App {
             ctx.request_repaint();
         }
         1.0 - (1.0 - t) * (1.0 - t)
+    }
+
+    /// 统一换页入口：先重置过渡时钟，再切目标页。
+    ///
+    /// `tick_page` 在本帧标题栏/侧栏绘制前只计算一次；如果点击发生在侧栏里，
+    /// 只改 `self.tab` 会让本帧 CentralPanel 立刻用**旧页的 1.0 透明度**画
+    /// 新页面，下一帧才从头淡入——肉眼看就是"新页先完整闪一下、再淡入一次"。
+    /// 所以点击/快捷键/自动跳转全部走这里：当场把页面进度归零，等到下一帧
+    /// 才从透明淡入，中间不会出现满不透明度的一帧。
+    fn switch_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.page_last_tab = Some(self.tab.clone());
+        self.page_start = Some(Instant::now());
+        self.page_fill = 0.0;
     }
 
     fn page_title(&self) -> String {
@@ -3602,11 +3701,10 @@ impl App {
 
     /// 顶栏：左侧页面标题，右侧一排状态 chip（参考 DSH 的顶栏）。
     ///
-    /// 这些 chip 都是"可点的状态指示"，不是纯装饰：
-    ///   任务列表 → 回任务页（当前就在任务页时高亮）
-    ///   限速档位 → 弹菜单选预设，直接改 `cfg.limit`
-    ///   并行线路 → 所有进行中任务的活跃连接数之和（有流量时点是青绿）
-    ///   下载进度 → 剩余/已完成，悬停可看细节
+    /// 三个状态（限速档位 / 活跃线路 / 下载进度）已合并成右上角单一入口：
+    /// 静止时只有一枚叠层图标；悬停或运行中向左拉长为摘要，运行中边框绕行；
+    /// 点击后展开下载概况面板——实时速度、任务分布、并发/限速调整和任务列表
+    /// 都在同一张卡片里完成，不再各弹一个孤立菜单。
     ///
     /// 不放"退出"按钮：标题栏右上角已经有系统级关闭键，重复摆两个关闭
     /// 入口会让人犹豫"这两个有什么区别"。
@@ -3614,126 +3712,84 @@ impl App {
         let title = self.page_title();
         // 顶栏每帧都在，之前为了几个计数把整张任务表连同 `runs` 全克隆一遍。
         // 这里只持有锁做聚合；任务弹层只在用户真的展开时才取有界快照。
-        let (total_tasks, running, done, conns) = {
+        let mut stats = hub::HubStats::default();
+        {
             let tasks = self.gui.tasks.lock().unwrap();
-            let running = tasks.iter().filter(|t| t.status == "downloading").count();
-            let done = tasks.iter().filter(|t| t.status == "completed").count();
-            let conns: u32 = tasks
-                .iter()
-                .filter(|t| t.status == "downloading")
-                .map(|t| t.connections)
-                .sum();
-            (tasks.len(), running, done, conns)
-        };
+            stats.total = tasks.len();
+            for t in tasks.iter() {
+                match t.status.as_str() {
+                    "downloading" => stats.running += 1,
+                    "queued" => stats.queued += 1,
+                    "paused" => stats.paused += 1,
+                    "completed" => stats.done += 1,
+                    "failed" => stats.failed += 1,
+                    _ => {}
+                }
+                if t.status == "downloading" {
+                    stats.conns = stats.conns.saturating_add(t.connections);
+                    stats.speed_bps = stats.speed_bps.saturating_add(t.speed);
+                }
+                if t.total > 0 {
+                    stats.bytes_total = stats.bytes_total.saturating_add(t.total);
+                    stats.bytes_done = stats
+                        .bytes_done
+                        .saturating_add(t.completed.min(t.total));
+                }
+            }
+        }
 
-        // 限速：从配置读当前档位，chip 上直接显示
-        let (limit, unit) = {
+        // 限速 / 并发：从配置读当前值，浮层里直接调。
+        let (limit, unit, max_conns) = {
             let cfg = self.gui.cfg.lock().unwrap();
-            (cfg.limit, cfg.limit_unit.clone())
+            (cfg.limit, cfg.limit_unit.clone(), cfg.connections as u64)
         };
-        let limit_label = if limit == 0 {
-            // 不限速时叫"标准模式"，读起来比"不限速"更像一个档位名
-            "标准模式".to_string()
-        } else {
-            format!("限速 {}", format_speed_unit(limit, &unit))
-        };
-        let progress_label = if running > 0 {
-            format!("剩余 {running} / 完成 {done}")
-        } else {
-            format!("完成 {done} 总计 {total_tasks}")
-        };
-
-        let mut go_tasks = false;
-        let mut picked_limit: Option<u64> = None;
-        let mut clear_finished = false;
+        let hub_label = stats.chip_label();
+        let running_now = stats.running > 0;
+        let mut hub_act = hub::HubAction::default();
 
         ui.horizontal(|ui| {
             ui.add_space(2.0);
             ui.label(egui::RichText::new(title).size(16.0).color(ink()));
 
-            // chip 靠右：`right_to_left` 里第一个 add 落在最右边，
-            // 所以视觉顺序"限速 → 线路 → 总计"要**倒着 add**。
+            // 单一概况入口，贴右排；它向左展开不会挤到页面标题。
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(2.0);
-
-                // 总计 / 后台任务（点开是任务卡片列表）
-                let pr =
-                    adl_ui::widgets::icon_chip(ui, &progress_label, ChipIcon::Stack, false);
-                pr.clone()
-                    .on_hover_text(format!("进行中 {running}，已完成 {done}"));
-                egui::Popup::menu(&pr).show(|ui| {
-                    ui.set_min_width(340.0);
+                let hub_resp = adl_ui::widgets::icon_chip(
+                    ui,
+                    &hub_label,
+                    ChipIcon::Stack,
+                    running_now,
+                    running_now,
+                );
+                hub_resp.clone().on_hover_text(format!(
+                    "下载概况 · 进行中 {} · 完成 {}/{}（点击展开）",
+                    stats.running, stats.done, stats.total
+                ));
+                let popup = egui::Popup::menu(&hub_resp)
+                    .gap(8.0)
+                    // 面板比图标宽得多：右缘对齐入口，始终朝窗口内侧展开，
+                    // 不会从卡片右边溢出到窗口外。
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .frame(hub::panel_frame(&pal()));
+                adl_ui::widgets::set_chip_popup_open(ui, ChipIcon::Stack, popup.is_open());
+                popup.show(|ui| {
                     let tasks = snapshot(&self.gui);
-                    if tasks.is_empty() {
-                        adl_ui::widgets::hint(ui, "还没有任务");
-                        return;
-                    }
-                    // 未完成 / 失败的排前面，已完成的沉底
-                    let rank = |s: &str| match s {
-                        "downloading" => 0,
-                        "paused" | "failed" => 1,
-                        _ => 2,
-                    };
-                    let mut list: Vec<&TaskView> = tasks.iter().collect();
-                    list.sort_by_key(|t| (rank(&t.status), t.id));
-                    ui.horizontal(|ui| {
-                        adl_ui::widgets::section_title(ui, "任务");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if done > 0 && ui.small_button("清空已完成").clicked() {
-                                clear_finished = true;
-                                ui.close();
-                            }
-                        });
-                    });
-                    for t in list.iter().take(12) {
-                        if task_row(ui, t) {
-                            go_tasks = true;
-                            ui.close();
-                        }
-                    }
-                    if list.len() > 12 {
-                        adl_ui::widgets::hint(
-                            ui,
-                            &format!("还有 {} 个，去任务列表看", list.len() - 12),
-                        );
-                    }
-                });
-
-                // 并行线路
-                let lines_label = format!("{conns} 条线路");
-                adl_ui::widgets::icon_chip(ui, &lines_label, ChipIcon::Lines, false)
-                    .on_hover_text("当前所有下载任务加起来的活跃连接数（服务器会限流）");
-
-                // 限速档位 + 菜单
-                let lr = adl_ui::widgets::icon_chip(ui, &limit_label, ChipIcon::Gauge, false);
-                lr.clone()
-                    .on_hover_text("点这里切换限速档位（也可以去设置里改精确值）");
-                egui::Popup::menu(&lr).show(|ui| {
-                    ui.set_min_width(160.0);
-                    for (v, label) in [
-                        (0u64, "不限速"),
-                        (1 << 20, "1 MB/s"),
-                        (2 << 20, "2 MB/s"),
-                        (5 << 20, "5 MB/s"),
-                        (10 << 20, "10 MB/s"),
-                    ] {
-                        if ui.selectable_label(limit == v, label).clicked() {
-                            picked_limit = Some(v);
-                            ui.close();
-                        }
-                    }
+                    hub_act = hub::hub_panel(
+                        ui,
+                        &tasks,
+                        &stats,
+                        limit,
+                        &unit,
+                        max_conns,
+                        &self.power_status,
+                        self.low_power,
+                    );
                 });
             });
         });
 
-        if go_tasks {
-            self.tab = Tab::Tasks;
-        }
-        if clear_finished {
-            self.clear_finished();
-            self.set_status("已清空已完成的任务", false);
-        }
-        if let Some(v) = picked_limit {
+        // 先把公开动作处理完；跳转放最后，本帧其余设置已经送到配置/队列。
+        if let Some(v) = hub_act.picked_limit {
             {
                 let mut cfg = self.gui.cfg.lock().unwrap();
                 cfg.limit = v;
@@ -3749,6 +3805,35 @@ impl App {
                 false,
             );
         }
+        if let Some(v) = hub_act.picked_connections {
+            let v = adl_core::clamp_concurrency(v as usize) as u64;
+            {
+                let mut cfg = self.gui.cfg.lock().unwrap();
+                cfg.connections = v as usize;
+                let _ = cfg.save();
+            }
+            self.s_conn = v;
+            self.set_status(format!("单任务并发上限已设为 {v} 条"), false);
+        }
+        if hub_act.clear_finished {
+            self.clear_finished();
+            self.set_status("已清空已完成的任务", false);
+        }
+        if hub_act.pause_all {
+            pause_all(&self.gui);
+            self.set_status("已暂停全部下载任务", false);
+        }
+        if hub_act.resume_all {
+            resume_all(&self.gui);
+            self.set_status("已恢复暂停/失败的任务", false);
+        }
+        if let Some(id) = hub_act.open_task {
+            self.switch_tab(Tab::TaskDetail(id));
+        } else if hub_act.open_tasks {
+            self.switch_tab(Tab::Tasks);
+        } else if hub_act.open_settings {
+            self.switch_tab(Tab::Settings);
+        }
     }
 
     /// 单个任务的详情页：热力矩阵 + 每条线路的下载量。
@@ -3762,21 +3847,22 @@ impl App {
     /// 两条合起来才画得出"哪块已经好了、哪块正在动、哪块还没开始"。
     fn page_task_detail(&mut self, ui: &mut egui::Ui, id: u64) {
         ui.add_space(2.0);
-        let tasks = snapshot(&self.gui);
-        let Some(t) = tasks.iter().find(|t| t.id == id) else {
+        let Some(task) = snapshot_one(&self.gui, id) else {
             adl_ui::widgets::card(ui, |ui| {
                 adl_ui::widgets::section_title(ui, "任务已不存在");
                 ui.add_space(8.0);
                 adl_ui::widgets::hint(ui, "它可能已经被删掉了。");
                 ui.add_space(10.0);
                 if ui.button("← 回到任务列表").clicked() {
-                    self.tab = Tab::Tasks;
+                    self.switch_tab(Tab::Tasks);
                 }
             });
             return;
         };
+        let t = &task;
 
         let name = display_name(t);
+        let plugin_actions = task_actions_for(&self.plugin_snapshot, &t.url);
         let (status_txt, status_color) = status_style_task(&t.status, t.stopping);
         let frac = if t.total > 0 {
             (t.completed as f32 / t.total as f32).clamp(0.0, 1.0)
@@ -3788,7 +3874,7 @@ impl App {
         adl_ui::widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("←").on_hover_text("回到任务列表").clicked() {
-                    self.tab = Tab::Tasks;
+                    self.switch_tab(Tab::Tasks);
                 }
                 ui.add_space(2.0);
                 ui.label(
@@ -3837,17 +3923,29 @@ impl App {
                             self.set_status("这个任务还没有落盘路径", true);
                         }
                     }
-                    // 插件声明的「作用于单个任务」的动作（`place = "task"`），
-                    // 在详情页也放一份 —— 转码这类动作最自然的入口就是"我看着
-                    // 这个文件，现在把它转成 MP4"。用户 m30744 要的 m3u8 直转
-                    // 就是走这条路：插件拿任务 URL 交给 ffmpeg 自己拉分片。
-                    for (plugin, action, label) in task_actions_for(&self.plugin_snapshot, &t.url) {
-                        if ui.button(label.as_str()).clicked() {
-                            self.run_task_action(&plugin, &action, t.id);
+                });
+            });
+
+            // 插件声明的「作用于单个任务」的动作（`place = "task"`）单独一排，
+            // 不再和「删除/暂停/打开目录」挤在标题右侧：media-converter 有两个
+            // 动作，长标签堆在右对齐区会把标题挤压甚至跑出卡片。现在放标题
+            // 下方自然换行，和破坏性按钮分区，一眼知道这是插件的工具入口。
+            if !plugin_actions.is_empty() {
+                ui.add_space(9.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7.0, 5.0);
+                    adl_ui::widgets::badge(ui, "插件工具", pal().accent);
+                    for (plugin, action, label) in &plugin_actions {
+                        if ui
+                            .button(label.as_str())
+                            .on_hover_text(format!("由插件 {plugin} 提供"))
+                            .clicked()
+                        {
+                            self.run_task_action(plugin, action, t.id);
                         }
                     }
                 });
-            });
+            }
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -4051,7 +4149,10 @@ impl App {
         // 时候没人来删，不清理会一直挂在那里骗人）。
         self.draw_job_progress(ui);
 
-        let mut tasks = snapshot(&self.gui);
+        // 只在这一帧拿到只读快照的 Arc；后续筛选/排序用引用视图，不复制 TaskView。
+        // 圆角边框的 25fps 中间帧若任务版本没变，直接复用同一份快照。
+        let task_snapshot = self.tasks_cached();
+        let mut tasks: Vec<&TaskView> = task_snapshot.iter().collect();
 
         // 勾选集合里可能残留已经消失的任务 id（被删除、被自动清理、
         // 或者上一次运行留下的），每帧先按当前列表清一遍。
@@ -4293,7 +4394,7 @@ impl App {
         }
 
         if tasks.is_empty() {
-            if snapshot(&self.gui).is_empty() {
+            if self.gui.tasks.lock().unwrap().is_empty() {
                 adl_ui::widgets::empty_state(ui, "还没有下载任务，点左上角「+ 新建下载」开始。");
             } else {
                 adl_ui::widgets::empty_state(ui, "没有符合当前筛选条件的任务。");
@@ -4487,6 +4588,10 @@ impl App {
                         }
                         // 插件声明的、作用于单个任务的动作（`place = "task"`）。
                         // 放在这里而不是工具栏：转码这类动作天然要指定"哪一个文件"。
+                        if !task_actions[i].is_empty() {
+                            ui.separator();
+                            adl_ui::widgets::hint(ui, "插件工具");
+                        }
                         for (plugin, action, label) in task_actions[i].iter() {
                             if menu_item(ui, label.as_str()).clicked() {
                                 task_action = Some((plugin.clone(), action.clone(), t.id));
@@ -4534,7 +4639,7 @@ impl App {
             }
         }
         if let Some(id) = detail_id {
-            self.tab = Tab::TaskDetail(id);
+            self.switch_tab(Tab::TaskDetail(id));
         }
         if let Some(id) = remove_id {
             // 删除前先问一句"本地文件要不要一起删"。用户 m15179 要求的
@@ -4989,6 +5094,19 @@ impl App {
 
         for w in self.add_wins.iter_mut() {
             let vid = egui::ViewportId::from_hash_of(("adl_add_win", w.id));
+            // 手动新建时把默认下载目录真实填进去，而不是只留一句占位提示：
+            // 用户能看到会存到哪，也能直接改。只在首次激活时补，之后用户主动
+            // 清空仍保留为空（提交时引擎照样回退默认目录）。
+            if !w.activated && w.dir.trim().is_empty() {
+                let default_dir = gui
+                    .cfg
+                    .lock()
+                    .map(|c| c.dir.replace('\\', "/"))
+                    .unwrap_or_default();
+                if !default_dir.trim().is_empty() {
+                    w.dir = default_dir;
+                }
+            }
             let mut vb = egui::ViewportBuilder::default()
                 .with_title(w.title())
                 // 固定大小的卡片（用户 m27685）：不可拉伸，高度只在
@@ -5151,7 +5269,7 @@ impl App {
             self.do_add_win(id);
         }
         if open_market {
-            self.tab = Tab::Plugins;
+            self.switch_tab(Tab::Plugins);
             self.plugins_tab = PluginsTab::Market;
             // 🔴 不能只把 tab 拨过去就完事：市场页的自动拉取挂在
             // 「用户点了分段控件、且和上一次不同」那一刻（`plugins.rs` 的
@@ -5395,7 +5513,7 @@ impl App {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(112.0, 24.0), egui::Sense::hover());
             if adl_ui::widgets::small_button(ui, r, "查看下载历史", false) {
-                self.tab = Tab::History;
+                self.switch_tab(Tab::History);
             }
             ui.add_space(8.0);
             adl_ui::widgets::hint(
@@ -5569,7 +5687,7 @@ impl App {
             );
         });
         if back {
-            self.tab = Tab::Home;
+            self.switch_tab(Tab::Home);
         }
         if clear {
             let mut h = adl_app::history::History::load();
@@ -7383,7 +7501,7 @@ impl App {
             });
 
         if clicked {
-            self.tab = Tab::Notices;
+            self.switch_tab(Tab::Notices);
             self.toast = None;
             self.notices.mark_all_read();
             self.notices.save();
@@ -8418,52 +8536,6 @@ fn piece_matrix(ui: &mut egui::Ui, pieces: usize, done: &[bool], active: &[usize
     }
 }
 
-/// 顶栏"后台任务"下拉里的一行：状态点 + 文件名 + 进度/大小。
-///
-/// 刻意做得比任务列表松（不带操作按钮）—— 它只是"瞥一眼"的面板，
-/// 真正的操作在任务列表页。返回 true 表示这一行被点了。
-fn task_row(ui: &mut egui::Ui, t: &TaskView) -> bool {
-    let (_, color) = status_style_task(&t.status, t.stopping);
-    let name = display_name(t);
-
-    let row = ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
-        ui.painter().circle_filled(
-            rect.center(),
-            3.2,
-            if t.status == "downloading" {
-                teal()
-            } else {
-                color
-            },
-        );
-
-        // 文件名（宽度自适应，右侧留固定宽度给"进度/大小"）
-        let right_w = 118.0;
-        let name_w = (ui.available_width() - right_w).max(80.0);
-        adl_ui::widgets::cell(ui, name_w, |ui| {
-            adl_ui::table::truncated(ui, &name, &t.url);
-        });
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tail = if t.status == "downloading" {
-                if t.speed > 0 {
-                    format!("{}  {}", format_bytes(t.completed), format_speed(t.speed))
-                } else {
-                    format_bytes(t.completed)
-                }
-            } else if t.status == "failed" {
-                "已中断".to_string()
-            } else {
-                format_bytes(t.total.max(t.completed))
-            };
-            ui.label(egui::RichText::new(tail).small().color(muted()));
-        });
-    });
-
-    row.response.interact(egui::Sense::click()).clicked()
-}
-
 fn format_bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
@@ -8684,6 +8756,9 @@ fn builtin_notify() -> Option<adl_builtin::NotifyFn> {
 /// 所以"插件页关掉自动并发"这条路径没变，只是执行体换了。
 fn build_hooks(cfg: &Config) -> Arc<hooks_all::GuiHooks> {
     let mode = if cfg.mode_trusted() { Mode::Trusted } else { Mode::Safe };
+    // 插件启动前就把已保存的设置快照交给 host API；之后每次保存设置也会
+    // 更新这份快照，插件里的 adl.settings.get 才能读到真实用户值。
+    adl_plugin::hostapi::set_settings_values(load_plugin_settings());
     let plugins = match plugins_root() {
         Some(dir) if dir.is_dir() => {
             let all = adl_plugin::load_dir(&dir, mode);
@@ -9285,6 +9360,55 @@ fn install_panic_hook() {
     }));
 }
 
+/// 安装后的第一次正常启动：默认请求一次管理员（UAC）；拒绝或失败则保持当前
+/// 中等权限继续，不再打扰。之后固定按调用者令牌运行：普通双击=中权限，
+/// 「以管理员身份运行」=高权限。自动更新重启带 `--wait-lock`，直接跳过。
+fn maybe_first_run_admin() {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("ADL_NO_FIRST_RUN_ELEVATE").is_some() {
+            return;
+        }
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--wait-lock" || a == "--elevated") {
+            return;
+        }
+        let marker = adl_app::config::app_data_dir().join("first_run_admin_prompted");
+        if marker.exists() {
+            // 被外壳/受限父进程降到 Low 时设置与托盘 API 会大面积失败：即使
+            // 首次询问已经做过，也再尝试恢复权限；拒绝则留在当前权限并写日志。
+            if platform::is_low_integrity() {
+                logfile::log("[privilege] 当前是 Low 完整性，尝试以管理员重新启动");
+                if platform::relaunch_elevated(&args) {
+                    std::process::exit(0);
+                }
+                logfile::log("[privilege] 未授予管理员；Low 下部分设置/托盘功能可能不可用");
+            }
+            return;
+        }
+        // 已经是管理员：只记下"已询问过"，下次普通启动不再提。
+        if platform::is_elevated_process() {
+            let _ = std::fs::write(&marker, "already-elevated\n");
+            return;
+        }
+        // 先落标记再请求：即使提升后的新进程/用户取消，也不会形成 UAC 循环。
+        if std::fs::write(&marker, "prompted\n").is_err() {
+            logfile::log("[privilege] 无法写首次运行标记，跳过管理员请求");
+            return;
+        }
+        logfile::log("[privilege] 首次运行：默认请求管理员权限（推荐）；拒绝则按中等权限继续");
+        if platform::relaunch_elevated(&args) {
+            logfile::log("[privilege] 已启动提升后的进程，首次启动进程退出");
+            std::process::exit(0);
+        }
+        logfile::log("[privilege] 未授予管理员，继续以当前权限运行（之后不再自动请求管理员）");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ();
+    }
+}
+
 fn main() -> eframe::Result {
     // 原生消息宿主模式要先判、先分流：它和主程序共用一个 exe，但绝不能
     // 走主程序那套（建窗口 / 建托盘 / 抢单实例锁 / 截断 startup.log）。
@@ -9322,6 +9446,12 @@ fn main() -> eframe::Result {
     // Low 完整性（沙箱、受限令牌）下恒定失败且错误码是 5。先记下来，
     // 免得以后又把"环境限制"当成"代码 bug"查半天。
     logfile::log(&format!("进程完整性级别: {}", platform::integrity_level()));
+
+    // 权限策略：第一次在全新数据目录运行（安装后首次启动）默认请求一次管理员；
+    // 用户拒绝 UAC 就以当前中等权限继续，之后不再重复请求。平时双击按 Windows
+    // 默认令牌（通常 Medium）运行；右键「以管理员身份运行」或从已提升终端启动
+    // 则保持 High。自动更新带 --wait-lock 重启，不触发这一次询问。
+    maybe_first_run_admin();
 
     // 单实例：已有实例则唤醒它并退出。
     //
@@ -9407,6 +9537,7 @@ fn main() -> eframe::Result {
     let gui = Arc::new(Gui {
         tasks: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(1),
+        task_rev: AtomicU64::new(0),
         rt: tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

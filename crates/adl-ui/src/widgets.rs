@@ -572,7 +572,7 @@ pub enum ChipIcon {
     Stack,
 }
 
-fn paint_chip_icon(ui: &Ui, c: egui::Pos2, icon: ChipIcon, color: Color32) {
+pub fn paint_chip_icon(ui: &Ui, c: egui::Pos2, icon: ChipIcon, color: Color32) {
     let p = ui.painter();
     let stroke = egui::Stroke::new(1.15, color);
     match icon {
@@ -668,9 +668,267 @@ pub fn chip(ui: &mut Ui, label: &str, dot: Option<Color32>, active: bool) -> Res
     chip_impl(ui, label, dot, None, active)
 }
 
+/// 通知细粒度动效层：当前是否需要省电节奏（电池供电 / 系统节能模式）。
+/// 由宿主每帧写入 egui 临时数据；adl-ui 不直接依赖平台电源 API。
+pub fn set_low_power_mode(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("adl_ui_low_power_mode"), on);
+    });
+}
+
+fn low_power_mode(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("adl_ui_low_power_mode"))
+            .unwrap_or(false)
+    })
+}
+
+/// 展开/收起这种短过渡：插电 60fps，电池 30fps。
+fn transition_frame_time(ctx: &egui::Context) -> std::time::Duration {
+    std::time::Duration::from_millis(if low_power_mode(ctx) { 33 } else { 16 })
+}
+
+/// 运行边框旋转：固定目标 30fps（33ms 一帧）。
+///
+/// 25fps 的 40ms 放在 60Hz 垂直同步上会落到 50ms（实际约 20fps）且间隔
+/// 不均匀，闲置久看反而更卡；33ms 正好每两帧 vsync 一次，稳定落在 30fps。
+/// 电池供电只放慢数据刷新速度，不再牺牲这个实时动画的帧率。
+fn running_frame_time(_ctx: &egui::Context) -> std::time::Duration {
+    std::time::Duration::from_millis(33)
+}
+
 /// 带图标的胶囊块（顶栏那排用它）。
-pub fn icon_chip(ui: &mut Ui, label: &str, icon: ChipIcon, active: bool) -> Response {
-    chip_impl(ui, label, None, Some(icon), active)
+///
+/// 造型与交互参考 DSH 右上角的状态控件：静止时只画一个中性色图标，指针移入
+/// 或状态生效时**向左拉长**，渐显标签与白底细边框；`running` 期间沿圆角边框
+/// 画一段绕行的强调色亮线。`expanded` 用于“非默认值常驻展开但不跑动”
+/// （例如用户设了限速档位），`running` 会同时自动展开并点亮边框。
+///
+/// 展开是纯布局宽度动画：控件在右对齐布局里右缘固定，宽度从 30px 增长，
+/// 所以看起来就是图标往左让出位置、标签从右边露出来，不会抖动相邻行。
+pub fn icon_chip(
+    ui: &mut Ui,
+    label: &str,
+    icon: ChipIcon,
+    expanded: bool,
+    running: bool,
+) -> Response {
+    let th = Theme::from_ui(ui);
+    let p = &th.palette;
+    let font = FontId::proportional(th.text.small);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, p.ink);
+
+    // 每个图标对应固定 id：三枚 chip 在不同页面复用同一进度，不会互相串动画。
+    let base_id = ui.make_persistent_id(("adl_status_chip", icon as u8));
+    let was_hovered = ui.memory(|m| m.data.get_temp::<bool>(base_id.with("hovered")));
+    let was_hovered = was_hovered.unwrap_or(false);
+    let popup_open = ui
+        .memory(|m| m.data.get_temp::<bool>(base_id.with("popup_open")))
+        .unwrap_or(false);
+    let target_open = expanded || running || was_hovered || popup_open;
+    let target = if target_open { 1.0 } else { 0.0 };
+    let t = ui
+        .ctx()
+        .animate_value_with_time(base_id.with("expand"), target, 0.20);
+    if (t - target).abs() > 0.002 {
+        ui.ctx().request_repaint_after(transition_frame_time(ui.ctx()));
+    }
+
+    const COLLAPSED_W: f32 = 30.0;
+    const HEIGHT: f32 = 30.0;
+    const PAD_L: f32 = 10.0;
+    const ICON_SLOT: f32 = 16.0;
+    const GAP: f32 = 7.0;
+    const PAD_R: f32 = 11.0;
+    const RADIUS: u8 = 10;
+    let full_w = (PAD_L + ICON_SLOT + GAP + galley.size().x + PAD_R).max(COLLAPSED_W);
+    let w = COLLAPSED_W + (full_w - COLLAPSED_W) * t.clamp(0.0, 1.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, HEIGHT), Sense::click());
+    let hovered = resp.hovered();
+    if hovered != was_hovered {
+        ui.memory_mut(|m| {
+            m.data.insert_temp(base_id.with("hovered"), hovered);
+        });
+        // 进入/离开的那一帧只登记 hover，催下一帧立刻开始展开或收回。
+        ui.ctx().request_repaint();
+    }
+
+    let vis = t.clamp(0.0, 1.0);
+    if vis > 0.004 {
+        let rr = CornerRadius::same(RADIUS);
+        ui.painter()
+            .rect_filled(rect, rr, with_alpha(p.card, vis));
+        ui.painter().rect_stroke(
+            rect,
+            rr,
+            egui::Stroke::new(1.0, with_alpha(p.line, vis)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // 图标从折叠态的中心（距右缘 15px）平滑移向展开态图标槽中心。
+    let rest_distance = COLLAPSED_W / 2.0;
+    let open_icon_x = PAD_L + ICON_SLOT / 2.0;
+    let open_distance = full_w - open_icon_x;
+    let icon_cx = rect.right() - (rest_distance + (open_distance - rest_distance) * vis);
+    let engaged = hovered || was_hovered || popup_open;
+    let icon_color = if running || engaged {
+        p.ink
+    } else if expanded {
+        p.accent
+    } else {
+        p.muted
+    };
+    paint_chip_icon(
+        ui,
+        egui::pos2(icon_cx, rect.center().y),
+        icon,
+        icon_color,
+    );
+
+    // 文字在宽度让出足够空间后渐显；超出的部分按控件矩形裁掉，避免扩张中途
+    // 文字跑到相邻 chip 上。
+    let text_vis = ((vis - 0.25) / 0.55).clamp(0.0, 1.0);
+    if text_vis > 0.01 {
+        let tx = rect.left() + PAD_L + ICON_SLOT + GAP;
+        let ty = rect.center().y - galley.size().y / 2.0;
+        let clip = ui.clip_rect().intersect(rect);
+        let painter = ui.painter().with_clip_rect(clip);
+        painter.galley(
+            egui::pos2(tx, ty),
+            galley,
+            with_alpha(p.ink, text_vis),
+        );
+    }
+
+    // 只有“正在运行”的线路/进度 chip 才绕边转；静止态和限速档位不转。
+    if running {
+        paint_running_border(ui, rect, RADIUS as f32, p.accent, vis);
+        ui.ctx().request_repaint_after(running_frame_time(ui.ctx()));
+    }
+    resp
+}
+
+/// 记录某个状态 chip 的下拉菜单是否打开。打开期间继续占用展开宽度，
+/// 这样鼠标移进弹出菜单时 chip 不会突然缩回图标。
+pub fn set_chip_popup_open(ui: &Ui, icon: ChipIcon, open: bool) {
+    let base_id = ui.make_persistent_id(("adl_status_chip", icon as u8));
+    ui.memory_mut(|m| {
+        m.data.insert_temp(base_id.with("popup_open"), open);
+    });
+}
+
+fn with_alpha(c: Color32, a: f32) -> Color32 {
+    let alpha = (c.a() as f32 * a.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+/// 圆角矩形周长上按距离 `s` 取点（从顶边左上圆角之后开始，顺时针一圈）。
+///
+/// 不使用 `Painter::rect_stroke` 来做移动亮线，因为那是整圈同色；这里需要
+/// 沿真实周长均匀取样，才能在四条直边与四个圆角之间匀速“绕圈”。
+fn rounded_outline_point(rect: Rect, radius: f32, s: f32) -> egui::Pos2 {
+    let r = radius
+        .max(0.0)
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0);
+    let w = rect.width();
+    let h = rect.height();
+    let top = (w - 2.0 * r).max(0.0);
+    let side = (h - 2.0 * r).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let total = 2.0 * top + 2.0 * side + 4.0 * arc;
+    if total <= f32::EPSILON {
+        return rect.left_top();
+    }
+    let mut d = s.rem_euclid(total);
+    let mut take = |len: f32| -> bool {
+        if d <= len {
+            true
+        } else {
+            d -= len;
+            false
+        }
+    };
+    // 1. 顶边：左上圆角终点 → 右上圆角起点
+    if take(top) {
+        return egui::pos2(rect.left() + r + d, rect.top());
+    }
+    // 2. 右上圆角：-90° → 0°
+    if take(arc) {
+        let a = -std::f32::consts::FRAC_PI_2 + d / r.max(f32::EPSILON);
+        return egui::pos2(rect.right() - r + r * a.cos(), rect.top() + r + r * a.sin());
+    }
+    // 3. 右边
+    if take(side) {
+        return egui::pos2(rect.right(), rect.top() + r + d);
+    }
+    // 4. 右下圆角：0° → 90°
+    if take(arc) {
+        let a = d / r.max(f32::EPSILON);
+        return egui::pos2(
+            rect.right() - r + r * a.cos(),
+            rect.bottom() - r + r * a.sin(),
+        );
+    }
+    // 5. 底边（从右往左）
+    if take(top) {
+        return egui::pos2(rect.right() - r - d, rect.bottom());
+    }
+    // 6. 左下圆角：90° → 180°
+    if take(arc) {
+        let a = std::f32::consts::FRAC_PI_2 + d / r.max(f32::EPSILON);
+        return egui::pos2(
+            rect.left() + r + r * a.cos(),
+            rect.bottom() - r + r * a.sin(),
+        );
+    }
+    // 7. 左边（从下往上）
+    if take(side) {
+        return egui::pos2(rect.left(), rect.bottom() - r - d);
+    }
+    // 8. 左上圆角：180° → 270°
+    let a = std::f32::consts::PI + d / r.max(f32::EPSILON);
+    egui::pos2(rect.left() + r + r * a.cos(), rect.top() + r + r * a.sin())
+}
+
+/// 沿圆角边框画一段带拖尾的强调色亮线（“正在运行”的绕边转）。
+fn paint_running_border(ui: &Ui, rect: Rect, radius: f32, color: Color32, visibility: f32) {
+    if visibility <= 0.01 {
+        return;
+    }
+    let r = radius
+        .max(0.0)
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0);
+    let straight = ((rect.width() - 2.0 * r).max(0.0) + (rect.height() - 2.0 * r).max(0.0)) * 2.0;
+    let perimeter = straight + 4.0 * std::f32::consts::FRAC_PI_2 * r;
+    if perimeter <= 1.0 {
+        return;
+    }
+    let time = ui.input(|i| i.time) as f32;
+    // 约 1.8 秒一圈；亮线占周长的 30%，分 20 段做渐变压尾。
+    // 30fps 下每圈约 55 帧，沿圆角边界走仍然连续。
+    let head = (time * 0.55).fract();
+    let tail_len = 0.30;
+    const SEGMENTS: usize = 20;
+    let painter = ui.painter();
+    for j in 0..SEGMENTS {
+        let u0 = head - tail_len * (1.0 - j as f32 / SEGMENTS as f32);
+        let u1 = head - tail_len * (1.0 - (j + 1) as f32 / SEGMENTS as f32);
+        let fade = ((j + 1) as f32 / SEGMENTS as f32).powf(1.6);
+        let p0 = rounded_outline_point(rect, r, u0 * perimeter);
+        let p1 = rounded_outline_point(rect, r, u1 * perimeter);
+        painter.line_segment(
+            [p0, p1],
+            egui::Stroke::new(1.9, with_alpha(color, fade * visibility)),
+        );
+    }
+    // 头部一个略粗的小圆点，圆角/直边过渡处也不会出现断口气。
+    let tip = rounded_outline_point(rect, r, head * perimeter);
+    painter.circle_filled(tip, 1.45, with_alpha(color, visibility));
 }
 
 fn chip_impl(
@@ -900,3 +1158,47 @@ pub fn sidebar_toggle(ui: &mut Ui, rect: Rect, _will_expand: bool) -> bool {
     resp.clicked()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_outline_is_continuous_and_inside_rect() {
+        let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), vec2(100.0, 40.0));
+        let r = 10.0f32;
+        let top = 100.0 - 2.0 * r;
+        let side = 40.0 - 2.0 * r;
+        let arc = std::f32::consts::FRAC_PI_2 * r;
+        let perimeter = 2.0 * top + 2.0 * side + 4.0 * arc;
+
+        let start = rounded_outline_point(rect, r, 0.0);
+        assert!((start.x - (rect.left() + r)).abs() < 0.01);
+        assert!((start.y - rect.top()).abs() < 0.01);
+
+        // 半圈恰好落在右下圆角结束、底边开始处。
+        let half = rounded_outline_point(rect, r, perimeter / 2.0);
+        assert!((half.x - (rect.right() - r)).abs() < 0.05, "{half:?}");
+        assert!((half.y - rect.bottom()).abs() < 0.05, "{half:?}");
+
+        // 任意取样都不能跑出控件矩形；负数 / 超过一周按取模回绕。
+        for i in 0..97 {
+            let s = perimeter * i as f32 / 96.0;
+            for sample in [s, s - perimeter, s + perimeter] {
+                let p = rounded_outline_point(rect, r, sample);
+                assert!(p.x >= rect.left() - 0.01 && p.x <= rect.right() + 0.01, "{p:?}");
+                assert!(p.y >= rect.top() - 0.01 && p.y <= rect.bottom() + 0.01, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn running_border_keeps_30fps_even_in_low_power_mode() {
+        let ctx = egui::Context::default();
+        assert_eq!(running_frame_time(&ctx), std::time::Duration::from_millis(33));
+        set_low_power_mode(&ctx, true);
+        // 电池供电只降低数据刷新频率，不把绕边动画降帧。
+        assert_eq!(running_frame_time(&ctx), std::time::Duration::from_millis(33));
+        // 短过渡仍可在省电模式降到 30fps。
+        assert_eq!(transition_frame_time(&ctx), std::time::Duration::from_millis(33));
+    }
+}

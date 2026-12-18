@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -41,7 +41,7 @@ const PROGRESS_BATCH: u64 = 64 * 1024;
 /// worker 的 64 KB 只是记账粒度，不是通知粒度：几十条高速连接每秒会产生
 /// 上千个事件，而每个事件都要全表统计完成量并重建活跃区间。通知压到
 /// 10 Hz 后界面依然流畅，调度器却少做两个数量级的无用扫描。
-const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(200);
 /// 断点控制文件的最短落盘间隔（暂停、失败、完成时仍立即保存）。
 /// 200ms 一次远够崩溃续传用，同时把"每完成 1 MiB 就重建整份位图并写盘"
 /// 从上百次/秒压到个位数/秒。
@@ -550,6 +550,17 @@ pub async fn download(
 
     // ── 5. 预分配（只用 trunc）──────────────────────────────────────
     let target_path = path::to_long_path(&target_path);
+    // NTFS 的 set_len 可能先成功建稀疏文件，等真正写满一半才 ENOSPC。
+    // 先按剩余需要分配的字节数查一次可用空间，不足就立刻报 DiskFull，
+    // 不预分配、不写控制文件。续传已有文件只算还缺的字节；查不到状态
+    // （非 Windows / 异常）则退回原有的写入时错误映射。
+    let existing_len = std::fs::metadata(&target_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    ensure_disk_space(
+        &opts.dir,
+        total.saturating_sub(existing_len),
+    )?;
     {
         let f = open_target_rw(&target_path).await?;
         f.set_len(total).map_err(|e| {
@@ -940,13 +951,25 @@ pub async fn download(
         return Err(AdlError::Unknown("下载循环提前结束但未完成".into()));
     }
 
+    // 元数据/控制文件可能还在写缓存里；对外宣布完成之前把数据刷到稳定存储，
+    // 否则断电或蓝屏后会出现"任务成功、文件尾部却是零"的假成功。
+    sync_file_durable(&target_path).await?;
+
     // 整文件校验可能是几十 GB 的读。放到阻塞线程池算，别让大文件收尾
     // 把 Tokio 的异步工作线程堵死、拖慢其它任务和暂停响应。
-    let sha256 = {
+    // 若同时要核对服务器 MD5，和 SHA-256 共用同一遍顺序读，不再读第二次文件。
+    let (sha256, actual_md5) = {
         let p = target_path.clone();
-        tokio::task::spawn_blocking(move || hash_file(&p))
+        let with_md5 = meta.content_md5.is_some();
+        tokio::task::spawn_blocking(move || {
+            if with_md5 {
+                hash_file_with_md5(&p)
+            } else {
+                hash_file(&p).map(|sha| (sha, None))
+            }
+        })
             .await
-            .map_err(|e| AdlError::Unknown(format!("计算 SHA-256 的后台任务失败: {e}")))??
+            .map_err(|e| AdlError::Unknown(format!("计算文件摘要的后台任务失败: {e}")))??
     };
     // 服务器若通过 Digest 头声明了 SHA256 就核对（用户 m02040：带就校验，不带不验）。
     if let Some(expect) = &meta.digest_sha256 {
@@ -962,12 +985,7 @@ pub async fn download(
     }
     // 服务器若声明了 MD5（部分资源站/盗版游戏校验用）也核对。
     if let Some(expect) = &meta.content_md5 {
-        let actual = {
-            let p = target_path.clone();
-            tokio::task::spawn_blocking(move || crate::md5::md5_file(&p))
-                .await
-                .map_err(|e| AdlError::Unknown(format!("计算 MD5 的后台任务失败: {e}")))??
-        };
+        let actual = actual_md5.unwrap_or_default();
         if !expect.eq_ignore_ascii_case(&actual) {
             let _ = std::fs::remove_file(&target_path);
             ControlFile::remove(&target_path);
@@ -1262,23 +1280,55 @@ async fn download_unknown_length(
     } else {
         path::unique_path(&base)
     });
-    let mut file = tokio::fs::File::create(&target).await?;
+
+    // 未知长度没有分片区间，用 `u64::MAX` 表示未知终点；仍让插件的请求守卫
+    // 和响应守卫介入。先问策略再建文件，被拒绝时不留下空壳。
+    let extra = match hooks.on_before_request(0, 0, u64::MAX) {
+        Ok(Verdict::Allow) => Vec::new(),
+        Ok(Verdict::Deny { reason }) => {
+            return Err(AdlError::Unknown(format!("插件拒绝请求: {reason}")));
+        }
+        Ok(Verdict::Rewrite { headers }) => headers,
+        Err(e) => return Err(e),
+    };
 
     let mut req = client
         .get(url)
         .header("Accept-Encoding", "identity")
         .timeout(READ_TIMEOUT);
-    for (k, v) in &opts.headers {
+    for (k, v) in opts.headers.iter().chain(extra.iter()) {
         req = req.header(k.as_str(), v.as_str());
     }
     if let Some(r) = opts.referer.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("Referer", r);
     }
 
-    let resp = req.send().await.map_err(map_reqwest)?;
-    if !resp.status().is_success() {
-        return Err(AdlError::from_status(resp.status().as_u16()));
+    let resp = tokio::select! {
+        biased;
+        _ = wait_cancelled(opts.cancel.as_ref()) => return Err(AdlError::Cancelled),
+        r = req.send() => r.map_err(map_reqwest)?,
+    };
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(AdlError::from_status(status));
     }
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    match hooks.on_response(0, status, ct.as_deref()) {
+        Ok(ResponseVerdict::Allow) => {}
+        Ok(ResponseVerdict::Deny { reason }) => {
+            return Err(AdlError::Unknown(format!("插件拒绝响应: {reason}")));
+        }
+        Ok(ResponseVerdict::Retry { after }) => {
+            tokio::time::sleep(after).await;
+            return Err(AdlError::ServerBusy(503));
+        }
+        Err(e) => return Err(e),
+    }
+    let mut file = tokio::fs::File::create(&target).await?;
 
     let speed_tracker = Arc::new(SpeedTracker::new());
     let limiter = if opts.speed_limit > 0 {
@@ -1287,15 +1337,49 @@ async fn download_unknown_length(
         None
     };
     let mut hasher = Sha256::new();
+    // 服务器声明了 MD5 时边下边算；未知长度流本来就必须完整顺序读一遍，
+    // 没必要收尾再从磁盘重读一次算摘要。
+    let mut md5_hasher = meta
+        .content_md5
+        .as_ref()
+        .map(|_| crate::md5::Md5::new());
     let mut total: u64 = 0;
     let mut last_report = 0u64;
     let mut last_emit = Instant::now();
     let mut stream = resp.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(map_reqwest)?;
-        file.write_all(&chunk).await?;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_cancelled(opts.cancel.as_ref()) => {
+                drop(file);
+                let _ = std::fs::remove_file(&target);
+                return Err(AdlError::Cancelled);
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = next else { break };
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&target);
+                return Err(map_reqwest(e));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = std::fs::remove_file(&target);
+            return Err(if is_disk_full(&e) {
+                AdlError::DiskFull
+            } else {
+                AdlError::Io(e)
+            });
+        }
         hasher.update(&chunk);
+        if let Some(h) = md5_hasher.as_mut() {
+            h.update(&chunk);
+        }
         total += chunk.len() as u64;
         speed_tracker.add(chunk.len() as u64);
         if let Some(lim) = &limiter {
@@ -1325,6 +1409,7 @@ async fn download_unknown_length(
     }
     file.flush().await?;
     drop(file);
+    sync_file_durable(&target).await?;
 
     let sha256 = hex::encode(hasher.finalize());
     if let Some(expect) = &meta.digest_sha256 {
@@ -1337,12 +1422,12 @@ async fn download_unknown_length(
         }
     }
     if let Some(expect) = &meta.content_md5 {
-        let actual = {
-            let p = target.clone();
-            tokio::task::spawn_blocking(move || crate::md5::md5_file(&p))
-                .await
-                .map_err(|e| AdlError::Unknown(format!("计算 MD5 的后台任务失败: {e}")))??
-        };
+        let actual = hex::encode(
+            md5_hasher
+                .take()
+                .map(|h| h.finalize())
+                .unwrap_or_default(),
+        );
         if !expect.eq_ignore_ascii_case(&actual) {
             let _ = std::fs::remove_file(&target);
             return Err(AdlError::ChecksumMismatch {
@@ -1545,6 +1630,92 @@ pub fn hash_file(p: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// 同一遍顺序读同时算 SHA-256 与服务器要求的 MD5，避免大文件在收尾被读两次。
+fn hash_file_with_md5(p: &Path) -> Result<(String, Option<String>)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p)?;
+    let mut sha = Sha256::new();
+    let mut md5 = crate::md5::Md5::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        md5.update(&buf[..n]);
+    }
+    let sha = hex::encode(sha.finalize());
+    let md5 = hex::encode(md5.finalize());
+    Ok((sha, Some(md5)))
+}
+
+/// 把已写完的目标文件刷到持久存储。异步任务里不能直接 `sync_all`：
+/// 放到阻塞线程池，避免一次慢盘回写卡住下载调度/界面。
+async fn sync_file_durable(path: &Path) -> Result<()> {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).open(&p)?;
+        f.sync_all()
+    })
+    .await
+    .map_err(|e| AdlError::Unknown(format!("同步落盘的后台任务失败: {e}")))??;
+    Ok(())
+}
+
+/// 未知长度的兜底流没有调度器 tick，取消信号要自己轮询。100ms 粒度足够
+/// 让用户按暂停后很快收线，也不会产生明显唤醒开销。
+async fn wait_cancelled(cancel: Option<&Arc<AtomicBool>>) {
+    match cancel {
+        Some(c) => loop {
+            if c.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 预分配前保留的一小块文件系统余量，避免把磁盘写到 0 字节后系统卡死。
+const DISK_SAFETY_MARGIN: u64 = 16 * 1024 * 1024;
+
+fn disk_space_enough(free: u64, needed: u64) -> bool {
+    needed == 0 || free >= needed.saturating_add(DISK_SAFETY_MARGIN)
+}
+
+fn ensure_disk_space(dir: &Path, needed: u64) -> Result<()> {
+    if needed == 0 {
+        return Ok(());
+    }
+    match available_space(dir) {
+        Some(free) if !disk_space_enough(free, needed) => Err(AdlError::DiskFull),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+fn available_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(windows))]
+fn available_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // 限速（令牌桶：全局共享，按"虚拟可用时刻"平滑）
 // ═══════════════════════════════════════════════════════════════════════
@@ -1590,13 +1761,20 @@ impl RateLimiter {
 // 测速
 // ═══════════════════════════════════════════════════════════════════════
 
-/// 滑动窗口测速。
+/// 平滑测速。
+///
+/// 以前每 500ms 拿一个短窗口瞬时值直接覆盖显示，图形界面看起来就是一跳
+/// 一跳的。现在采样窗口拉到 1s，并对连续样本做 EWMA（新样本 55% / 旧 45%），
+/// 首样本直接采用；超过 1.8s 没新字节则作为 0 处理，避免卡住时还挂着旧速度。
 struct SpeedTracker {
     bytes: AtomicU64,
     last_bytes: AtomicU64,
     last_tick: std::sync::Mutex<Instant>,
     bps: AtomicU64,
 }
+
+const SPEED_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
+const SPEED_STALE_AFTER: Duration = Duration::from_millis(1800);
 
 impl SpeedTracker {
     fn new() -> Self {
@@ -1612,18 +1790,34 @@ impl SpeedTracker {
         self.bytes.fetch_add(n, Ordering::Relaxed);
         if let Ok(mut tick) = self.last_tick.try_lock() {
             let elapsed = tick.elapsed();
-            if elapsed >= Duration::from_millis(500) {
+            if elapsed >= SPEED_SAMPLE_WINDOW {
                 let cur = self.bytes.load(Ordering::Relaxed);
                 let prev = self.last_bytes.swap(cur, Ordering::Relaxed);
-                let bps = ((cur - prev) as f64 / elapsed.as_secs_f64()) as u64;
-                self.bps.store(bps, Ordering::Relaxed);
+                let instant = ((cur - prev) as f64 / elapsed.as_secs_f64()).max(0.0);
+                let old = self.bps.load(Ordering::Relaxed) as f64;
+                let smoothed = if old <= 0.0 {
+                    instant
+                } else {
+                    old * 0.45 + instant * 0.55
+                };
+                self.bps.store(smoothed.round() as u64, Ordering::Relaxed);
                 *tick = Instant::now();
             }
         }
     }
 
     fn bps(&self) -> u64 {
-        self.bps.load(Ordering::Relaxed)
+        let value = self.bps.load(Ordering::Relaxed);
+        if value == 0 {
+            return 0;
+        }
+        if let Ok(tick) = self.last_tick.try_lock() {
+            if tick.elapsed() >= SPEED_STALE_AFTER {
+                self.bps.store(0, Ordering::Relaxed);
+                return 0;
+            }
+        }
+        value
     }
 }
 
@@ -1788,5 +1982,68 @@ mod tests {
         lim.consume(100 * 1024).await;
         let e1 = t0.elapsed();
         assert!(e1 >= Duration::from_millis(400), "第一次太快: {e1:?}");
+    }
+
+    #[test]
+    fn speed_tracker_smooths_samples_and_decays_when_stalled() {
+        let s = SpeedTracker::new();
+        // 伪造 Last sample 发生在 2 秒前：2 MiB / 2s = 1 MiB/s。
+        {
+            let mut tick = s.last_tick.lock().unwrap();
+            *tick = Instant::now() - Duration::from_secs(2);
+        }
+        s.add(2 * 1024 * 1024);
+        let first = s.bps();
+        assert!(
+            (900_000..=1_100_000).contains(&first),
+            "首样本应直接采用瞬时值，实际 {first}"
+        );
+
+        // 再来 4 MiB / 2s = 2 MiB/s。EWMA：0.45*1 MiB + 0.55*2 MiB ≈ 1.55 MiB/s，
+        // 应明显低于瞬时 2 MiB/s，但仍高于前值。
+        {
+            let mut tick = s.last_tick.lock().unwrap();
+            *tick = Instant::now() - Duration::from_secs(2);
+        }
+        s.add(4 * 1024 * 1024);
+        let second = s.bps();
+        assert!(
+            second > first && second < 1_800_000,
+            "平滑值应在两者之间，first={first} second={second}"
+        );
+
+        // 卡住两秒没有新字节：不能一直挂着旧速度。
+        {
+            let mut tick = s.last_tick.lock().unwrap();
+            *tick = Instant::now() - Duration::from_secs(2);
+        }
+        assert_eq!(s.bps(), 0);
+        // 恢复来数据后能重新给出可用速度，而不是永久归零。
+        {
+            let mut tick = s.last_tick.lock().unwrap();
+            *tick = Instant::now() - Duration::from_secs(2);
+        }
+        s.add(2 * 1024 * 1024);
+        assert!(s.bps() > 500_000, "恢复后应重新测出速度");
+    }
+
+    #[test]
+    fn disk_space_keeps_safety_margin_and_ignores_zero_delta() {
+        assert!(disk_space_enough(0, 0));
+        assert!(disk_space_enough(DISK_SAFETY_MARGIN + 1234, 1234));
+        assert!(!disk_space_enough(DISK_SAFETY_MARGIN + 1233, 1234));
+        assert!(!disk_space_enough(100, u64::MAX));
+    }
+
+    #[test]
+    fn combined_hash_matches_individual_digests() {
+        let dir = crate::testutil::tmpdir("hash-both");
+        let p = dir.join("both.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let (sha, md5) = hash_file_with_md5(&p).unwrap();
+        assert_eq!(sha, hash_file(&p).unwrap());
+        assert_eq!(md5.unwrap(), crate::md5::md5_hex(&data));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
