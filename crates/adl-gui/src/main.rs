@@ -29,8 +29,8 @@ mod terminal;
 mod update;
 
 use plugins::{plugins_root, PluginsTab};
-use queue_fn::{add_batch, add_task, pause_all, pause_task, remove_task, restore_tasks, resume_all,
-               resume_task, save_tasks};
+use queue_fn::{add_batch, add_task, pause_all, pause_task, remove_task, remove_tasks_bulk,
+               restore_tasks, resume_all, resume_task, save_tasks};
 use terminal::TerminalState;
 mod platform;
 
@@ -4532,14 +4532,7 @@ impl App {
                 Some(a) => (a.ids, a.delete_files),
                 None => return,
             };
-            let mut n = 0usize;
-            let mut errs = 0usize;
-            for id in ids.iter().copied() {
-                match remove_task(&self.gui, &json!({"id": id, "files": files})) {
-                    Ok(_) => n += 1,
-                    Err(_) => errs += 1,
-                }
-            }
+            let (n, errs) = remove_tasks_bulk(&self.gui, &ids, files);
             self.selected.clear();
             let msg = if errs == 0 {
                 if files {
@@ -5336,7 +5329,6 @@ impl App {
             ui.add_space(10.0);
 
             // 历史里每个任务落在"哪一天"：按范围铺格子
-            let hist = adl_app::history::History::load();
             let now = adl_app::history::now_unix();
             let day = 86_400u64;
             let cols = match self.home_range {

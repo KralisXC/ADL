@@ -2,9 +2,14 @@
 //!
 //! 安全模型（缺一即漏洞）：
 //!   1. 只绑 127.0.0.1，外部网络不可达；
-//!   2. 会改变状态的接口（/add /check /notify）必须带正确 token；
-//!   3. 校验 Origin：空（MV3 Service Worker 直发不带 Origin）或 chrome-extension://
-//!      / moz-extension:// 才放行；普通网页无法省略 Origin，因此拿不到 token、也调不动。
+//!   2. 会改变状态的接口（/add /check /notify）以及会读出任务 URL / 路径 / 错误的
+//!      `/status` 必须带正确 token；
+//!   3. 校验 Origin：空（MV3 Service Worker 直发不带 Origin）或语法合法的扩展源
+//!      （Chrome/Edge：`chrome-extension://` + 32 位小写 a-p；Firefox：
+//!      `moz-extension://` + 合法 UUID）才放行。任意前缀字符串不再算数；
+//!      普通网页无法省略 Origin，因此拿不到 token、也读不到响应；
+//!   4. CORS 只对通过校验的非空扩展源回显精确 Origin，永不回 `*`，也不对普通
+//!      网页回 `Access-Control-Allow-Private-Network`。
 //!
 //! 只读的 `/ping` `/bridge` 不要 token：扩展刚启动、ADL 刚被拉起时还不知道
 //! token，但那时候正需要这两个接口来"问地址、问配置"。
@@ -268,10 +273,92 @@ fn parse_target(target: &str) -> (String, HashMap<String, String>) {
     (path, q)
 }
 
+/// Chrome/Edge 扩展源：`chrome-extension://` 后必须是恰好 32 位小写 a-p 的扩展 id。
+fn is_chrome_extension_origin(origin: &str) -> bool {
+    match origin.strip_prefix("chrome-extension://") {
+        Some(id) => id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)),
+        None => false,
+    }
+}
+
+/// Firefox 扩展源：`moz-extension://` 后必须是合法 UUID 形态
+/// （36 位标准带连字符的 UUID，或 32 位纯十六进制 "simple UUID"）。
+fn is_firefox_extension_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("moz-extension://") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    let is_hex = |c: u8| c.is_ascii_hexdigit();
+    match b.len() {
+        36 => {
+            b[8] == b'-'
+                && b[13] == b'-'
+                && b[18] == b'-'
+                && b[23] == b'-'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || is_hex(c))
+        }
+        32 => b.iter().all(|&c| is_hex(c)),
+        _ => false,
+    }
+}
+
+/// 非空 Origin 只接受语法合法的扩展源。
+fn is_valid_extension_origin(origin: &str) -> bool {
+    is_chrome_extension_origin(origin) || is_firefox_extension_origin(origin)
+}
+
+/// 空 Origin 仍兼容 MV3 `no-cors` / service worker 的现状；非空则必须语法合法。
 fn origin_allowed(origin: &str) -> bool {
-    origin.is_empty()
-        || origin.starts_with("chrome-extension://")
-        || origin.starts_with("moz-extension://")
+    origin.is_empty() || is_valid_extension_origin(origin)
+}
+
+/// 定长异或比较，避免按字节提前返回泄露 token 前缀。
+fn token_matches(given: &str, expected: &str) -> bool {
+    let (a, b) = (given.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 敏感接口的统一门禁：先 Origin（403），再 token（401）；都通过返回 `None`。
+fn sensitive_gate(origin: &str, tok: &str, token: &str) -> Option<(u16, String)> {
+    if !origin_allowed(origin) {
+        Some((
+            403,
+            json!({"ok": false, "error": "forbidden origin"}).to_string(),
+        ))
+    } else if !token_matches(tok, token) {
+        Some((
+            401,
+            json!({"ok": false, "error": "bad token"}).to_string(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// `/status` 路由：任务 URL / 路径 / 错误都算敏感信息，必须同时通过
+/// Origin 与 token 校验；响应正文的拼装单独成函数便于测试覆盖。
+fn status_route(origin: &str, tok: &str, token: &str, tasks: Value) -> (u16, String) {
+    match sensitive_gate(origin, tok, token) {
+        Some(denied) => denied,
+        None => (
+            200,
+            json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "tasks": tasks,
+            })
+            .to_string(),
+        ),
+    }
 }
 
 fn handle_conn(
@@ -327,15 +414,7 @@ fn handle_conn(
                 )
             }
         }
-        ("GET", "/status") => (
-            200,
-            json!({
-                "ok": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "tasks": gui_snapshot(gui),
-            })
-            .to_string(),
-        ),
+        ("GET", "/status") => status_route(&origin, &tok, token, gui_snapshot(gui)),
         ("GET", "/auto-token") => {
             if origin_allowed(&origin) {
                 (200, json!({"ok": true, "token": token}).to_string())
@@ -344,10 +423,8 @@ fn handle_conn(
             }
         }
         ("POST", "/add") | ("POST", "/notify") | ("GET", "/check") => {
-            if !origin_allowed(&origin) {
-                (403, json!({"ok": false, "error": "forbidden origin"}).to_string())
-            } else if tok != token {
-                (401, json!({"ok": false, "error": "bad token"}).to_string())
+            if let Some(denied) = sensitive_gate(&origin, &tok, token) {
+                denied
             } else if req.path == "/check" {
                 (200, json!({"ok": true}).to_string())
             } else if req.path == "/notify" {
@@ -506,13 +583,18 @@ fn allow_headers_for(req_headers: &HashMap<String, String>) -> String {
     out.join(", ")
 }
 
-fn write_resp(
-    stream: &mut TcpStream,
+/// 生成完整响应头（含状态行）。
+///
+/// CORS 只对"非空且语法合法的扩展源"开放：回显精确 `Origin`，并附带扩展需要的
+/// 允许头 / 方法 / 私有网络预检头。普通网页的 Origin（含 `null`、畸形扩展前缀）
+/// 以及空 Origin（本机原生客户端）一律**不带任何** `Access-Control-*` 响应头，
+/// 既不回 `*`，也不回 `Access-Control-Allow-Private-Network: true`。
+fn response_head(
     status: u16,
-    body: &str,
+    body_len: usize,
     origin: &str,
     req_headers: &HashMap<String, String>,
-) -> std::io::Result<()> {
+) -> String {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -522,33 +604,45 @@ fn write_resp(
         404 => "Not Found",
         _ => "OK",
     };
-    let acao = if origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://")
-    {
-        origin.to_string()
+    let extension_origin = is_valid_extension_origin(origin);
+    let cors = if extension_origin {
+        let allow_headers = allow_headers_for(req_headers);
+        format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Headers: {allow_headers}\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Private-Network: true\r\n\
+             Access-Control-Max-Age: 600\r\n"
+        )
     } else {
-        "*".to_string()
+        String::new()
     };
-    let allow_headers = allow_headers_for(req_headers);
-    let vary = if origin.is_empty() {
-        "X-ADL-Client"
-    } else {
+    let vary = if extension_origin {
         // 响应内容/可放行的头都跟着请求走，中间不能缓存成一份。
         "Origin, Access-Control-Request-Headers"
+    } else {
+        // 是否回 CORS 头取决于 Origin，缓存必须按 Origin 区分。
+        "Origin"
     };
-    let head = format!(
+    format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
-         Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: {acao}\r\n\
-         Access-Control-Allow-Headers: {allow_headers}\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Private-Network: true\r\n\
-         Access-Control-Max-Age: 600\r\n\
+         Content-Length: {body_len}\r\n\
+         {cors}\
          Vary: {vary}\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n\r\n",
-        body.as_bytes().len()
-    );
+         Connection: close\r\n\r\n"
+    )
+}
+
+fn write_resp(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    origin: &str,
+    req_headers: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    let head = response_head(status, body.as_bytes().len(), origin, req_headers);
     stream.write_all(head.as_bytes())?;
     if status != 204 {
         stream.write_all(body.as_bytes())?;
@@ -597,5 +691,179 @@ mod tests {
         assert!(got.contains("ok-one"), "got: {got}");
         assert!(!got.contains("Injected"), "got: {got}");
         assert!(!got.contains('\r') && !got.contains('\n'), "got: {got:?}");
+    }
+
+    const EXT: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+    #[test]
+    fn origin_validation_accepts_only_well_formed_extension_origins() {
+        assert!(origin_allowed(EXT));
+        assert!(origin_allowed(&format!(
+            "chrome-extension://{}",
+            "p".repeat(32)
+        )));
+        assert!(origin_allowed(
+            "moz-extension://123e4567-e89b-12d3-a456-426614174000"
+        ));
+        assert!(origin_allowed(
+            "moz-extension://123e4567e89b12d3a456426614174000"
+        ));
+        // 空 Origin 仍兼容 MV3 no-cors / service worker。
+        assert!(origin_allowed(""));
+        assert!(!is_valid_extension_origin(""));
+
+        for bad in [
+            "chrome-extension://evil",
+            "chrome-extension://",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 33 位
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",   // 31 位
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaz",  // z 不在 a-p
+            "chrome-extension://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  // 大写不合法
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?x=1",
+            "moz-extension://evil",
+            "moz-extension://",
+            "moz-extension://123e4567-e89b-12d3-a456-42661417400",
+            "moz-extension://123e4567-e89b-12d3-a456-426614174000/extra",
+            "moz-extension://zzze4567-e89b-12d3-a456-426614174000",
+            "https://evil.example",
+            "http://127.0.0.1:17800",
+            "null",
+        ] {
+            assert!(!origin_allowed(bad), "should reject: {bad}");
+            assert!(!is_valid_extension_origin(bad), "should reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn status_requires_extension_origin_and_token() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let tasks = json!([{
+            "id": 1,
+            "url": "https://example.com/private-video",
+            "path": "E:\\secret\\file.bin",
+            "error": "private-error-text",
+        }]);
+
+        // 普通网页 Origin：403，正文不泄漏任务信息（即使带正确 token）。
+        let (st, body) = status_route("https://evil.example", token, token, tasks.clone());
+        assert_eq!(st, 403, "{body}");
+        assert!(
+            !body.contains("private-video") && !body.contains("secret") && !body.contains("private-error-text"),
+            "{body}"
+        );
+        // 畸形扩展 Origin：403。
+        let (st, _) = status_route("chrome-extension://evil", token, token, tasks.clone());
+        assert_eq!(st, 403);
+        // 合法扩展 Origin 但无 token / 错 token：401。
+        let (st, body) = status_route(EXT, "", token, tasks.clone());
+        assert_eq!(st, 401, "{body}");
+        let (st, _) = status_route(EXT, "wrong", token, tasks.clone());
+        assert_eq!(st, 401);
+        // 合法扩展 Origin + 正确 token：200，带任务快照。
+        let (st, body) = status_route(EXT, token, token, tasks.clone());
+        assert_eq!(st, 200, "{body}");
+        assert!(body.contains("private-video") && body.contains("secret"), "{body}");
+        assert!(body.contains(r#""ok":true"#), "{body}");
+        // 空 Origin（MV3 no-cors / service worker）同样必须带 token。
+        let (st, _) = status_route("", "", token, tasks.clone());
+        assert_eq!(st, 401);
+        let (st, _) = status_route("", token, token, tasks);
+        assert_eq!(st, 200);
+    }
+
+    #[test]
+    fn response_headers_never_grant_wildcard_or_pna_to_web_origins() {
+        for origin in [
+            "https://evil.example",
+            "http://127.0.0.1:9999",
+            "null",
+            "chrome-extension://evil",
+            "",
+        ] {
+            let head = response_head(200, 11, origin, &hdr(&[]));
+            assert!(
+                !head.contains("Access-Control-Allow-Origin"),
+                "origin {origin:?} got ACAO: {head}"
+            );
+            assert!(
+                !head.contains("Access-Control-Allow-Private-Network"),
+                "origin {origin:?} got PNA: {head}"
+            );
+            assert!(head.contains("Vary: Origin\r\n"), "{head}");
+        }
+    }
+
+    #[test]
+    fn response_headers_echo_exact_extension_origin() {
+        let head = response_head(
+            200,
+            2,
+            EXT,
+            &hdr(&[("access-control-request-headers", "X-ADL-Token")]),
+        );
+        assert!(
+            head.contains(&format!("Access-Control-Allow-Origin: {EXT}\r\n")),
+            "{head}"
+        );
+        assert!(!head.contains("Access-Control-Allow-Origin: *"), "{head}");
+        assert!(head.contains("Access-Control-Allow-Headers: "), "{head}");
+        assert!(head.contains("x-adl-token"), "{head}");
+        assert!(
+            head.contains("Access-Control-Allow-Private-Network: true"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Vary: Origin, Access-Control-Request-Headers\r\n"),
+            "{head}"
+        );
+
+        // Firefox 扩展同样回显精确 Origin；204 预检也能拿到允许头。
+        let ff = "moz-extension://123e4567-e89b-12d3-a456-426614174000";
+        let head = response_head(204, 0, ff, &hdr(&[]));
+        assert!(
+            head.contains(&format!("Access-Control-Allow-Origin: {ff}\r\n")),
+            "{head}"
+        );
+        assert!(head.contains("Access-Control-Allow-Headers: "), "{head}");
+        assert!(head.contains("Vary: Origin, Access-Control-Request-Headers\r\n"));
+    }
+
+    #[test]
+    fn ping_like_response_has_no_cors_wildcard_for_arbitrary_origin() {
+        // `/ping` 本身不校验 Origin（保持扩展问路可用）；安全性来自响应头：
+        // 任意网页 Origin 都拿不到 ACAO（更没有 `*`）或私有网络许可。
+        let body = json!({"ok": true, "pong": true}).to_string();
+        let head = response_head(200, body.len(), "https://evil.example", &hdr(&[]));
+        assert!(head.contains("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())), "{head}");
+        assert!(!head.contains("Access-Control-Allow-Origin"), "{head}");
+        assert!(!head.contains("Access-Control-Allow-Private-Network"), "{head}");
+    }
+
+    #[test]
+    fn write_resp_over_socket_omits_cors_for_web_origin() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            write_resp(
+                &mut s,
+                200,
+                r#"{"ok":true}"#,
+                "https://evil.example",
+                &hdr(&[]),
+            )
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut buf = String::new();
+        client.read_to_string(&mut buf).unwrap();
+        t.join().unwrap();
+        assert!(buf.starts_with("HTTP/1.1 200 OK\r\n"), "{buf}");
+        assert!(!buf.contains("Access-Control-Allow-Origin"), "{buf}");
+        assert!(!buf.contains("Access-Control-Allow-Private-Network"), "{buf}");
+        assert!(buf.ends_with(r#"{"ok":true}"#), "{buf}");
     }
 }

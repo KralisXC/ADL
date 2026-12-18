@@ -258,6 +258,11 @@ pub fn load_plugin(dir: &Path, mode: Mode) -> Result<LoadedPlugin, String> {
                     d != 0 && start.elapsed().as_millis() as u64 >= d
                 })));
             }
+            // 插件顶层代码同样要受限：以前 deadline=0 只保护挂上来的 hook，
+            // 顶层 `while(true){}` 会让这条专属线程永远满载，加载方等 10 秒
+            // 报错后线程也收不回来。初始化预算是固定 5 秒，成功后才解除。
+            const INIT_BUDGET_MS: u64 = 5_000;
+            deadline.store(INIT_BUDGET_MS, Ordering::Relaxed);
 
             let ctx = match Context::full(&rt) {
                 Ok(c) => c,
@@ -286,6 +291,7 @@ pub fn load_plugin(dir: &Path, mode: Mode) -> Result<LoadedPlugin, String> {
             });
             match init {
                 Ok(()) => {
+                    deadline.store(0, Ordering::Relaxed);
                     let _ = ready_tx.send(Ok(()));
                 }
                 Err(e) => {
@@ -489,5 +495,28 @@ point = "onComplete"
         let p = load_plugin(&dir, Mode::Trusted).unwrap();
         let out = p.invoke_sync("onComplete", r#"{"path":"x","total":1,"sha256":null}"#).unwrap();
         assert!(out.contains("pass"), "got {out}");
+    }
+
+    #[test]
+    fn top_level_infinite_loop_is_interrupted() {
+        let toml = r#"
+id = "loop-init"
+name = "Loop"
+api_version = 1
+entry = "main.js"
+kind = "quickjs"
+"#;
+        // 零权限、无 hook，只在加载阶段死循环。修复前它会永久占满一条线程。
+        let dir = tmp_plugin("loop-init", toml, "while (true) {}");
+        let t0 = Instant::now();
+        let err = load_plugin(&dir, Mode::Safe)
+            .err()
+            .expect("顶层死循环必须导致加载失败，而不是挂死");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(9),
+            "应约 5 秒中断，实际 {elapsed:?}: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

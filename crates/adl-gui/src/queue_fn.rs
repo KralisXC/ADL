@@ -12,15 +12,25 @@ use adl_core::{download, DownloadOptions, Progress};
 
 use crate::{display_name_of_url, format_bytes, notice, Gui, Task};
 
+/// 串行化任务表落盘的进程级写锁。
+///
+/// 🔴 `save_tasks` 会被 UI 线程和多个 tokio 任务并发调用。以前快照在锁外取，
+/// 所有保存又共用同一个 `tasks.json.tmp`，交错时会把任务表写坏或 rename 失败。
+/// 锁顺序固定为：本锁 → `gui.tasks` 锁（只取快照，取完立刻释放）→ 写盘。
+/// **不要**在持有 `gui.tasks` 锁时调用 `save_tasks`。
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 把内存里的任务表整份写回 `tasks.json`。
 ///
 /// 只在"用户看得见的状态变化"上调用：加任务、开始/暂停/继续/删除、完成/失败。
 /// 不跟着进度每秒写 —— 进度本来就能从 `.adl` 控制文件恢复，丢最后一点点
 /// 进度无所谓，而下载时每秒写几十次盘是纯浪费。
 pub(crate) fn save_tasks(gui: &Arc<Gui>) {
-    let next_id = gui.next_id.load(Ordering::SeqCst);
+    // 即使某次保存在持锁时 panic 过，也不让锁中毒把后续保存全部拖死。
+    let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = {
         let tasks = gui.tasks.lock().unwrap();
+        let next_id = gui.next_id.load(Ordering::SeqCst);
         adl_app::tasks::TaskStore {
             next_id,
             tasks: tasks
@@ -46,7 +56,10 @@ pub(crate) fn save_tasks(gui: &Arc<Gui>) {
                 .collect(),
         }
     };
-    let _ = store.save();
+    // 写盘发生在 tasks 锁之外；失败不再静默吞掉，而是写进 startup.log/stderr。
+    if let Err(e) = store.save() {
+        crate::logfile::log(&format!("[tasks] 保存任务列表失败: {e}"));
+    }
 }
 
 /// 同时下载上限（至少 1，配置写 0 也不能把队列焊死）。
@@ -681,33 +694,73 @@ pub(crate) fn targets_of(path: Option<&str>, dir: Option<&str>, url: &str) -> Ve
 }
 
 
+/// 从已加锁的任务表里摘掉一条并中止它的下载句柄。
+///
+/// 只做内存操作，**不删文件、不存盘**：调用方必须在释放 `gui.tasks`
+/// 锁之后再去做磁盘 I/O，否则大目录/慢盘会把后台进度回调和界面一起卡住。
+fn take_task_locked(tasks: &mut Vec<Task>, id: u64) -> Option<Task> {
+    let pos = tasks.iter().position(|t| t.id == id)?;
+    let mut t = tasks.remove(pos);
+    // 删除是"这条我不要了"，不必等它优雅收线；但先把 cancel 置上，
+    // 万一 abort 与 worker 的 chunk 边界撞车，引擎也能自己停下来。
+    if let Some(c) = &t.cancel {
+        c.store(true, Ordering::SeqCst);
+    }
+    // 用 take 而不是直接 move `t.handle`：下面还要读 `t` 去删文件，
+    // 部分移动会让 `&t` 借不出来（E0382）。
+    if let Some(h) = t.handle.take() {
+        h.abort();
+    }
+    Some(t)
+}
+
 pub(crate) fn remove_task(gui: &Arc<Gui>, args: &Value) -> Result<Value, String> {
     let id = args.get("id").and_then(|x| x.as_u64()).ok_or("缺少 id")?;
     let delete_files = args.get("files").and_then(|x| x.as_bool()).unwrap_or(false);
-    {
+    let t = {
         let mut tasks = gui.tasks.lock().unwrap();
-        let Some(pos) = tasks.iter().position(|t| t.id == id) else {
-            return Err("任务不存在".into());
-        };
-        let mut t = tasks.remove(pos);
-        // 删除是"这条我不要了"，不必等它优雅收线；但先把 cancel 置上，
-        // 万一 abort 与 worker 的 chunk 边界撞车，引擎也能自己停下来。
-        if let Some(c) = &t.cancel {
-            c.store(true, Ordering::SeqCst);
-        }
-        // 用 take 而不是直接 move `t.handle`：下面还要读 `t` 去删文件，
-        // 部分移动会让 `&t` 借不出来（E0382）。
-        if let Some(h) = t.handle.take() {
-            h.abort();
-        }
-        if delete_files {
-            delete_task_files(&t);
-        }
+        take_task_locked(&mut tasks, id).ok_or("任务不存在")?
+    };
+    if delete_files {
+        delete_task_files(&t);
     }
     save_tasks(gui);
     // 删掉一条正在跑的任务也等于空出一个名额。
     pump_queue(gui);
     Ok(json!({"ok": true}))
+}
+
+/// 批量删除：一次摘除、一次存盘、一次拉起队列，文件 I/O 全部在锁外。
+///
+/// 以前批量删除在 UI 线程里对每条 id 调一次 `remove_task`：每条都会扫目录、
+/// 删文件并把整份 `tasks.json` 重写一遍，N 条就是 O(N²)。返回值是
+/// `(成功条数, 不存在的条数)`。
+pub(crate) fn remove_tasks_bulk(
+    gui: &Arc<Gui>,
+    ids: &[u64],
+    delete_files: bool,
+) -> (usize, usize) {
+    let mut removed: Vec<Task> = Vec::new();
+    let mut missing = 0usize;
+    {
+        let mut tasks = gui.tasks.lock().unwrap();
+        for &id in ids {
+            match take_task_locked(&mut tasks, id) {
+                Some(t) => removed.push(t),
+                None => missing += 1,
+            }
+        }
+    }
+    if delete_files {
+        for t in &removed {
+            delete_task_files(t);
+        }
+    }
+    if !removed.is_empty() {
+        save_tasks(gui);
+        pump_queue(gui);
+    }
+    (removed.len(), missing)
 }
 
 /// 启动时把 `tasks.json` 读回来。

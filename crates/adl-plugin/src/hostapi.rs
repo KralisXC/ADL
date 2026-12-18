@@ -6,6 +6,7 @@
 
 use crate::manifest::Permissions;
 use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// 单次放行的登记簿（进程级，重启即清空）。
@@ -454,22 +455,130 @@ impl HostCtx {
         if path.is_empty() {
             return false;
         }
-        let p = std::path::Path::new(path);
+        // `"*"` 是"任意路径"的显式写法。
+        //
+        // 媒体转换这类插件要处理用户在任意目录里的文件，写死一个
+        // 前缀等于没法用；而它们本来就要 `exec` 权限（能跑任意程序
+        // 已经比读写文件强得多），再拿路径白名单当安全边界是自欺
+        // 欺人。所以给一个可读的显式开关，插件页里能一眼看到它声
+        // 明了 `"*"`。它是显式的高风险声明，保持"任意路径"的原语义。
+        if prefixes.iter().any(|pre| pre == "*") {
+            return true;
+        }
+        let p = Path::new(path);
+        // 1) 先按路径分量拒绝任何 `..`：`E:/dl/../other` 的词法前缀虽然
+        //    匹配 `E:/dl`，实际却落在外面，不能靠字符串前缀糊弄过去。
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return false;
+        }
+        // 2) 词法前缀核对（按分量，兼容 Windows 盘符大小写与 verbatim 写法）。
+        let lexical = comparable_components(p);
+        let lexically_allowed = prefixes.iter().any(|pre| {
+            let pre = Path::new(pre);
+            !pre.as_os_str().is_empty()
+                && components_start_with(&lexical, &comparable_components(pre))
+        });
+        if !lexically_allowed {
+            return false;
+        }
+        // 3) 真实路径边界：目标和前缀都先"真实化"（存在的 canonicalize；
+        //    尚不存在时用最近存在祖先的 canonicalize + 剩余 Normal 分量），
+        //    再按分量比较。junction / symlink 指到白名单外会在这一步被拒；
+        //    解析不了（dangling symlink、无权限等）一律失败关闭。
+        let Some(real_target) = resolve_real_path(p) else {
+            return false;
+        };
+        let real_target = comparable_components(&real_target);
         prefixes.iter().any(|pre| {
-            // `"*"` 是"任意路径"的显式写法。
-            //
-            // 媒体转换这类插件要处理用户在任意目录里的文件，写死一个
-            // 前缀等于没法用；而它们本来就要 `exec` 权限（能跑任意程序
-            // 已经比读写文件强得多），再拿路径白名单当安全边界是自欺
-            // 欺人。所以给一个可读的显式开关，插件页里能一眼看到它声
-            // 明了 `"*"`。
-            if pre == "*" {
-                return true;
+            let pre = Path::new(pre);
+            if pre.as_os_str().is_empty() {
+                return false;
             }
-            let pre = std::path::Path::new(pre);
-            !pre.as_os_str().is_empty() && p.starts_with(pre)
+            let Some(real_prefix) = resolve_real_path(pre) else {
+                return false;
+            };
+            components_start_with(&real_target, &comparable_components(&real_prefix))
         })
     }
+}
+
+/// 把路径拆成用于前缀边界比较的分量序列。
+///
+/// - 去掉 `.`，`..` 原样保留（调用方在此之前已拒绝）。
+/// - Windows 上 `fs::canonicalize` 返回 `\\?\E:\...` 形式的 verbatim 路径，
+///   这里把 verbatim 盘符 / UNC 折回普通盘符 / UNC，并做 ASCII 小写化：
+///   Windows 路径不区分大小写，manifest 写 `E:/dl`、磁盘上是 `E:\DL` 时
+///   仍应视为同一个位置。非 Windows 保持原样、区分大小写。
+fn comparable_components(p: &Path) -> Vec<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let mut out: Vec<std::ffi::OsString> = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::Prefix(pre) => match pre.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                        out.push(std::ffi::OsString::from(format!("{}:", d as char)));
+                    }
+                    Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                        out.push(std::ffi::OsString::from("\\\\"));
+                        out.push(server.to_ascii_lowercase());
+                        out.push(share.to_ascii_lowercase());
+                    }
+                    _ => out.push(pre.as_os_str().to_ascii_lowercase()),
+                },
+                other => out.push(other.as_os_str().to_ascii_lowercase()),
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        p.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_os_string())
+            .collect()
+    }
+}
+
+fn components_start_with(target: &[std::ffi::OsString], prefix: &[std::ffi::OsString]) -> bool {
+    !prefix.is_empty() && target.len() >= prefix.len() && target[..prefix.len()] == prefix[..]
+}
+
+/// 把路径解析成"真实路径"：
+/// 1. 目标存在（或整条路径都能解析，包括指向存在的目标的 symlink）→
+///    `fs::canonicalize` 的结果。
+/// 2. 目标不存在 → 从完整路径往前找最近一个"名字存在"的祖先，把它
+///    `canonicalize`，再把剩下的 Normal 分量拼回去。
+///
+/// 最近存在的祖先是 symlink 但 `canonicalize` 失败（dangling symlink）、
+/// 权限不足、或剩余分量不只是普通名字时返回 `None`，调用方应失败关闭。
+fn resolve_real_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let comps: Vec<Component> = path.components().collect();
+    for i in (1..=comps.len()).rev() {
+        let ancestor: PathBuf = comps[..i].iter().collect();
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => {
+                // 最近一个"名字存在"的祖先必须能完整解析；dangling symlink
+                // 或其它无法解析的情况直接失败关闭。
+                let mut real = std::fs::canonicalize(&ancestor).ok()?;
+                for c in &comps[i..] {
+                    match c {
+                        Component::Normal(seg) => real.push(seg),
+                        _ => return None,
+                    }
+                }
+                return Some(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// 极简 base64 解码（标准字母表 + padding）。空串返回空 Vec。
@@ -797,5 +906,205 @@ mod tests {
         let r = ctx(false).respond("httpGet", r#"{"url":"  "}"#);
         assert!(r.contains("\"ok\":false"), "{r}");
         assert!(r.contains("url"), "{r}");
+    }
+
+    /// 测试用临时目录固定在工作区 `target/review-tmp` 下，不碰系统 `%TEMP%`。
+    fn review_tmp(tag: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("target")
+            .join("review-tmp");
+        let _ = std::fs::create_dir_all(&root);
+        let uniq = format!(
+            "hostapi-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        root.join(uniq)
+    }
+
+    fn temp_ctx(tag: &str, prefixes: Vec<String>) -> HostCtx {
+        let mut perm = Permissions::default();
+        perm.net = true;
+        perm.notify = true;
+        perm.fs_read = prefixes.clone();
+        perm.fs_write = prefixes;
+        HostCtx::new(
+            format!("hostapi-test-{tag}-{}", std::process::id()),
+            perm,
+            Mode::Trusted,
+        )
+    }
+
+    #[test]
+    fn path_rejects_parent_dir_escape() {
+        let c = ctx(false);
+        let dl = vec!["E:/dl".to_string()];
+        assert!(!c.path_allowed("E:/dl/../other", &dl));
+        assert!(!c.path_allowed("E:/dl/../other/x", &dl));
+        assert!(!c.path_allowed("E:/dl/sub/../../other/x", &dl));
+        let r = c.respond("fs.read", r#"{"path":"E:/dl/../other/x"}"#);
+        assert!(r.contains("\"ok\":false"), "{r}");
+        assert!(r.contains("权限不足"), "{r}");
+        // 显式 "*" 保持"任意路径"的原语义。
+        assert!(c.path_allowed("E:/dl/../other/x", &["*".to_string()]));
+        // 空路径 / 空前缀不因通配以外的写法放行。
+        assert!(!c.path_allowed("", &dl));
+        assert!(!c.path_allowed("E:/dl/x", &[String::new()]));
+    }
+
+    #[test]
+    fn path_allows_legit_missing_subpaths_only() {
+        let c = ctx(false);
+        let dl = vec!["E:/dl".to_string()];
+        // 白名单内、文件尚不存在：应通过权限检查。
+        assert!(c.path_allowed("E:/dl/definitely-missing-xyz", &dl));
+        assert!(c.path_allowed("E:/dl/new-sub/deeper/out.bin", &dl));
+        let r = c.respond("fs.exists", r#"{"path":"E:/dl/definitely-missing-xyz"}"#);
+        assert!(!r.contains("权限不足"), "{r}");
+        // 分量前缀不是字符串前缀：`E:/dlx` 不属于 `E:/dl`。
+        assert!(!c.path_allowed("E:/dlx/file", &dl));
+        assert!(!c.path_allowed("E:/other/x", &dl));
+        // 相对路径的 `..` 同样拒绝。
+        assert!(!c.path_allowed("dl/../other", &["dl".to_string()]));
+    }
+
+    #[test]
+    fn all_fs_ops_reject_parent_dir_escape() {
+        let c = ctx(false);
+        for (op, payload) in [
+            ("fs.read", r#"{"path":"E:/dl/../other/x"}"#),
+            ("fs.write", r#"{"path":"E:/dl/../other/x","content":"x"}"#),
+            (
+                "fs.writeBytes",
+                r#"{"path":"E:/dl/../other/x","base64":"eA=="}"#,
+            ),
+            ("fs.remove", r#"{"path":"E:/dl/../other/x"}"#),
+            ("fs.exists", r#"{"path":"E:/dl/../other/x"}"#),
+            ("fs.rename", r#"{"from":"E:/dl/a","to":"E:/dl/../other/x"}"#),
+            ("fs.rename", r#"{"from":"E:/dl/../other/x","to":"E:/dl/a"}"#),
+        ] {
+            let r = c.respond(op, payload);
+            assert!(
+                r.contains("\"ok\":false") && r.contains("权限不足"),
+                "{op}: {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn comparable_components_normalizes_verbatim_and_case() {
+        // 非 Windows 上 verbatim 只是普通字符串；规范化逻辑本身也跨平台可测。
+        let pre = comparable_components(Path::new("E:/dl"));
+        let target = comparable_components(Path::new("E:/dl/sub/x"));
+        assert!(components_start_with(&target, &pre), "{target:?} vs {pre:?}");
+        assert!(!components_start_with(
+            &comparable_components(Path::new("E:/dlx/a")),
+            &pre
+        ));
+        // 空前缀永远不能当边界。
+        assert!(!components_start_with(&target, &[]));
+        #[cfg(windows)]
+        {
+            let t = comparable_components(Path::new(r"\\?\E:\DL\Sub\x.bin"));
+            assert!(components_start_with(&t, &pre), "{t:?} vs {pre:?}");
+            let p = comparable_components(Path::new(r"\\?\E:\dl"));
+            assert!(components_start_with(&t, &p), "{t:?} vs {p:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn junction_escape_rejected_in_temp_dir() {
+        let base = review_tmp("junction");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+        let prefix = allowed.to_string_lossy().to_string();
+        let c = temp_ctx("junction", vec![prefix.clone()]);
+
+        // 白名单内、尚未存在的合法子路径应通过。
+        let ok_new = allowed
+            .join("new-sub")
+            .join("out.bin")
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            c.path_allowed(&ok_new, &[prefix.clone()]),
+            "legit nonexistent subpath should pass: {ok_new}"
+        );
+
+        #[cfg(windows)]
+        {
+            // 真 Windows 上大小写/盘符不同的声明也必须能用。
+            let mixed = allowed
+                .join("CaseFile.txt")
+                .to_string_lossy()
+                .to_string();
+            let lower_prefix = prefix.to_ascii_lowercase();
+            assert!(
+                c.path_allowed(&mixed, &[lower_prefix]),
+                "case-insensitive prefix should pass: {mixed} vs {prefix}"
+            );
+        }
+
+        let link = allowed.join("link");
+        #[cfg(windows)]
+        let created = make_junction(&link, &outside);
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let created = false;
+
+        if created {
+            let existing = link.join("secret.txt").to_string_lossy().to_string();
+            let missing = link
+                .join("not-there.txt")
+                .to_string_lossy()
+                .to_string();
+            assert!(
+                !c.path_allowed(&existing, &[prefix.clone()]),
+                "junction escape must be rejected: {existing}"
+            );
+            assert!(
+                !c.path_allowed(&missing, &[prefix.clone()]),
+                "new file through junction must be rejected: {missing}"
+            );
+            let r = c.respond("fs.read", &json!({ "path": existing }).to_string());
+            assert!(r.contains("\"ok\":false"), "{r}");
+            assert!(r.contains("权限不足"), "{r}");
+            assert!(!r.contains("outside-secret"), "{r}");
+            let r = c.respond(
+                "fs.write",
+                &json!({ "path": missing, "content": "x" }).to_string(),
+            );
+            assert!(r.contains("\"ok\":false"), "{r}");
+            assert!(!outside.join("not-there.txt").exists());
+        } else {
+            eprintln!("跳过 junction/symlink 用例：当前环境无法创建链接");
+        }
+
+        // 只清理本次测试自己的临时目录（先摘掉 junction 本身，再删目录）。
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
